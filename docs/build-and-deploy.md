@@ -50,7 +50,7 @@
 ### Build + Deploy ลง Vault `Engineering Work library` ในคำสั่งเดียว
 ```bash
 export PATH="/Users/apple/.nvm/versions/node/v24.14.0/bin:$PATH"
-cd /Users/apple/Code/more-arrows
+cd /Users/apple/Code/obsidian-custom/more-arrows
 npm run deploy
 ```
 *(หากต้องการ Deploy ไปยัง Vault อื่น สามารถกำหนดตัวแปรได้ เช่น `OBSIDIAN_VAULT="/path/to/vault" npm run deploy`)*
@@ -58,7 +58,7 @@ npm run deploy
 ### คำสั่ง Build / Dev แยก
 ```bash
 export PATH="/Users/apple/.nvm/versions/node/v24.14.0/bin:$PATH"
-cd /Users/apple/Code/more-arrows
+cd /Users/apple/Code/obsidian-custom/more-arrows
 npm ci         # ติดตั้ง devDependencies
 npm run build  # ตรวจ TypeScript และสร้าง main.js
 npm run dev    # Watch mode (Build อัตโนมัติเมื่อแก้โค้ด)
@@ -78,7 +78,7 @@ npm run dev    # Watch mode (Build อัตโนมัติเมื่อแ
 ## 5. วิธีดึงอัปเดตจากต้นฉบับ (Sync with Upstream)
 
 ```bash
-cd /Users/apple/Code/more-arrows
+cd /Users/apple/Code/obsidian-custom/more-arrows
 git fetch upstream
 git merge upstream/main
 ```
