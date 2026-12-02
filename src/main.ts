@@ -22,8 +22,6 @@ export default class ArrowsPlugin extends Plugin {
 	}
 
 	onunload() {
-		const leaderLineDefs = document.getElementById("leader-line-defs");
-		if (leaderLineDefs) leaderLineDefs.remove();
 	}
 
 	async loadSettings() {

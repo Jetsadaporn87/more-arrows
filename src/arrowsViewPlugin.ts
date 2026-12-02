@@ -28,24 +28,57 @@ const arrowIdentifierHighlighter = new MatchDecoratorAll({
 export const refreshAllArrows = StateEffect.define();
 
 export class ArrowsViewPlugin {
-    container: HTMLElement;
+    svgHost: HTMLElement;
+    svg: SVGSVGElement;
     arrowsManager: ArrowsManager;
     arrowIdentifierRanges: DecorationSet;
     arrowIdentifierCollections: ArrowIdentifierCollection[];
     decorations: DecorationSet;
+    private resizeObserver: ResizeObserver | null = null;
+    private rafId: number | null = null;
 
     constructor(view: EditorView) {
-        // Create a container to hold the arrows in
-        this.createContainer(view);
-        this.arrowsManager = new ArrowsManager(view, this.container);
+        // Create an SVG overlay scoped to the editor scroll container
+        this.createSvgOverlay(view);
+        this.arrowsManager = new ArrowsManager(view, this.svg, this.svgHost);
+        this.setupResizeObserver(view);
         this.initialiseArrows(view);
     }
 
-    createContainer(view: EditorView) {
-        const container = document.createElement("div");
-        container.addClass(constants.ARROW_CONTAINER_CLASS);
-        view.scrollDOM.prepend(container);
-        this.container = container;
+    createSvgOverlay(view: EditorView) {
+        const sizer = view.scrollDOM.querySelector(".cm-sizer");
+        this.svgHost = sizer instanceof HTMLElement ? sizer : view.scrollDOM;
+
+        const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        svg.classList.add(constants.ARROW_SVG_CLASS);
+        svg.setAttribute("aria-hidden", "true");
+        this.svgHost.appendChild(svg);
+        this.svg = svg;
+    }
+
+    setupResizeObserver(view: EditorView) {
+        if (typeof ResizeObserver === "undefined") {
+            this.resizeObserver = null;
+            return;
+        }
+        this.resizeObserver = new ResizeObserver(() => {
+            this.scheduleDraw();
+        });
+        this.resizeObserver.observe(this.svgHost);
+        if (this.svgHost !== view.scrollDOM) {
+            this.resizeObserver.observe(view.scrollDOM);
+        }
+    }
+
+    scheduleDraw() {
+        if (this.rafId !== null) {
+            cancelAnimationFrame(this.rafId);
+        }
+        this.rafId = requestAnimationFrame(() => {
+            this.rafId = null;
+            if (!this.svg.isConnected || !this.arrowIdentifierCollections) return;
+            this.arrowsManager.drawArrows(this.arrowIdentifierCollections);
+        });
     }
 
     initialiseArrows(view: EditorView) {
@@ -54,12 +87,13 @@ export class ArrowsViewPlugin {
 
         // Wait until syntaxTree is ready and widgets have been rendered in the DOM to draw arrows
         queueMicrotask(() => {
+            if (!this.svg.isConnected) return;
             const posData = this.arrowIdentifierRangesToArrowIdentifierPosData(this.arrowIdentifierRanges, view.state);
             this.arrowIdentifierCollections = this.collectArrowIdentifierPosData(posData);
             const decos = this.arrowIdentifierCollectionsToDecos(this.arrowIdentifierCollections, view);
             this.decorations = decos;
 
-            this.arrowsManager.drawArrows(this.arrowIdentifierCollections);
+            this.scheduleDraw();
         });
     }
 
@@ -79,22 +113,32 @@ export class ArrowsViewPlugin {
             return;
         }
 
-        // Update arrows
-        this.arrowIdentifierRanges = arrowIdentifierHighlighter.updateDeco(update, this.arrowIdentifierRanges);
-        const posData = this.arrowIdentifierRangesToArrowIdentifierPosData(this.arrowIdentifierRanges, update.state);
-        this.arrowIdentifierCollections = this.collectArrowIdentifierPosData(posData);
-        const decos = this.arrowIdentifierCollectionsToDecos(this.arrowIdentifierCollections, update.view);
-        this.decorations = decos;
+        if (update.docChanged || update.selectionSet) {
+            // Update decorations when document text or selection changes
+            this.arrowIdentifierRanges = arrowIdentifierHighlighter.updateDeco(update, this.arrowIdentifierRanges);
+            const posData = this.arrowIdentifierRangesToArrowIdentifierPosData(this.arrowIdentifierRanges, update.state);
+            this.arrowIdentifierCollections = this.collectArrowIdentifierPosData(posData);
+            const decos = this.arrowIdentifierCollectionsToDecos(this.arrowIdentifierCollections, update.view);
+            this.decorations = decos;
+        }
 
-        // Wait until widgets have been rendered in the DOM to draw arrows
-        queueMicrotask(() => {
-            this.arrowsManager.drawArrows(this.arrowIdentifierCollections);
-        });
+        if (update.docChanged || update.selectionSet || update.viewportChanged || update.geometryChanged) {
+            // Wait until DOM updates have been committed to redraw arrows
+            this.scheduleDraw();
+        }
     }
 
     destroy() {
+        if (this.rafId !== null) {
+            cancelAnimationFrame(this.rafId);
+            this.rafId = null;
+        }
+        if (this.resizeObserver) {
+            this.resizeObserver.disconnect();
+            this.resizeObserver = null;
+        }
         this.arrowsManager.removeAllArrows();
-        this.container.remove();
+        this.svg.remove();
     }
 
     arrowIdentifierRangesToArrowIdentifierPosData(arrowIdentifierRanges: DecorationSet, state: EditorState): ArrowIdentifierPosData[] {

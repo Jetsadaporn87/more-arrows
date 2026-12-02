@@ -1,11 +1,11 @@
 import { App, PluginSettingTab, Setting, debounce } from 'obsidian';
-import { LeaderLinePath } from 'leaderline';
 import ArrowsPlugin from './main';
 
+export type DiagonalArrowStyle = "straight" | "fluid" | "arc" | "magnet";
 
 export interface ArrowsPluginSettings {
 	defaultArrowColor: string;
-	diagonalArrowStyle: LeaderLinePath;
+	diagonalArrowStyle: DiagonalArrowStyle;
 	userDefinedColors: string;
 }
 
@@ -53,7 +53,7 @@ export class ArrowsSettingTab extends PluginSettingTab {
 			.addOptions({straight: "straight", fluid: "fluid", arc: "arc", magnet: "magnet"})
 			.setValue(this.plugin.settings.diagonalArrowStyle)
 			.onChange(async (value) => {
-				this.plugin.settings.diagonalArrowStyle = value as LeaderLinePath;
+				this.plugin.settings.diagonalArrowStyle = value as DiagonalArrowStyle;
 				this.plugin.reconfigureArrowsConfig();
 				this.plugin.reloadArrowsViewPlugin();
 				await this.plugin.saveSettings();

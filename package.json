@@ -6,8 +6,7 @@
 	"scripts": {
 		"dev": "node esbuild.config.mjs",
 		"build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
-		"version": "node version-bump.mjs && git add manifest.json versions.json",
-		"postinstall": "patch-package"
+		"version": "node version-bump.mjs && git add manifest.json versions.json"
 	},
 	"keywords": [],
 	"author": "",
@@ -22,11 +21,7 @@
 		"codemirror": "^6.0.0",
 		"esbuild": "0.14.47",
 		"obsidian": "latest",
-		"patch-package": "^8.0.0",
 		"tslib": "2.4.0",
 		"typescript": "^4.7.4"
-	},
-	"dependencies": {
-		"leaderline": "github:AhmedAyachi/LeaderLine"
 	}
 }

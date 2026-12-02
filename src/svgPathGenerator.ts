@@ -1,0 +1,405 @@
+import { DiagonalArrowStyle } from "./settings";
+import { OffscreenPosition } from "./utils";
+
+export interface Point {
+	x: number;
+	y: number;
+}
+
+export interface Rect {
+	left: number;
+	top: number;
+	right: number;
+	bottom: number;
+	width: number;
+	height: number;
+}
+
+export interface MarginPathOptions {
+	minSafeX: number;
+	track: number;
+	startOffscreen: OffscreenPosition;
+	endOffscreen: OffscreenPosition;
+}
+
+export interface DiagonalRouteInput {
+	startRect: Rect;
+	endRect: Rect;
+	startLineRect: Rect | null;
+	endLineRect: Rect | null;
+	contentRight: number;
+	maxSafeX: number;
+	style: DiagonalArrowStyle;
+	startIsBox?: boolean;
+	endIsBox?: boolean;
+	multiIndex?: number;
+	multiCount?: number;
+}
+
+function fmt(value: number): string {
+	return Number(value.toFixed(2)).toString();
+}
+
+function clamp(value: number, min: number, max: number): number {
+	return Math.max(min, Math.min(max, value));
+}
+
+/**
+ * Convert a polyline into a path with rounded quadratic Bezier corners.
+ * Clamps each corner radius to 45% of its adjacent segments so corners never overshoot.
+ */
+export function buildRoundedPolylinePath(points: Point[], maxRadius: number): string | null {
+	if (points.length < 2) return null;
+
+	const filtered: Point[] = [points[0]];
+	for (let i = 1; i < points.length; i++) {
+		const prev = filtered[filtered.length - 1];
+		const curr = points[i];
+		if (Math.hypot(curr.x - prev.x, curr.y - prev.y) >= 0.5) {
+			filtered.push(curr);
+		} else if (i === points.length - 1 && filtered.length > 1) {
+			filtered[filtered.length - 1] = curr;
+		}
+	}
+
+	if (filtered.length < 2) return null;
+	if (filtered.length === 2) {
+		return `M ${fmt(filtered[0].x)} ${fmt(filtered[0].y)} L ${fmt(filtered[1].x)} ${fmt(filtered[1].y)}`;
+	}
+
+	const cmds: string[] = [`M ${fmt(filtered[0].x)} ${fmt(filtered[0].y)}`];
+	for (let i = 1; i < filtered.length - 1; i++) {
+		const prev = filtered[i - 1];
+		const curr = filtered[i];
+		const next = filtered[i + 1];
+
+		const dx1 = curr.x - prev.x;
+		const dy1 = curr.y - prev.y;
+		const len1 = Math.hypot(dx1, dy1);
+
+		const dx2 = next.x - curr.x;
+		const dy2 = next.y - curr.y;
+		const len2 = Math.hypot(dx2, dy2);
+
+		if (len1 < 0.5 || len2 < 0.5) {
+			cmds.push(`L ${fmt(curr.x)} ${fmt(curr.y)}`);
+			continue;
+		}
+
+		const r = Math.max(0, Math.min(maxRadius, len1 * 0.45, len2 * 0.45));
+		if (r < 0.5) {
+			cmds.push(`L ${fmt(curr.x)} ${fmt(curr.y)}`);
+			continue;
+		}
+
+		const entryX = curr.x - (dx1 / len1) * r;
+		const entryY = curr.y - (dy1 / len1) * r;
+		const exitX = curr.x + (dx2 / len2) * r;
+		const exitY = curr.y + (dy2 / len2) * r;
+
+		cmds.push(`L ${fmt(entryX)} ${fmt(entryY)}`);
+		cmds.push(`Q ${fmt(curr.x)} ${fmt(curr.y)} ${fmt(exitX)} ${fmt(exitY)}`);
+	}
+
+	const last = filtered[filtered.length - 1];
+	cmds.push(`L ${fmt(last.x)} ${fmt(last.y)}`);
+	return cmds.join(" ");
+}
+
+/**
+ * Build an adaptive margin arrow path in SVG container coordinates.
+ * Constrains trunk depth and corner radius to the available left gutter so
+ * rounded corners never overshoot back into note text on narrow mobile screens.
+ */
+export function buildMarginArrowPath(
+	start: Point,
+	end: Point,
+	options: MarginPathOptions
+): string | null {
+	const clampedTrack = clamp(options.track, 0, 30);
+	const anchorX = Math.min(start.x, end.x);
+	const availableGutter = Math.max(6, anchorX - options.minSafeX);
+
+	let desiredDepth: number;
+	if (availableGutter >= 60) {
+		desiredDepth = 18 + clampedTrack * 3.5;
+	} else {
+		const minDepth = Math.min(9, availableGutter * 0.42);
+		desiredDepth = minDepth + (clampedTrack / 30) * Math.max(0, availableGutter - minDepth);
+	}
+
+	const trunkX = Math.max(options.minSafeX, anchorX - desiredDepth);
+	const h1 = Math.max(0, start.x - trunkX);
+	const h2 = Math.max(0, end.x - trunkX);
+	const dy = end.y - start.y;
+	const v = Math.abs(dy);
+	const dirY = dy >= 0 ? 1 : -1;
+
+	if (v < 0.5 && h1 < 0.5 && h2 < 0.5) {
+		return null;
+	}
+
+	const preferredRadius = availableGutter >= 60
+		? Math.min(20, 12 + clampedTrack * 0.3)
+		: Math.min(9, availableGutter * 0.4);
+
+	const r1 = Math.max(0, Math.min(preferredRadius, h1 * 0.8, v * 0.45));
+	const r2 = Math.max(0, Math.min(preferredRadius, h2 * 0.8, v * 0.45));
+
+	const startOff = options.startOffscreen !== 0;
+	const endOff = options.endOffscreen !== 0;
+
+	if (startOff && endOff) {
+		return `M ${fmt(trunkX)} ${fmt(start.y)} L ${fmt(trunkX)} ${fmt(end.y)}`;
+	}
+
+	if (startOff) {
+		const cornerY = end.y - dirY * r2;
+		return [
+			`M ${fmt(trunkX)} ${fmt(start.y)}`,
+			`L ${fmt(trunkX)} ${fmt(cornerY)}`,
+			`Q ${fmt(trunkX)} ${fmt(end.y)} ${fmt(trunkX + r2)} ${fmt(end.y)}`,
+			`L ${fmt(end.x)} ${fmt(end.y)}`
+		].join(" ");
+	}
+
+	if (endOff) {
+		const cornerY = start.y + dirY * r1;
+		return [
+			`M ${fmt(start.x)} ${fmt(start.y)}`,
+			`L ${fmt(trunkX + r1)} ${fmt(start.y)}`,
+			`Q ${fmt(trunkX)} ${fmt(start.y)} ${fmt(trunkX)} ${fmt(cornerY)}`,
+			`L ${fmt(trunkX)} ${fmt(end.y)}`
+		].join(" ");
+	}
+
+	return [
+		`M ${fmt(start.x)} ${fmt(start.y)}`,
+		`L ${fmt(trunkX + r1)} ${fmt(start.y)}`,
+		`Q ${fmt(trunkX)} ${fmt(start.y)} ${fmt(trunkX)} ${fmt(start.y + dirY * r1)}`,
+		`L ${fmt(trunkX)} ${fmt(end.y - dirY * r2)}`,
+		`Q ${fmt(trunkX)} ${fmt(end.y)} ${fmt(trunkX + r2)} ${fmt(end.y)}`,
+		`L ${fmt(end.x)} ${fmt(end.y)}`
+	].join(" ");
+}
+
+/**
+ * Compute perimeter-trimmed start and end points for direct straight/arc arrows
+ * so arrowheads land cleanly on the outer rim of dots (●) or box borders.
+ */
+export function computeTrimmedStraightEndpoints(
+	startRect: Rect,
+	endRect: Rect,
+	startIsBox = false,
+	endIsBox = false
+): { start: Point; end: Point } | null {
+	const startCx = startRect.left + startRect.width / 2;
+	const startCy = startRect.top + startRect.height / 2;
+	const endCx = endRect.left + endRect.width / 2;
+	const endCy = endRect.top + endRect.height / 2;
+
+	const dx = endCx - startCx;
+	const dy = endCy - startCy;
+	if (Math.hypot(dx, dy) < 2) {
+		return null;
+	}
+
+	const verticallySeparated = Math.abs(dy) >= 12;
+	const isTargetBelow = dy >= 0;
+	const isTargetRight = dx >= 0;
+
+	let sAnchor: Point;
+	if (startIsBox) {
+		sAnchor = verticallySeparated
+			? { x: startCx, y: isTargetBelow ? startRect.bottom + 2 : startRect.top - 2 }
+			: { x: isTargetRight ? startRect.right + 2 : startRect.left - 2, y: startCy };
+	} else {
+		sAnchor = { x: startCx, y: startCy };
+	}
+
+	let eAnchor: Point;
+	if (endIsBox) {
+		eAnchor = verticallySeparated
+			? { x: endCx, y: isTargetBelow ? endRect.top - 2 : endRect.bottom + 2 }
+			: { x: isTargetRight ? endRect.left - 2 : endRect.right + 2, y: endCy };
+	} else {
+		eAnchor = { x: endCx, y: endCy };
+	}
+
+	const adx = eAnchor.x - sAnchor.x;
+	const ady = eAnchor.y - sAnchor.y;
+	const dist = Math.hypot(adx, ady);
+	if (dist < 2) {
+		return null;
+	}
+
+	const ux = adx / dist;
+	const uy = ady / dist;
+
+	if (!startIsBox) {
+		const startRadius = Math.min(Math.max(startRect.width, startRect.height) / 2, 7);
+		const trimS = Math.min(startRadius + 2, dist * 0.35);
+		sAnchor = { x: sAnchor.x + ux * trimS, y: sAnchor.y + uy * trimS };
+	}
+
+	if (!endIsBox) {
+		const endRadius = Math.min(Math.max(endRect.width, endRect.height) / 2, 7);
+		const trimE = Math.min(endRadius + 2, dist * 0.35);
+		eAnchor = { x: eAnchor.x - ux * trimE, y: eAnchor.y - uy * trimE };
+	}
+
+	if (Math.hypot(eAnchor.x - sAnchor.x, eAnchor.y - sAnchor.y) < 2) {
+		return null;
+	}
+
+	return { start: sAnchor, end: eAnchor };
+}
+
+/**
+ * Build a straight line SVG path trimmed to outer element perimeters.
+ */
+export function buildStraightArrowPath(
+	startRect: Rect,
+	endRect: Rect,
+	startIsBox = false,
+	endIsBox = false
+): string | null {
+	const pts = computeTrimmedStraightEndpoints(startRect, endRect, startIsBox, endIsBox);
+	if (!pts) return null;
+	return `M ${fmt(pts.start.x)} ${fmt(pts.start.y)} L ${fmt(pts.end.x)} ${fmt(pts.end.y)}`;
+}
+
+/**
+ * Build a diagonal arrow SVG path that attaches cleanly to element perimeters,
+ * confines short-hop curves to the inter-paragraph gap, and routes multi-line jumps
+ * through a right-edge bypass channel so lines do not cut across intervening text.
+ */
+export function buildDiagonalArrowPath(input: DiagonalRouteInput): string | null {
+	if (input.style === "straight") {
+		return buildStraightArrowPath(input.startRect, input.endRect, input.startIsBox, input.endIsBox);
+	}
+
+	const multiCount = input.multiCount ?? 1;
+	const multiIndex = input.multiIndex ?? 0;
+
+	if (input.style === "arc") {
+		const pts = computeTrimmedStraightEndpoints(
+			input.startRect,
+			input.endRect,
+			input.startIsBox,
+			input.endIsBox
+		);
+		if (!pts) return null;
+
+		const dx = pts.end.x - pts.start.x;
+		const dy = pts.end.y - pts.start.y;
+		const dist = Math.hypot(dx, dy);
+		if (dist < 2) return null;
+
+		const spreadSign = multiCount > 1 && multiIndex % 2 === 1 ? -1 : 1;
+		const curve = Math.min(dist * 0.16, 32) * spreadSign;
+		const cx = (pts.start.x + pts.end.x) / 2 + (-dy / dist) * curve;
+		const cy = (pts.start.y + pts.end.y) / 2 + (dx / dist) * curve;
+		return `M ${fmt(pts.start.x)} ${fmt(pts.start.y)} Q ${fmt(cx)} ${fmt(cy)} ${fmt(pts.end.x)} ${fmt(pts.end.y)}`;
+	}
+
+	const startCx = input.startRect.left + input.startRect.width / 2;
+	const startCy = input.startRect.top + input.startRect.height / 2;
+	const endCx = input.endRect.left + input.endRect.width / 2;
+	const endCy = input.endRect.top + input.endRect.height / 2;
+	const dx = endCx - startCx;
+	const dy = endCy - startCy;
+
+	if (Math.hypot(dx, dy) < 2) {
+		return null;
+	}
+
+	// Case 1: Same visual line (non-box dots) -> gentle arc above the line
+	if (Math.abs(dy) < 12 && !input.startIsBox && !input.endIsBox) {
+		const startPt: Point = { x: startCx, y: input.startRect.top - 2 };
+		const endPt: Point = { x: endCx, y: input.endRect.top - 2 };
+		const lift = Math.min(Math.max(10, Math.abs(dx) * 0.12), 20);
+		const midX = (startPt.x + endPt.x) / 2;
+		const minTop = Math.min(startPt.y, endPt.y);
+		return `M ${fmt(startPt.x)} ${fmt(startPt.y)} Q ${fmt(midX)} ${fmt(minTop - lift)} ${fmt(endPt.x)} ${fmt(endPt.y)}`;
+	}
+
+	const isTargetBelow = endCy >= startCy;
+	const topRect = isTargetBelow ? input.startRect : input.endRect;
+	const bottomRect = isTargetBelow ? input.endRect : input.startRect;
+	const topLine = isTargetBelow ? input.startLineRect : input.endLineRect;
+	const bottomLine = isTargetBelow ? input.endLineRect : input.startLineRect;
+
+	const verticalGap = bottomRect.top - topRect.bottom;
+	const hasWrappedBelowTop = topLine !== null && (topLine.bottom - topRect.bottom) > 10;
+	const hasWrappedAboveBottom = bottomLine !== null && (bottomRect.top - bottomLine.top) > 10;
+	const hasInterveningText = hasWrappedBelowTop || hasWrappedAboveBottom || verticalGap > 44;
+
+	// Case 2: Adjacent lines/paragraphs with open whitespace gap -> confine curve strictly inside gap
+	if (!hasInterveningText) {
+		const startPt: Point = {
+			x: startCx,
+			y: isTargetBelow ? input.startRect.bottom + 2 : input.startRect.top - 2
+		};
+		const endPt: Point = {
+			x: endCx,
+			y: isTargetBelow ? input.endRect.top - 2 : input.endRect.bottom + 2
+		};
+
+		const minY = Math.min(startPt.y, endPt.y);
+		const maxY = Math.max(startPt.y, endPt.y);
+		if (maxY - minY < 2) {
+			return buildStraightArrowPath(input.startRect, input.endRect, input.startIsBox, input.endIsBox);
+		}
+
+		const stagger = multiCount > 1 ? (multiIndex - (multiCount - 1) / 2) * 3.5 : 0;
+		const midY = clamp(startPt.y + (endPt.y - startPt.y) * 0.5 + stagger, minY + 1, maxY - 1);
+
+		if (input.style === "magnet") {
+			return `M ${fmt(startPt.x)} ${fmt(startPt.y)} Q ${fmt(startPt.x)} ${fmt(midY)}, ${fmt(endPt.x)} ${fmt(endPt.y)}`;
+		}
+		return `M ${fmt(startPt.x)} ${fmt(startPt.y)} C ${fmt(startPt.x)} ${fmt(midY)}, ${fmt(endPt.x)} ${fmt(midY)}, ${fmt(endPt.x)} ${fmt(endPt.y)}`;
+	}
+
+	// Case 3: Intervening text exists -> route cleanly along a right-edge bypass channel
+	const rightGutter = Math.max(6, input.maxSafeX - input.contentRight);
+	const baseLane = input.contentRight + Math.min(10, rightGutter * 0.5);
+	const laneStep = multiCount > 1
+		? Math.min(5, Math.max(2.5, (input.maxSafeX - baseLane) / Math.max(1, multiCount)))
+		: 0;
+	let routeX = Math.min(
+		input.maxSafeX,
+		Math.max(baseLane + multiIndex * laneStep, input.contentRight + 4)
+	);
+
+	const clearAnchorX = Math.max(input.startRect.right + 6, input.endRect.right + 6);
+	if (clearAnchorX <= input.maxSafeX) {
+		routeX = Math.max(routeX, clearAnchorX);
+	}
+
+	const points: Point[] = [];
+
+	if (input.contentRight - input.startRect.right < 18 && input.startRect.right + 4 <= routeX) {
+		points.push({ x: input.startRect.right + 2, y: startCy });
+		points.push({ x: routeX, y: startCy });
+	} else {
+		const startEdgeY = isTargetBelow ? input.startRect.bottom + 2 : input.startRect.top - 2;
+		const startGapY = isTargetBelow ? input.startRect.bottom + 5 : input.startRect.top - 5;
+		points.push({ x: startCx, y: startEdgeY });
+		points.push({ x: startCx, y: startGapY });
+		points.push({ x: routeX, y: startGapY });
+	}
+
+	if (input.contentRight - input.endRect.right < 18 && input.endRect.right + 4 <= routeX) {
+		points.push({ x: routeX, y: endCy });
+		points.push({ x: input.endRect.right + 2, y: endCy });
+	} else {
+		const endGapY = isTargetBelow ? input.endRect.top - 5 : input.endRect.bottom + 5;
+		const endEdgeY = isTargetBelow ? input.endRect.top - 2 : input.endRect.bottom + 2;
+		points.push({ x: routeX, y: endGapY });
+		points.push({ x: endCx, y: endGapY });
+		points.push({ x: endCx, y: endEdgeY });
+	}
+
+	return buildRoundedPolylinePath(points, 7);
+}

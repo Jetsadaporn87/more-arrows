@@ -3,7 +3,7 @@
 }
 
 .arrow-identifier-prettified-circle {
-    size: 1em;
+    font-size: 1em;
 }
 
 .arrow-identifier-prettified-circle:hover {
@@ -18,8 +18,24 @@
     position: relative;
 }
 
-.leader-line {
-    z-index: -1;
+.markdown-source-view.mod-cm6 .cm-sizer {
+    position: relative;
+}
+
+.more-arrows-svg {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    overflow: visible;
+    z-index: 2;
+}
+
+body.is-mobile .markdown-source-view.mod-cm6 .cm-contentContainer .cm-content {
+    padding-left: 24px !important;
+    padding-right: 18px !important;
 }
 
 .arrows-custom-colors-input textarea {
