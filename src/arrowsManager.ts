@@ -11,20 +11,14 @@ import {
 import * as constants from "./consts";
 import { getArrowConfigFromView } from "./arrowsConfig";
 import {
+	GeneratedArrowPath,
 	Point,
 	Rect,
 	buildDiagonalArrowPath,
 	buildMarginArrowPath,
 	buildStraightArrowPath
 } from "./svgPathGenerator";
-
-const SVG_NS = "http://www.w3.org/2000/svg";
-let nextSvgInstanceId = 1;
-
-export interface SvgArrowEntry {
-	pathEl: SVGPathElement;
-	signature: string;
-}
+import { ArrowRenderSpec, SvgArrowEntry, SvgOverlayRenderer } from "./svgOverlayRenderer";
 
 interface HostOrigin {
 	left: number;
@@ -37,37 +31,19 @@ interface HostOrigin {
 
 export class ArrowsManager {
 	private view: EditorView;
-	private svg: SVGSVGElement;
 	private svgHost: HTMLElement;
-	private defs: SVGDefsElement;
-	private layer: SVGGElement;
-	private arrows: Map<string, SvgArrowEntry>;
-	private markerCache: Map<string, string>;
-	private instanceId: number;
-	private markerCounter: number;
+	private renderer: SvgOverlayRenderer;
 
 	constructor(view: EditorView, svg: SVGSVGElement, svgHost: HTMLElement) {
 		this.view = view;
-		this.svg = svg;
 		this.svgHost = svgHost;
-		this.arrows = new Map();
-		this.markerCache = new Map();
-		this.instanceId = nextSvgInstanceId++;
-		this.markerCounter = 0;
-
-		this.defs = document.createElementNS(SVG_NS, "defs");
-		this.layer = document.createElementNS(SVG_NS, "g");
-		this.layer.classList.add("more-arrows-layer");
-
-		this.svg.appendChild(this.defs);
-		this.svg.appendChild(this.layer);
+		this.renderer = new SvgOverlayRenderer(svg);
 	}
 
 	drawArrows(arrowIdentifierCollections: ArrowIdentifierCollection[]) {
-		const oldArrows = this.arrows;
-		const newArrows = new Map<string, SvgArrowEntry>();
 		const origin = this.getHostOrigin();
 		const config = getArrowConfigFromView(this.view);
+		const specs: ArrowRenderSpec[] = [];
 
 		for (const collection of arrowIdentifierCollections) {
 			const start = collection.start;
@@ -97,7 +73,7 @@ export class ArrowsManager {
 				);
 
 				const arrowType = start.arrowData.type || constants.MARGIN;
-				let pathD: string | null = null;
+				let generated: GeneratedArrowPath | null = null;
 				const showStartMarker = startOffscreen === 0;
 				const showEndMarker = endOffscreen === 0;
 
@@ -119,7 +95,7 @@ export class ArrowsManager {
 					if (!startRect || !endRect) continue;
 
 					if (arrowType === constants.STRAIGHT) {
-						pathD = buildStraightArrowPath(
+						generated = buildStraightArrowPath(
 							startRect,
 							endRect,
 							Boolean(start.arrowData.isBox),
@@ -128,7 +104,7 @@ export class ArrowsManager {
 					} else {
 						const startLineRect = startOffscreen === 0 ? this.getLineRect(startEl, origin) : null;
 						const endLineRect = endOffscreen === 0 ? this.getLineRect(endEl, origin) : null;
-						pathD = buildDiagonalArrowPath({
+						generated = buildDiagonalArrowPath({
 							startRect,
 							endRect,
 							startLineRect,
@@ -155,7 +131,7 @@ export class ArrowsManager {
 					if (!anchors) continue;
 
 					const track = start.arrowData.track ?? 0;
-					pathD = buildMarginArrowPath(anchors.startPoint, anchors.endPoint, {
+					generated = buildMarginArrowPath(anchors.startPoint, anchors.endPoint, {
 						minSafeX: origin.minSafeX,
 						track: track,
 						startOffscreen: startOffscreen,
@@ -163,143 +139,29 @@ export class ArrowsManager {
 					});
 				}
 
-				if (!pathD) continue;
+				if (!generated) continue;
 
-				const startMarkerId = showStartMarker
-					? this.ensureMarker(startMarker === "arrow" ? "arrow-start" : "disc", color)
-					: "";
-				const endMarkerId = showEndMarker
-					? this.ensureMarker(endMarker === "arrow" ? "arrow-end" : "disc", color)
-					: "";
-
-				const opacity = start.arrowData.opacity.toString();
-				const signature = [pathD, color, opacity, startMarkerId, endMarkerId].join("|");
-				const arrowKey = `${collection.identifier}::${endIndex}`;
-
-				const existing = oldArrows.get(arrowKey);
-				if (existing) {
-					oldArrows.delete(arrowKey);
-					if (existing.signature !== signature) {
-						this.applyPathAttributes(
-							existing.pathEl,
-							pathD,
-							color,
-							opacity,
-							startMarkerId,
-							endMarkerId
-						);
-						existing.signature = signature;
-					}
-					newArrows.set(arrowKey, existing);
-				} else {
-					const pathEl = document.createElementNS(SVG_NS, "path");
-					pathEl.classList.add("more-arrows-path");
-					this.applyPathAttributes(pathEl, pathD, color, opacity, startMarkerId, endMarkerId);
-					this.layer.appendChild(pathEl);
-					newArrows.set(arrowKey, { pathEl, signature });
-				}
+				specs.push({
+					key: `${collection.identifier}::${endIndex}`,
+					pathD: generated.d,
+					color,
+					opacity: start.arrowData.opacity.toString(),
+					startMarker: showStartMarker ? startMarker : null,
+					endMarker: showEndMarker ? endMarker : null,
+					label: start.arrowData.label,
+					labelPoint: generated.labelPoint
+				});
 			}
 		}
 
-		this.removeAllArrows(oldArrows);
-		this.arrows = newArrows;
+		this.renderer.syncArrows(specs, {
+			minSafeX: origin.minSafeX,
+			maxSafeX: origin.maxSafeX
+		});
 	}
 
 	removeAllArrows(arrows?: Map<string, SvgArrowEntry>) {
-		const target = arrows ?? this.arrows;
-		target.forEach((entry, key) => {
-			entry.pathEl.remove();
-			target.delete(key);
-		});
-
-		if (!arrows) {
-			this.defs.replaceChildren();
-			this.markerCache.clear();
-		}
-	}
-
-	private applyPathAttributes(
-		pathEl: SVGPathElement,
-		pathD: string,
-		color: string,
-		opacity: string,
-		startMarkerId: string,
-		endMarkerId: string
-	) {
-		pathEl.setAttribute("d", pathD);
-		pathEl.setAttribute("fill", "none");
-		pathEl.setAttribute("stroke", color);
-		pathEl.setAttribute("stroke-width", constants.ARROW_STROKE_WIDTH.toString());
-		pathEl.setAttribute("stroke-linecap", "round");
-		pathEl.setAttribute("stroke-linejoin", "round");
-		pathEl.style.opacity = opacity;
-
-		if (startMarkerId) {
-			pathEl.setAttribute("marker-start", `url(#${startMarkerId})`);
-		} else {
-			pathEl.removeAttribute("marker-start");
-		}
-
-		if (endMarkerId) {
-			pathEl.setAttribute("marker-end", `url(#${endMarkerId})`);
-		} else {
-			pathEl.removeAttribute("marker-end");
-		}
-	}
-
-	private ensureMarker(kind: "arrow-start" | "arrow-end" | "disc", color: string): string {
-		const cacheKey = `${kind}:${color}`;
-		const cached = this.markerCache.get(cacheKey);
-		if (cached) {
-			return cached;
-		}
-
-		const markerId = `ma-${this.instanceId}-${++this.markerCounter}`;
-		const marker = document.createElementNS(SVG_NS, "marker");
-		marker.setAttribute("id", markerId);
-		marker.setAttribute("markerUnits", "userSpaceOnUse");
-		marker.setAttribute("orient", "auto");
-
-		if (kind === "disc") {
-			marker.setAttribute("viewBox", "0 0 8 8");
-			marker.setAttribute("markerWidth", "6");
-			marker.setAttribute("markerHeight", "6");
-			marker.setAttribute("refX", "4");
-			marker.setAttribute("refY", "4");
-
-			const circle = document.createElementNS(SVG_NS, "circle");
-			circle.setAttribute("cx", "4");
-			circle.setAttribute("cy", "4");
-			circle.setAttribute("r", "2.2");
-			circle.style.fill = color;
-			marker.appendChild(circle);
-		} else {
-			marker.setAttribute("viewBox", "0 0 12 12");
-			marker.setAttribute("markerWidth", "9");
-			marker.setAttribute("markerHeight", "9");
-			marker.setAttribute("refY", "6");
-
-			const head = document.createElementNS(SVG_NS, "path");
-			if (kind === "arrow-end") {
-				marker.setAttribute("refX", "8.2");
-				head.setAttribute(
-					"d",
-					"M 2 2.2 Q 2 1.4 2.8 1.8 L 10.2 5.3 Q 11.1 6 10.2 6.7 L 2.8 10.2 Q 2 10.6 2 9.8 L 3.4 6 Z"
-				);
-			} else {
-				marker.setAttribute("refX", "3.8");
-				head.setAttribute(
-					"d",
-					"M 10 2.2 Q 10 1.4 9.2 1.8 L 1.8 5.3 Q 0.9 6 1.8 6.7 L 9.2 10.2 Q 10 10.6 10 9.8 L 8.6 6 Z"
-				);
-			}
-			head.style.fill = color;
-			marker.appendChild(head);
-		}
-
-		this.defs.appendChild(marker);
-		this.markerCache.set(cacheKey, markerId);
-		return markerId;
+		this.renderer.removeAllArrows(arrows);
 	}
 
 	private getHostOrigin(): HostOrigin {

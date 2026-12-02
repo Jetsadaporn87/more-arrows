@@ -18,7 +18,8 @@
     position: relative;
 }
 
-.markdown-source-view.mod-cm6 .cm-sizer {
+.markdown-source-view.mod-cm6 .cm-sizer,
+.markdown-preview-view .markdown-preview-sizer {
     position: relative;
 }
 
@@ -33,9 +34,46 @@
     z-index: 2;
 }
 
-body.is-mobile .markdown-source-view.mod-cm6 .cm-contentContainer .cm-content {
+body.is-mobile .markdown-source-view.mod-cm6 .cm-contentContainer .cm-content,
+body.is-mobile .markdown-preview-view .markdown-preview-sizer {
     padding-left: 24px !important;
     padding-right: 18px !important;
+}
+
+.more-arrows-label-bg {
+    fill: var(--background-primary);
+    fill-opacity: 0.92;
+    stroke-width: 1.25px;
+}
+
+.more-arrows-label-text {
+    fill: var(--text-normal);
+    font-size: 11px;
+    font-weight: 500;
+    font-family: var(--font-interface);
+}
+
+.more-arrows-color-swatches {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+}
+
+.more-arrows-color-swatch {
+    width: 28px;
+    height: 28px;
+    min-width: 28px;
+    padding: 0;
+    border-radius: 50%;
+    border: 2px solid transparent;
+    cursor: pointer;
+    box-shadow: 0 0 0 1px var(--background-modifier-border);
+}
+
+.more-arrows-color-swatch.is-active {
+    border-color: var(--text-normal);
+    transform: scale(1.1);
 }
 
 .arrows-custom-colors-input textarea {

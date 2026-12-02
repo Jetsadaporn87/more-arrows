@@ -16,7 +16,8 @@ export interface ArrowIdentifierData {
     track?: number,
     arrowArrowhead?: string,
     isBox?: boolean,
-    isBoxClosing?: boolean
+    isBoxClosing?: boolean,
+    label?: string
 }
 
 export interface ArrowIdentifierPosData {
@@ -80,7 +81,19 @@ export function arrowSourceToArrowIdentifierData(arrowSource: string):ArrowIdent
     result.identifier = identifier ? identifier : "";
 
     if (result.isStart) {
-        for (const option of options) {
+        for (const rawOption of options) {
+            const option = rawOption.trim();
+            if (!option) continue;
+
+            const lowerOption = option.toLowerCase();
+            if (lowerOption.startsWith("label=") || lowerOption.startsWith("label:")) {
+                const labelText = option.slice(6).trim();
+                if (labelText) {
+                    result.label = labelText;
+                }
+                continue;
+            }
+
             const optionAsFloat = parseFloat(option);
 
             // Check if option contains "box" (e.g., "straight,box" or "box")

@@ -1,14 +1,22 @@
-import { Plugin } from 'obsidian';
+import { Editor, Plugin } from 'obsidian';
 import { Extension } from '@codemirror/state';
 import { ArrowsSettingTab, ArrowsPluginSettings, DEFAULT_SETTINGS } from "./settings";
 import { arrowsViewPlugin, refreshAllArrows } from "./arrowsViewPlugin";
 import { getArrowsConfigExtension, reconfigureArrowsConfig } from './arrowsConfig';
 import { iterateCM6 } from './utils';
+import { ReadingViewArrowsManager } from "./readingViewArrows";
+import {
+	LastInsertedArrowInfo,
+	QuickInsertArrowModal,
+	insertMatchingArrowEnd
+} from "./quickInsertModal";
 
 export default class ArrowsPlugin extends Plugin {
 	settings: ArrowsPluginSettings;
 	extensions: Extension[];
 	userDefinedColorsDict: {[colorName: string]: string};
+	readingViewManager: ReadingViewArrowsManager;
+	lastInsertedArrow: LastInsertedArrowInfo | null = null;
 
 	async onload() {
 		await this.loadSettings();
@@ -19,9 +27,57 @@ export default class ArrowsPlugin extends Plugin {
 			arrowsViewPlugin.extension
 		];
 		this.registerEditorExtension(this.extensions);
+
+		this.readingViewManager = new ReadingViewArrowsManager(
+			this.app.workspace,
+			() => this.settings
+		);
+
+		this.registerMarkdownPostProcessor((el, ctx) => {
+			this.readingViewManager.postProcess(el, ctx);
+		});
+
+		this.registerEvent(
+			this.app.workspace.on("layout-change", () => {
+				this.readingViewManager.refreshAll();
+			})
+		);
+
+		this.registerEvent(
+			this.app.workspace.on("active-leaf-change", () => {
+				this.readingViewManager.refreshAll();
+			})
+		);
+
+		this.addCommand({
+			id: "insert-arrow-quick",
+			name: "Insert arrow (Quick Insert)",
+			editorCallback: (editor: Editor) => {
+				new QuickInsertArrowModal(this.app, editor, this, "auto").open();
+			}
+		});
+
+		this.addCommand({
+			id: "insert-arrow-end",
+			name: "Insert matching arrow end",
+			editorCallback: (editor: Editor) => {
+				insertMatchingArrowEnd(editor, this);
+			}
+		});
+
+		this.addCommand({
+			id: "wrap-arrow-box",
+			name: "Wrap selection as arrow box",
+			editorCallback: (editor: Editor) => {
+				new QuickInsertArrowModal(this.app, editor, this, "box").open();
+			}
+		});
 	}
 
 	onunload() {
+		if (this.readingViewManager) {
+			this.readingViewManager.destroyAll();
+		}
 	}
 
 	async loadSettings() {
@@ -37,7 +93,10 @@ export default class ArrowsPlugin extends Plugin {
 			view.dispatch({
 				effects: reconfigureArrowsConfig(this.settings)
 			});
-		})
+		});
+		if (this.readingViewManager) {
+			this.readingViewManager.refreshAll();
+		}
 	}
 
 	reloadArrowsViewPlugin() {
@@ -45,6 +104,9 @@ export default class ArrowsPlugin extends Plugin {
 			view.dispatch({
 				effects: refreshAllArrows.of(null)
 			});
-		})
+		});
+		if (this.readingViewManager) {
+			this.readingViewManager.refreshAll();
+		}
 	}
 }

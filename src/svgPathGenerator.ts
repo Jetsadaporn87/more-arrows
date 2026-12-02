@@ -15,6 +15,11 @@ export interface Rect {
 	height: number;
 }
 
+export interface GeneratedArrowPath {
+	d: string;
+	labelPoint: Point;
+}
+
 export interface MarginPathOptions {
 	minSafeX: number;
 	track: number;
@@ -42,6 +47,20 @@ function fmt(value: number): string {
 
 function clamp(value: number, min: number, max: number): number {
 	return Math.max(min, Math.min(max, value));
+}
+
+function quadMidpoint(p0: Point, ctrl: Point, p1: Point): Point {
+	return {
+		x: 0.25 * p0.x + 0.5 * ctrl.x + 0.25 * p1.x,
+		y: 0.25 * p0.y + 0.5 * ctrl.y + 0.25 * p1.y
+	};
+}
+
+function cubicMidpoint(p0: Point, c1: Point, c2: Point, p1: Point): Point {
+	return {
+		x: 0.125 * p0.x + 0.375 * c1.x + 0.375 * c2.x + 0.125 * p1.x,
+		y: 0.125 * p0.y + 0.375 * c1.y + 0.375 * c2.y + 0.125 * p1.y
+	};
 }
 
 /**
@@ -115,7 +134,7 @@ export function buildMarginArrowPath(
 	start: Point,
 	end: Point,
 	options: MarginPathOptions
-): string | null {
+): GeneratedArrowPath | null {
 	const clampedTrack = clamp(options.track, 0, 30);
 	const anchorX = Math.min(start.x, end.x);
 	const availableGutter = Math.max(6, anchorX - options.minSafeX);
@@ -148,39 +167,52 @@ export function buildMarginArrowPath(
 
 	const startOff = options.startOffscreen !== 0;
 	const endOff = options.endOffscreen !== 0;
+	const labelPoint: Point = { x: trunkX, y: (start.y + end.y) / 2 };
 
 	if (startOff && endOff) {
-		return `M ${fmt(trunkX)} ${fmt(start.y)} L ${fmt(trunkX)} ${fmt(end.y)}`;
+		return {
+			d: `M ${fmt(trunkX)} ${fmt(start.y)} L ${fmt(trunkX)} ${fmt(end.y)}`,
+			labelPoint
+		};
 	}
 
 	if (startOff) {
 		const cornerY = end.y - dirY * r2;
-		return [
-			`M ${fmt(trunkX)} ${fmt(start.y)}`,
-			`L ${fmt(trunkX)} ${fmt(cornerY)}`,
-			`Q ${fmt(trunkX)} ${fmt(end.y)} ${fmt(trunkX + r2)} ${fmt(end.y)}`,
-			`L ${fmt(end.x)} ${fmt(end.y)}`
-		].join(" ");
+		return {
+			d: [
+				`M ${fmt(trunkX)} ${fmt(start.y)}`,
+				`L ${fmt(trunkX)} ${fmt(cornerY)}`,
+				`Q ${fmt(trunkX)} ${fmt(end.y)} ${fmt(trunkX + r2)} ${fmt(end.y)}`,
+				`L ${fmt(end.x)} ${fmt(end.y)}`
+			].join(" "),
+			labelPoint
+		};
 	}
 
 	if (endOff) {
 		const cornerY = start.y + dirY * r1;
-		return [
-			`M ${fmt(start.x)} ${fmt(start.y)}`,
-			`L ${fmt(trunkX + r1)} ${fmt(start.y)}`,
-			`Q ${fmt(trunkX)} ${fmt(start.y)} ${fmt(trunkX)} ${fmt(cornerY)}`,
-			`L ${fmt(trunkX)} ${fmt(end.y)}`
-		].join(" ");
+		return {
+			d: [
+				`M ${fmt(start.x)} ${fmt(start.y)}`,
+				`L ${fmt(trunkX + r1)} ${fmt(start.y)}`,
+				`Q ${fmt(trunkX)} ${fmt(start.y)} ${fmt(trunkX)} ${fmt(cornerY)}`,
+				`L ${fmt(trunkX)} ${fmt(end.y)}`
+			].join(" "),
+			labelPoint
+		};
 	}
 
-	return [
-		`M ${fmt(start.x)} ${fmt(start.y)}`,
-		`L ${fmt(trunkX + r1)} ${fmt(start.y)}`,
-		`Q ${fmt(trunkX)} ${fmt(start.y)} ${fmt(trunkX)} ${fmt(start.y + dirY * r1)}`,
-		`L ${fmt(trunkX)} ${fmt(end.y - dirY * r2)}`,
-		`Q ${fmt(trunkX)} ${fmt(end.y)} ${fmt(trunkX + r2)} ${fmt(end.y)}`,
-		`L ${fmt(end.x)} ${fmt(end.y)}`
-	].join(" ");
+	return {
+		d: [
+			`M ${fmt(start.x)} ${fmt(start.y)}`,
+			`L ${fmt(trunkX + r1)} ${fmt(start.y)}`,
+			`Q ${fmt(trunkX)} ${fmt(start.y)} ${fmt(trunkX)} ${fmt(start.y + dirY * r1)}`,
+			`L ${fmt(trunkX)} ${fmt(end.y - dirY * r2)}`,
+			`Q ${fmt(trunkX)} ${fmt(end.y)} ${fmt(trunkX + r2)} ${fmt(end.y)}`,
+			`L ${fmt(end.x)} ${fmt(end.y)}`
+		].join(" "),
+		labelPoint
+	};
 }
 
 /**
@@ -263,10 +295,16 @@ export function buildStraightArrowPath(
 	endRect: Rect,
 	startIsBox = false,
 	endIsBox = false
-): string | null {
+): GeneratedArrowPath | null {
 	const pts = computeTrimmedStraightEndpoints(startRect, endRect, startIsBox, endIsBox);
 	if (!pts) return null;
-	return `M ${fmt(pts.start.x)} ${fmt(pts.start.y)} L ${fmt(pts.end.x)} ${fmt(pts.end.y)}`;
+	return {
+		d: `M ${fmt(pts.start.x)} ${fmt(pts.start.y)} L ${fmt(pts.end.x)} ${fmt(pts.end.y)}`,
+		labelPoint: {
+			x: (pts.start.x + pts.end.x) / 2,
+			y: (pts.start.y + pts.end.y) / 2
+		}
+	};
 }
 
 /**
@@ -274,7 +312,7 @@ export function buildStraightArrowPath(
  * confines short-hop curves to the inter-paragraph gap, and routes multi-line jumps
  * through a right-edge bypass channel so lines do not cut across intervening text.
  */
-export function buildDiagonalArrowPath(input: DiagonalRouteInput): string | null {
+export function buildDiagonalArrowPath(input: DiagonalRouteInput): GeneratedArrowPath | null {
 	if (input.style === "straight") {
 		return buildStraightArrowPath(input.startRect, input.endRect, input.startIsBox, input.endIsBox);
 	}
@@ -298,9 +336,14 @@ export function buildDiagonalArrowPath(input: DiagonalRouteInput): string | null
 
 		const spreadSign = multiCount > 1 && multiIndex % 2 === 1 ? -1 : 1;
 		const curve = Math.min(dist * 0.16, 32) * spreadSign;
-		const cx = (pts.start.x + pts.end.x) / 2 + (-dy / dist) * curve;
-		const cy = (pts.start.y + pts.end.y) / 2 + (dx / dist) * curve;
-		return `M ${fmt(pts.start.x)} ${fmt(pts.start.y)} Q ${fmt(cx)} ${fmt(cy)} ${fmt(pts.end.x)} ${fmt(pts.end.y)}`;
+		const ctrl: Point = {
+			x: (pts.start.x + pts.end.x) / 2 + (-dy / dist) * curve,
+			y: (pts.start.y + pts.end.y) / 2 + (dx / dist) * curve
+		};
+		return {
+			d: `M ${fmt(pts.start.x)} ${fmt(pts.start.y)} Q ${fmt(ctrl.x)} ${fmt(ctrl.y)} ${fmt(pts.end.x)} ${fmt(pts.end.y)}`,
+			labelPoint: quadMidpoint(pts.start, ctrl, pts.end)
+		};
 	}
 
 	const startCx = input.startRect.left + input.startRect.width / 2;
@@ -319,9 +362,14 @@ export function buildDiagonalArrowPath(input: DiagonalRouteInput): string | null
 		const startPt: Point = { x: startCx, y: input.startRect.top - 2 };
 		const endPt: Point = { x: endCx, y: input.endRect.top - 2 };
 		const lift = Math.min(Math.max(10, Math.abs(dx) * 0.12), 20);
-		const midX = (startPt.x + endPt.x) / 2;
-		const minTop = Math.min(startPt.y, endPt.y);
-		return `M ${fmt(startPt.x)} ${fmt(startPt.y)} Q ${fmt(midX)} ${fmt(minTop - lift)} ${fmt(endPt.x)} ${fmt(endPt.y)}`;
+		const ctrl: Point = {
+			x: (startPt.x + endPt.x) / 2,
+			y: Math.min(startPt.y, endPt.y) - lift
+		};
+		return {
+			d: `M ${fmt(startPt.x)} ${fmt(startPt.y)} Q ${fmt(ctrl.x)} ${fmt(ctrl.y)} ${fmt(endPt.x)} ${fmt(endPt.y)}`,
+			labelPoint: quadMidpoint(startPt, ctrl, endPt)
+		};
 	}
 
 	const isTargetBelow = endCy >= startCy;
@@ -356,9 +404,18 @@ export function buildDiagonalArrowPath(input: DiagonalRouteInput): string | null
 		const midY = clamp(startPt.y + (endPt.y - startPt.y) * 0.5 + stagger, minY + 1, maxY - 1);
 
 		if (input.style === "magnet") {
-			return `M ${fmt(startPt.x)} ${fmt(startPt.y)} Q ${fmt(startPt.x)} ${fmt(midY)}, ${fmt(endPt.x)} ${fmt(endPt.y)}`;
+			const ctrl: Point = { x: startPt.x, y: midY };
+			return {
+				d: `M ${fmt(startPt.x)} ${fmt(startPt.y)} Q ${fmt(ctrl.x)} ${fmt(ctrl.y)}, ${fmt(endPt.x)} ${fmt(endPt.y)}`,
+				labelPoint: quadMidpoint(startPt, ctrl, endPt)
+			};
 		}
-		return `M ${fmt(startPt.x)} ${fmt(startPt.y)} C ${fmt(startPt.x)} ${fmt(midY)}, ${fmt(endPt.x)} ${fmt(midY)}, ${fmt(endPt.x)} ${fmt(endPt.y)}`;
+		const c1: Point = { x: startPt.x, y: midY };
+		const c2: Point = { x: endPt.x, y: midY };
+		return {
+			d: `M ${fmt(startPt.x)} ${fmt(startPt.y)} C ${fmt(c1.x)} ${fmt(c1.y)}, ${fmt(c2.x)} ${fmt(c2.y)}, ${fmt(endPt.x)} ${fmt(endPt.y)}`,
+			labelPoint: cubicMidpoint(startPt, c1, c2, endPt)
+		};
 	}
 
 	// Case 3: Intervening text exists -> route cleanly along a right-edge bypass channel
@@ -378,28 +435,43 @@ export function buildDiagonalArrowPath(input: DiagonalRouteInput): string | null
 	}
 
 	const points: Point[] = [];
+	let bypassStartY: number;
+	let bypassEndY: number;
 
 	if (input.contentRight - input.startRect.right < 18 && input.startRect.right + 4 <= routeX) {
+		bypassStartY = startCy;
 		points.push({ x: input.startRect.right + 2, y: startCy });
 		points.push({ x: routeX, y: startCy });
 	} else {
 		const startEdgeY = isTargetBelow ? input.startRect.bottom + 2 : input.startRect.top - 2;
 		const startGapY = isTargetBelow ? input.startRect.bottom + 5 : input.startRect.top - 5;
+		bypassStartY = startGapY;
 		points.push({ x: startCx, y: startEdgeY });
 		points.push({ x: startCx, y: startGapY });
 		points.push({ x: routeX, y: startGapY });
 	}
 
 	if (input.contentRight - input.endRect.right < 18 && input.endRect.right + 4 <= routeX) {
+		bypassEndY = endCy;
 		points.push({ x: routeX, y: endCy });
 		points.push({ x: input.endRect.right + 2, y: endCy });
 	} else {
 		const endGapY = isTargetBelow ? input.endRect.top - 5 : input.endRect.bottom + 5;
 		const endEdgeY = isTargetBelow ? input.endRect.top - 2 : input.endRect.bottom + 2;
+		bypassEndY = endGapY;
 		points.push({ x: routeX, y: endGapY });
 		points.push({ x: endCx, y: endGapY });
 		points.push({ x: endCx, y: endEdgeY });
 	}
 
-	return buildRoundedPolylinePath(points, 7);
+	const d = buildRoundedPolylinePath(points, 7);
+	if (!d) return null;
+
+	return {
+		d,
+		labelPoint: {
+			x: routeX,
+			y: (bypassStartY + bypassEndY) / 2
+		}
+	};
 }

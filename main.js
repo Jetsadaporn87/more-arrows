@@ -27,7 +27,7 @@ __export(main_exports, {
   default: () => ArrowsPlugin
 });
 module.exports = __toCommonJS(main_exports);
-var import_obsidian3 = require("obsidian");
+var import_obsidian5 = require("obsidian");
 
 // src/settings.ts
 var import_obsidian = require("obsidian");
@@ -177,6 +177,11 @@ var import_obsidian2 = require("obsidian");
 var ARROW_IDENTIFIER_CLASS = "arrow-identifier";
 var ARROW_IDENTIFIER_PRETTIFIED_CIRCLE_CLASS = "arrow-identifier-prettified-circle";
 var ARROW_SVG_CLASS = "more-arrows-svg";
+var ARROW_LABEL_CLASS = "more-arrows-label";
+var ARROW_LABEL_BG_CLASS = "more-arrows-label-bg";
+var ARROW_LABEL_TEXT_CLASS = "more-arrows-label-text";
+var RV_TOKEN_CLASS = "more-arrows-rv-token";
+var RV_BOX_CLASS = "more-arrows-rv-box";
 var ARROW_STROKE_WIDTH = 2.5;
 var DIAGONAL = "diagonal";
 var MARGIN = "margin";
@@ -221,7 +226,18 @@ function arrowSourceToArrowIdentifierData(arrowSource) {
   }
   result.identifier = identifier ? identifier : "";
   if (result.isStart) {
-    for (const option of options) {
+    for (const rawOption of options) {
+      const option = rawOption.trim();
+      if (!option)
+        continue;
+      const lowerOption = option.toLowerCase();
+      if (lowerOption.startsWith("label=") || lowerOption.startsWith("label:")) {
+        const labelText = option.slice(6).trim();
+        if (labelText) {
+          result.label = labelText;
+        }
+        continue;
+      }
       const optionAsFloat = parseFloat(option);
       if (option.contains(BOX)) {
         result.isBox = true;
@@ -364,6 +380,18 @@ function fmt(value) {
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
 }
+function quadMidpoint(p0, ctrl, p1) {
+  return {
+    x: 0.25 * p0.x + 0.5 * ctrl.x + 0.25 * p1.x,
+    y: 0.25 * p0.y + 0.5 * ctrl.y + 0.25 * p1.y
+  };
+}
+function cubicMidpoint(p0, c1, c2, p1) {
+  return {
+    x: 0.125 * p0.x + 0.375 * c1.x + 0.375 * c2.x + 0.125 * p1.x,
+    y: 0.125 * p0.y + 0.375 * c1.y + 0.375 * c2.y + 0.125 * p1.y
+  };
+}
 function buildRoundedPolylinePath(points, maxRadius) {
   if (points.length < 2)
     return null;
@@ -438,35 +466,48 @@ function buildMarginArrowPath(start, end, options) {
   const r2 = Math.max(0, Math.min(preferredRadius, h2 * 0.8, v * 0.45));
   const startOff = options.startOffscreen !== 0;
   const endOff = options.endOffscreen !== 0;
+  const labelPoint = { x: trunkX, y: (start.y + end.y) / 2 };
   if (startOff && endOff) {
-    return `M ${fmt(trunkX)} ${fmt(start.y)} L ${fmt(trunkX)} ${fmt(end.y)}`;
+    return {
+      d: `M ${fmt(trunkX)} ${fmt(start.y)} L ${fmt(trunkX)} ${fmt(end.y)}`,
+      labelPoint
+    };
   }
   if (startOff) {
     const cornerY = end.y - dirY * r2;
-    return [
-      `M ${fmt(trunkX)} ${fmt(start.y)}`,
-      `L ${fmt(trunkX)} ${fmt(cornerY)}`,
-      `Q ${fmt(trunkX)} ${fmt(end.y)} ${fmt(trunkX + r2)} ${fmt(end.y)}`,
-      `L ${fmt(end.x)} ${fmt(end.y)}`
-    ].join(" ");
+    return {
+      d: [
+        `M ${fmt(trunkX)} ${fmt(start.y)}`,
+        `L ${fmt(trunkX)} ${fmt(cornerY)}`,
+        `Q ${fmt(trunkX)} ${fmt(end.y)} ${fmt(trunkX + r2)} ${fmt(end.y)}`,
+        `L ${fmt(end.x)} ${fmt(end.y)}`
+      ].join(" "),
+      labelPoint
+    };
   }
   if (endOff) {
     const cornerY = start.y + dirY * r1;
-    return [
+    return {
+      d: [
+        `M ${fmt(start.x)} ${fmt(start.y)}`,
+        `L ${fmt(trunkX + r1)} ${fmt(start.y)}`,
+        `Q ${fmt(trunkX)} ${fmt(start.y)} ${fmt(trunkX)} ${fmt(cornerY)}`,
+        `L ${fmt(trunkX)} ${fmt(end.y)}`
+      ].join(" "),
+      labelPoint
+    };
+  }
+  return {
+    d: [
       `M ${fmt(start.x)} ${fmt(start.y)}`,
       `L ${fmt(trunkX + r1)} ${fmt(start.y)}`,
-      `Q ${fmt(trunkX)} ${fmt(start.y)} ${fmt(trunkX)} ${fmt(cornerY)}`,
-      `L ${fmt(trunkX)} ${fmt(end.y)}`
-    ].join(" ");
-  }
-  return [
-    `M ${fmt(start.x)} ${fmt(start.y)}`,
-    `L ${fmt(trunkX + r1)} ${fmt(start.y)}`,
-    `Q ${fmt(trunkX)} ${fmt(start.y)} ${fmt(trunkX)} ${fmt(start.y + dirY * r1)}`,
-    `L ${fmt(trunkX)} ${fmt(end.y - dirY * r2)}`,
-    `Q ${fmt(trunkX)} ${fmt(end.y)} ${fmt(trunkX + r2)} ${fmt(end.y)}`,
-    `L ${fmt(end.x)} ${fmt(end.y)}`
-  ].join(" ");
+      `Q ${fmt(trunkX)} ${fmt(start.y)} ${fmt(trunkX)} ${fmt(start.y + dirY * r1)}`,
+      `L ${fmt(trunkX)} ${fmt(end.y - dirY * r2)}`,
+      `Q ${fmt(trunkX)} ${fmt(end.y)} ${fmt(trunkX + r2)} ${fmt(end.y)}`,
+      `L ${fmt(end.x)} ${fmt(end.y)}`
+    ].join(" "),
+    labelPoint
+  };
 }
 function computeTrimmedStraightEndpoints(startRect, endRect, startIsBox = false, endIsBox = false) {
   const startCx = startRect.left + startRect.width / 2;
@@ -520,7 +561,13 @@ function buildStraightArrowPath(startRect, endRect, startIsBox = false, endIsBox
   const pts = computeTrimmedStraightEndpoints(startRect, endRect, startIsBox, endIsBox);
   if (!pts)
     return null;
-  return `M ${fmt(pts.start.x)} ${fmt(pts.start.y)} L ${fmt(pts.end.x)} ${fmt(pts.end.y)}`;
+  return {
+    d: `M ${fmt(pts.start.x)} ${fmt(pts.start.y)} L ${fmt(pts.end.x)} ${fmt(pts.end.y)}`,
+    labelPoint: {
+      x: (pts.start.x + pts.end.x) / 2,
+      y: (pts.start.y + pts.end.y) / 2
+    }
+  };
 }
 function buildDiagonalArrowPath(input) {
   if (input.style === "straight") {
@@ -539,9 +586,14 @@ function buildDiagonalArrowPath(input) {
       return null;
     const spreadSign = multiCount > 1 && multiIndex % 2 === 1 ? -1 : 1;
     const curve = Math.min(dist * 0.16, 32) * spreadSign;
-    const cx = (pts.start.x + pts.end.x) / 2 + -dy2 / dist * curve;
-    const cy = (pts.start.y + pts.end.y) / 2 + dx2 / dist * curve;
-    return `M ${fmt(pts.start.x)} ${fmt(pts.start.y)} Q ${fmt(cx)} ${fmt(cy)} ${fmt(pts.end.x)} ${fmt(pts.end.y)}`;
+    const ctrl = {
+      x: (pts.start.x + pts.end.x) / 2 + -dy2 / dist * curve,
+      y: (pts.start.y + pts.end.y) / 2 + dx2 / dist * curve
+    };
+    return {
+      d: `M ${fmt(pts.start.x)} ${fmt(pts.start.y)} Q ${fmt(ctrl.x)} ${fmt(ctrl.y)} ${fmt(pts.end.x)} ${fmt(pts.end.y)}`,
+      labelPoint: quadMidpoint(pts.start, ctrl, pts.end)
+    };
   }
   const startCx = input.startRect.left + input.startRect.width / 2;
   const startCy = input.startRect.top + input.startRect.height / 2;
@@ -556,9 +608,14 @@ function buildDiagonalArrowPath(input) {
     const startPt = { x: startCx, y: input.startRect.top - 2 };
     const endPt = { x: endCx, y: input.endRect.top - 2 };
     const lift = Math.min(Math.max(10, Math.abs(dx) * 0.12), 20);
-    const midX = (startPt.x + endPt.x) / 2;
-    const minTop = Math.min(startPt.y, endPt.y);
-    return `M ${fmt(startPt.x)} ${fmt(startPt.y)} Q ${fmt(midX)} ${fmt(minTop - lift)} ${fmt(endPt.x)} ${fmt(endPt.y)}`;
+    const ctrl = {
+      x: (startPt.x + endPt.x) / 2,
+      y: Math.min(startPt.y, endPt.y) - lift
+    };
+    return {
+      d: `M ${fmt(startPt.x)} ${fmt(startPt.y)} Q ${fmt(ctrl.x)} ${fmt(ctrl.y)} ${fmt(endPt.x)} ${fmt(endPt.y)}`,
+      labelPoint: quadMidpoint(startPt, ctrl, endPt)
+    };
   }
   const isTargetBelow = endCy >= startCy;
   const topRect = isTargetBelow ? input.startRect : input.endRect;
@@ -586,9 +643,18 @@ function buildDiagonalArrowPath(input) {
     const stagger = multiCount > 1 ? (multiIndex - (multiCount - 1) / 2) * 3.5 : 0;
     const midY = clamp(startPt.y + (endPt.y - startPt.y) * 0.5 + stagger, minY + 1, maxY - 1);
     if (input.style === "magnet") {
-      return `M ${fmt(startPt.x)} ${fmt(startPt.y)} Q ${fmt(startPt.x)} ${fmt(midY)}, ${fmt(endPt.x)} ${fmt(endPt.y)}`;
+      const ctrl = { x: startPt.x, y: midY };
+      return {
+        d: `M ${fmt(startPt.x)} ${fmt(startPt.y)} Q ${fmt(ctrl.x)} ${fmt(ctrl.y)}, ${fmt(endPt.x)} ${fmt(endPt.y)}`,
+        labelPoint: quadMidpoint(startPt, ctrl, endPt)
+      };
     }
-    return `M ${fmt(startPt.x)} ${fmt(startPt.y)} C ${fmt(startPt.x)} ${fmt(midY)}, ${fmt(endPt.x)} ${fmt(midY)}, ${fmt(endPt.x)} ${fmt(endPt.y)}`;
+    const c1 = { x: startPt.x, y: midY };
+    const c2 = { x: endPt.x, y: midY };
+    return {
+      d: `M ${fmt(startPt.x)} ${fmt(startPt.y)} C ${fmt(c1.x)} ${fmt(c1.y)}, ${fmt(c2.x)} ${fmt(c2.y)}, ${fmt(endPt.x)} ${fmt(endPt.y)}`,
+      labelPoint: cubicMidpoint(startPt, c1, c2, endPt)
+    };
   }
   const rightGutter = Math.max(6, input.maxSafeX - input.contentRight);
   const baseLane = input.contentRight + Math.min(10, rightGutter * 0.5);
@@ -599,134 +665,102 @@ function buildDiagonalArrowPath(input) {
     routeX = Math.max(routeX, clearAnchorX);
   }
   const points = [];
+  let bypassStartY;
+  let bypassEndY;
   if (input.contentRight - input.startRect.right < 18 && input.startRect.right + 4 <= routeX) {
+    bypassStartY = startCy;
     points.push({ x: input.startRect.right + 2, y: startCy });
     points.push({ x: routeX, y: startCy });
   } else {
     const startEdgeY = isTargetBelow ? input.startRect.bottom + 2 : input.startRect.top - 2;
     const startGapY = isTargetBelow ? input.startRect.bottom + 5 : input.startRect.top - 5;
+    bypassStartY = startGapY;
     points.push({ x: startCx, y: startEdgeY });
     points.push({ x: startCx, y: startGapY });
     points.push({ x: routeX, y: startGapY });
   }
   if (input.contentRight - input.endRect.right < 18 && input.endRect.right + 4 <= routeX) {
+    bypassEndY = endCy;
     points.push({ x: routeX, y: endCy });
     points.push({ x: input.endRect.right + 2, y: endCy });
   } else {
     const endGapY = isTargetBelow ? input.endRect.top - 5 : input.endRect.bottom + 5;
     const endEdgeY = isTargetBelow ? input.endRect.top - 2 : input.endRect.bottom + 2;
+    bypassEndY = endGapY;
     points.push({ x: routeX, y: endGapY });
     points.push({ x: endCx, y: endGapY });
     points.push({ x: endCx, y: endEdgeY });
   }
-  return buildRoundedPolylinePath(points, 7);
+  const d = buildRoundedPolylinePath(points, 7);
+  if (!d)
+    return null;
+  return {
+    d,
+    labelPoint: {
+      x: routeX,
+      y: (bypassStartY + bypassEndY) / 2
+    }
+  };
 }
 
-// src/arrowsManager.ts
+// src/svgOverlayRenderer.ts
 var SVG_NS = "http://www.w3.org/2000/svg";
 var nextSvgInstanceId = 1;
-var ArrowsManager = class {
-  constructor(view, svg, svgHost) {
-    this.view = view;
-    this.svg = svg;
-    this.svgHost = svgHost;
+var SvgOverlayRenderer = class {
+  constructor(svg) {
     this.arrows = /* @__PURE__ */ new Map();
     this.markerCache = /* @__PURE__ */ new Map();
     this.instanceId = nextSvgInstanceId++;
     this.markerCounter = 0;
     this.defs = document.createElementNS(SVG_NS, "defs");
-    this.layer = document.createElementNS(SVG_NS, "g");
-    this.layer.classList.add("more-arrows-layer");
-    this.svg.appendChild(this.defs);
-    this.svg.appendChild(this.layer);
+    this.pathsLayer = document.createElementNS(SVG_NS, "g");
+    this.pathsLayer.classList.add("more-arrows-layer");
+    this.labelsLayer = document.createElementNS(SVG_NS, "g");
+    this.labelsLayer.classList.add("more-arrows-labels-layer");
+    svg.appendChild(this.defs);
+    svg.appendChild(this.pathsLayer);
+    svg.appendChild(this.labelsLayer);
   }
-  drawArrows(arrowIdentifierCollections) {
+  syncArrows(specs, bounds) {
     const oldArrows = this.arrows;
     const newArrows = /* @__PURE__ */ new Map();
-    const origin = this.getHostOrigin();
-    const config = getArrowConfigFromView(this.view);
-    for (const collection of arrowIdentifierCollections) {
-      const start = collection.start;
-      if (!start)
-        continue;
-      const startOffscreen = posToOffscreenPosition(this.view, start.from);
-      const startEl = startOffscreen === 0 ? this.resolveOnscreenElement(start) : null;
-      if (startOffscreen === 0 && !startEl)
-        continue;
-      const multiCount = collection.ends.length;
-      for (let endIndex = 0; endIndex < multiCount; endIndex++) {
-        const end = collection.ends[endIndex];
-        const endOffscreen = posToOffscreenPosition(this.view, end.to);
-        if (startOffscreen !== 0 && startOffscreen === endOffscreen) {
-          continue;
-        }
-        const endEl = endOffscreen === 0 ? this.resolveOnscreenElement(end) : null;
-        if (endOffscreen === 0 && !endEl)
-          continue;
-        const color = colorToEffectiveColor(start.arrowData.color, config);
-        const { startMarker, endMarker } = getStartEndMarkers(start.arrowData.arrowArrowhead, end.arrowData.arrowArrowhead);
-        const arrowType = start.arrowData.type || MARGIN;
-        let pathD = null;
-        const showStartMarker = startOffscreen === 0;
-        const showEndMarker = endOffscreen === 0;
-        if (arrowType === DIAGONAL || arrowType === STRAIGHT) {
-          const startRect = this.getElementOrOffscreenRect(start, startEl, startOffscreen, false, origin);
-          const endRect = this.getElementOrOffscreenRect(end, endEl, endOffscreen, true, origin);
-          if (!startRect || !endRect)
-            continue;
-          if (arrowType === STRAIGHT) {
-            pathD = buildStraightArrowPath(startRect, endRect, Boolean(start.arrowData.isBox), Boolean(end.arrowData.isBox));
-          } else {
-            const startLineRect = startOffscreen === 0 ? this.getLineRect(startEl, origin) : null;
-            const endLineRect = endOffscreen === 0 ? this.getLineRect(endEl, origin) : null;
-            pathD = buildDiagonalArrowPath({
-              startRect,
-              endRect,
-              startLineRect,
-              endLineRect,
-              contentRight: origin.contentRight,
-              maxSafeX: origin.maxSafeX,
-              style: config.diagonalArrowStyle,
-              startIsBox: start.arrowData.isBox,
-              endIsBox: end.arrowData.isBox,
-              multiIndex: endIndex,
-              multiCount
-            });
+    for (const spec of specs) {
+      const startMarkerId = spec.startMarker ? this.ensureMarker(spec.startMarker === "arrow" ? "arrow-start" : "disc", spec.color) : "";
+      const endMarkerId = spec.endMarker ? this.ensureMarker(spec.endMarker === "arrow" ? "arrow-end" : "disc", spec.color) : "";
+      const labelKey = spec.label && spec.labelPoint ? `${spec.label}@${spec.labelPoint.x.toFixed(1)},${spec.labelPoint.y.toFixed(1)}@${bounds.minSafeX.toFixed(0)},${bounds.maxSafeX.toFixed(0)}` : "";
+      const signature = [
+        spec.pathD,
+        spec.color,
+        spec.opacity,
+        startMarkerId,
+        endMarkerId,
+        labelKey
+      ].join("|");
+      const existing = oldArrows.get(spec.key);
+      if (existing) {
+        oldArrows.delete(spec.key);
+        if (existing.signature !== signature) {
+          this.applyPathAttributes(existing.pathEl, spec.pathD, spec.color, spec.opacity, startMarkerId, endMarkerId);
+          if (existing.labelEl) {
+            existing.labelEl.remove();
+            existing.labelEl = void 0;
           }
-        } else {
-          const anchors = this.resolveMarginAnchors(start, end, startEl, endEl, startOffscreen, endOffscreen, origin);
-          if (!anchors)
-            continue;
-          const track = start.arrowData.track ?? 0;
-          pathD = buildMarginArrowPath(anchors.startPoint, anchors.endPoint, {
-            minSafeX: origin.minSafeX,
-            track,
-            startOffscreen,
-            endOffscreen
-          });
-        }
-        if (!pathD)
-          continue;
-        const startMarkerId = showStartMarker ? this.ensureMarker(startMarker === "arrow" ? "arrow-start" : "disc", color) : "";
-        const endMarkerId = showEndMarker ? this.ensureMarker(endMarker === "arrow" ? "arrow-end" : "disc", color) : "";
-        const opacity = start.arrowData.opacity.toString();
-        const signature = [pathD, color, opacity, startMarkerId, endMarkerId].join("|");
-        const arrowKey = `${collection.identifier}::${endIndex}`;
-        const existing = oldArrows.get(arrowKey);
-        if (existing) {
-          oldArrows.delete(arrowKey);
-          if (existing.signature !== signature) {
-            this.applyPathAttributes(existing.pathEl, pathD, color, opacity, startMarkerId, endMarkerId);
-            existing.signature = signature;
+          if (spec.label && spec.labelPoint) {
+            existing.labelEl = this.createLabelGroup(spec.label, spec.labelPoint, spec.color, spec.opacity, bounds);
           }
-          newArrows.set(arrowKey, existing);
-        } else {
-          const pathEl = document.createElementNS(SVG_NS, "path");
-          pathEl.classList.add("more-arrows-path");
-          this.applyPathAttributes(pathEl, pathD, color, opacity, startMarkerId, endMarkerId);
-          this.layer.appendChild(pathEl);
-          newArrows.set(arrowKey, { pathEl, signature });
+          existing.signature = signature;
         }
+        newArrows.set(spec.key, existing);
+      } else {
+        const pathEl = document.createElementNS(SVG_NS, "path");
+        pathEl.classList.add("more-arrows-path");
+        this.applyPathAttributes(pathEl, spec.pathD, spec.color, spec.opacity, startMarkerId, endMarkerId);
+        this.pathsLayer.appendChild(pathEl);
+        const entry = { pathEl, signature };
+        if (spec.label && spec.labelPoint) {
+          entry.labelEl = this.createLabelGroup(spec.label, spec.labelPoint, spec.color, spec.opacity, bounds);
+        }
+        newArrows.set(spec.key, entry);
       }
     }
     this.removeAllArrows(oldArrows);
@@ -736,6 +770,9 @@ var ArrowsManager = class {
     const target = arrows ?? this.arrows;
     target.forEach((entry, key) => {
       entry.pathEl.remove();
+      if (entry.labelEl) {
+        entry.labelEl.remove();
+      }
       target.delete(key);
     });
     if (!arrows) {
@@ -761,6 +798,55 @@ var ArrowsManager = class {
     } else {
       pathEl.removeAttribute("marker-end");
     }
+  }
+  createLabelGroup(label, point, color, opacity, bounds) {
+    const group = document.createElementNS(SVG_NS, "g");
+    group.classList.add(ARROW_LABEL_CLASS);
+    group.style.opacity = opacity;
+    const rect = document.createElementNS(SVG_NS, "rect");
+    rect.classList.add(ARROW_LABEL_BG_CLASS);
+    rect.setAttribute("rx", "4");
+    rect.setAttribute("ry", "4");
+    rect.style.stroke = color;
+    const text = document.createElementNS(SVG_NS, "text");
+    text.classList.add(ARROW_LABEL_TEXT_CLASS);
+    text.setAttribute("text-anchor", "middle");
+    text.setAttribute("dominant-baseline", "central");
+    text.textContent = label;
+    group.appendChild(rect);
+    group.appendChild(text);
+    this.labelsLayer.appendChild(group);
+    let textWidth = 0;
+    let textHeight = 14;
+    try {
+      const bbox = text.getBBox();
+      if (bbox.width > 0) {
+        textWidth = bbox.width;
+        textHeight = bbox.height || 14;
+      }
+    } catch {
+    }
+    if (textWidth <= 0) {
+      textWidth = Math.max(24, label.length * 6.8);
+    }
+    const padX = 6;
+    const padY = 3;
+    const boxW = textWidth + padX * 2;
+    const boxH = textHeight + padY * 2;
+    let cx = point.x;
+    const minCx = bounds.minSafeX + boxW / 2;
+    const maxCx = bounds.maxSafeX - boxW / 2;
+    if (minCx <= maxCx) {
+      cx = Math.max(minCx, Math.min(maxCx, cx));
+    }
+    const cy = point.y;
+    rect.setAttribute("x", (cx - boxW / 2).toFixed(2));
+    rect.setAttribute("y", (cy - boxH / 2).toFixed(2));
+    rect.setAttribute("width", boxW.toFixed(2));
+    rect.setAttribute("height", boxH.toFixed(2));
+    text.setAttribute("x", cx.toFixed(2));
+    text.setAttribute("y", cy.toFixed(2));
+    return group;
   }
   ensureMarker(kind, color) {
     const cacheKey = `${kind}:${color}`;
@@ -804,6 +890,101 @@ var ArrowsManager = class {
     this.defs.appendChild(marker);
     this.markerCache.set(cacheKey, markerId);
     return markerId;
+  }
+};
+
+// src/arrowsManager.ts
+var ArrowsManager = class {
+  constructor(view, svg, svgHost) {
+    this.view = view;
+    this.svgHost = svgHost;
+    this.renderer = new SvgOverlayRenderer(svg);
+  }
+  drawArrows(arrowIdentifierCollections) {
+    const origin = this.getHostOrigin();
+    const config = getArrowConfigFromView(this.view);
+    const specs = [];
+    for (const collection of arrowIdentifierCollections) {
+      const start = collection.start;
+      if (!start)
+        continue;
+      const startOffscreen = posToOffscreenPosition(this.view, start.from);
+      const startEl = startOffscreen === 0 ? this.resolveOnscreenElement(start) : null;
+      if (startOffscreen === 0 && !startEl)
+        continue;
+      const multiCount = collection.ends.length;
+      for (let endIndex = 0; endIndex < multiCount; endIndex++) {
+        const end = collection.ends[endIndex];
+        const endOffscreen = posToOffscreenPosition(this.view, end.to);
+        if (startOffscreen !== 0 && startOffscreen === endOffscreen) {
+          continue;
+        }
+        const endEl = endOffscreen === 0 ? this.resolveOnscreenElement(end) : null;
+        if (endOffscreen === 0 && !endEl)
+          continue;
+        const color = colorToEffectiveColor(start.arrowData.color, config);
+        const { startMarker, endMarker } = getStartEndMarkers(start.arrowData.arrowArrowhead, end.arrowData.arrowArrowhead);
+        const arrowType = start.arrowData.type || MARGIN;
+        let generated = null;
+        const showStartMarker = startOffscreen === 0;
+        const showEndMarker = endOffscreen === 0;
+        if (arrowType === DIAGONAL || arrowType === STRAIGHT) {
+          const startRect = this.getElementOrOffscreenRect(start, startEl, startOffscreen, false, origin);
+          const endRect = this.getElementOrOffscreenRect(end, endEl, endOffscreen, true, origin);
+          if (!startRect || !endRect)
+            continue;
+          if (arrowType === STRAIGHT) {
+            generated = buildStraightArrowPath(startRect, endRect, Boolean(start.arrowData.isBox), Boolean(end.arrowData.isBox));
+          } else {
+            const startLineRect = startOffscreen === 0 ? this.getLineRect(startEl, origin) : null;
+            const endLineRect = endOffscreen === 0 ? this.getLineRect(endEl, origin) : null;
+            generated = buildDiagonalArrowPath({
+              startRect,
+              endRect,
+              startLineRect,
+              endLineRect,
+              contentRight: origin.contentRight,
+              maxSafeX: origin.maxSafeX,
+              style: config.diagonalArrowStyle,
+              startIsBox: start.arrowData.isBox,
+              endIsBox: end.arrowData.isBox,
+              multiIndex: endIndex,
+              multiCount
+            });
+          }
+        } else {
+          const anchors = this.resolveMarginAnchors(start, end, startEl, endEl, startOffscreen, endOffscreen, origin);
+          if (!anchors)
+            continue;
+          const track = start.arrowData.track ?? 0;
+          generated = buildMarginArrowPath(anchors.startPoint, anchors.endPoint, {
+            minSafeX: origin.minSafeX,
+            track,
+            startOffscreen,
+            endOffscreen
+          });
+        }
+        if (!generated)
+          continue;
+        specs.push({
+          key: `${collection.identifier}::${endIndex}`,
+          pathD: generated.d,
+          color,
+          opacity: start.arrowData.opacity.toString(),
+          startMarker: showStartMarker ? startMarker : null,
+          endMarker: showEndMarker ? endMarker : null,
+          label: start.arrowData.label,
+          labelPoint: generated.labelPoint
+        });
+      }
+    }
+    this.renderer.syncArrows(specs, {
+      minSafeX: origin.minSafeX,
+      maxSafeX: origin.maxSafeX
+    });
+  }
+  removeAllArrows(arrows) {
+    this.renderer.removeAllArrows(arrows);
   }
   getHostOrigin() {
     const hostRect = this.svgHost.getBoundingClientRect();
@@ -1349,8 +1530,773 @@ var InvisibleCircle = class extends import_view2.WidgetType {
   }
 };
 
+// src/readingViewArrows.ts
+var import_obsidian3 = require("obsidian");
+var SVG_NS2 = "http://www.w3.org/2000/svg";
+var ARROW_SOURCE_REGEX = /{([^{}]+)}/g;
+var EXCLUDED_ANCESTOR_SELECTOR = [
+  "code",
+  "pre",
+  "script",
+  "style",
+  "svg",
+  ".math",
+  ".MathJax",
+  `.${RV_TOKEN_CLASS}`,
+  `.${RV_BOX_CLASS}`
+].join(", ");
+var ReadingViewInstance = class {
+  constructor(previewView, getSettings) {
+    this.resizeObserver = null;
+    this.mutationObserver = null;
+    this.rafId = null;
+    this.isRendering = false;
+    this.previewView = previewView;
+    this.getSettings = getSettings;
+    const sizer = previewView.querySelector(".markdown-preview-sizer");
+    this.svgHost = sizer instanceof HTMLElement ? sizer : previewView;
+    const svg = document.createElementNS(SVG_NS2, "svg");
+    svg.classList.add(ARROW_SVG_CLASS);
+    svg.setAttribute("aria-hidden", "true");
+    this.svgHost.appendChild(svg);
+    this.svg = svg;
+    this.renderer = new SvgOverlayRenderer(svg);
+    this.setupObservers();
+  }
+  isConnected() {
+    return this.previewView.isConnected && this.svg.isConnected;
+  }
+  scheduleRender() {
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+    }
+    this.rafId = requestAnimationFrame(() => {
+      this.rafId = null;
+      this.render();
+    });
+  }
+  destroy() {
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    if (this.resizeObserver) {
+      this.resizeObserver.disconnect();
+      this.resizeObserver = null;
+    }
+    if (this.mutationObserver) {
+      this.mutationObserver.disconnect();
+      this.mutationObserver = null;
+    }
+    this.renderer.removeAllArrows();
+    this.svg.remove();
+  }
+  setupObservers() {
+    if (typeof ResizeObserver !== "undefined") {
+      this.resizeObserver = new ResizeObserver(() => {
+        this.scheduleRender();
+      });
+      this.resizeObserver.observe(this.svgHost);
+      if (this.svgHost !== this.previewView) {
+        this.resizeObserver.observe(this.previewView);
+      }
+    }
+    if (typeof MutationObserver !== "undefined") {
+      this.mutationObserver = new MutationObserver((mutations) => {
+        if (this.isRendering)
+          return;
+        const relevant = mutations.some((m) => m.target !== this.svg && !this.svg.contains(m.target));
+        if (relevant) {
+          this.scheduleRender();
+        }
+      });
+      this.mutationObserver.observe(this.svgHost, { childList: true, subtree: false });
+    }
+  }
+  render() {
+    if (this.isRendering || !this.isConnected())
+      return;
+    this.isRendering = true;
+    try {
+      const settings = this.getSettings();
+      const collections = this.collectAnchors();
+      const origin = this.getHostOrigin();
+      const specs = [];
+      for (const collection of collections) {
+        const start = collection.start;
+        const isResolved = Boolean(start && collection.ends.length > 0);
+        if (!isResolved || !start) {
+          this.applyUnresolvedState(collection);
+          continue;
+        }
+        const effectiveColor = colorToEffectiveColor(start.arrowData.color, settings);
+        const startBoxColor = start.arrowData.boxColor ? colorToEffectiveColor(start.arrowData.boxColor, settings) : effectiveColor;
+        const cycleItems = [start, ...collection.ends];
+        cycleItems.forEach((item, index) => {
+          const nextItem = cycleItems[(index + 1) % cycleItems.length];
+          if (item.isBoxElement) {
+            const itemBoxColor = item.arrowData.boxColor ? colorToEffectiveColor(item.arrowData.boxColor, settings) : startBoxColor;
+            item.el.classList.add(ARROW_BOX_CLASS);
+            item.el.style.borderColor = itemBoxColor;
+          } else {
+            item.el.classList.add(ARROW_IDENTIFIER_PRETTIFIED_CIRCLE_CLASS);
+            item.el.style.color = effectiveColor;
+            item.el.style.display = "";
+            if (item.el.textContent !== "\u25CF") {
+              item.el.textContent = "\u25CF";
+            }
+            item.el.onclick = (ev) => {
+              ev.preventDefault();
+              nextItem.el.scrollIntoView({ behavior: "smooth", block: "center" });
+            };
+          }
+        });
+        for (const closing of collection.closings) {
+          closing.el.style.display = "none";
+        }
+        const multiCount = collection.ends.length;
+        for (let endIndex = 0; endIndex < multiCount; endIndex++) {
+          const end = collection.ends[endIndex];
+          const startRect = this.domRectToSvgRect(start.el.getBoundingClientRect(), origin);
+          const endRect = this.domRectToSvgRect(end.el.getBoundingClientRect(), origin);
+          if (startRect.width === 0 && startRect.height === 0)
+            continue;
+          if (endRect.width === 0 && endRect.height === 0)
+            continue;
+          const { startMarker, endMarker } = getStartEndMarkers(start.arrowData.arrowArrowhead, end.arrowData.arrowArrowhead);
+          const arrowType = start.arrowData.type || MARGIN;
+          let generated = null;
+          if (arrowType === STRAIGHT) {
+            generated = buildStraightArrowPath(startRect, endRect, Boolean(start.arrowData.isBox), Boolean(end.arrowData.isBox));
+          } else if (arrowType === DIAGONAL) {
+            const startLineRect = this.getBlockRect(start.el, origin);
+            const endLineRect = this.getBlockRect(end.el, origin);
+            generated = buildDiagonalArrowPath({
+              startRect,
+              endRect,
+              startLineRect,
+              endLineRect,
+              contentRight: origin.contentRight,
+              maxSafeX: origin.maxSafeX,
+              style: settings.diagonalArrowStyle,
+              startIsBox: start.arrowData.isBox,
+              endIsBox: end.arrowData.isBox,
+              multiIndex: endIndex,
+              multiCount
+            });
+          } else {
+            const startBlockLeft = this.getBlockLeft(start.el, origin);
+            const endBlockLeft = this.getBlockLeft(end.el, origin);
+            let textLeft = origin.contentLeft;
+            if (startBlockLeft !== null)
+              textLeft = Math.min(textLeft, startBlockLeft);
+            if (endBlockLeft !== null)
+              textLeft = Math.min(textLeft, endBlockLeft);
+            const gutterWidth = Math.max(0, textLeft - origin.minSafeX);
+            const anchorGap = gutterWidth >= 40 ? 10 : Math.min(6, Math.max(3, gutterWidth * 0.22));
+            const marginX = Math.max(origin.minSafeX + 4, textLeft - anchorGap);
+            const startPoint = {
+              x: marginX,
+              y: start.arrowData.isBox ? startRect.bottom : startRect.top + startRect.height / 2
+            };
+            const endPoint = {
+              x: marginX,
+              y: end.arrowData.isBox ? endRect.top : endRect.top + endRect.height / 2
+            };
+            generated = buildMarginArrowPath(startPoint, endPoint, {
+              minSafeX: origin.minSafeX,
+              track: start.arrowData.track ?? 0,
+              startOffscreen: 0,
+              endOffscreen: 0
+            });
+          }
+          if (!generated)
+            continue;
+          specs.push({
+            key: `rv::${collection.identifier}::${endIndex}`,
+            pathD: generated.d,
+            color: effectiveColor,
+            opacity: start.arrowData.opacity.toString(),
+            startMarker,
+            endMarker,
+            label: start.arrowData.label,
+            labelPoint: generated.labelPoint
+          });
+        }
+      }
+      this.renderer.syncArrows(specs, {
+        minSafeX: origin.minSafeX,
+        maxSafeX: origin.maxSafeX
+      });
+    } finally {
+      this.isRendering = false;
+    }
+  }
+  applyUnresolvedState(collection) {
+    const items = [
+      ...collection.start ? [collection.start] : [],
+      ...collection.ends,
+      ...collection.closings
+    ];
+    for (const item of items) {
+      if (item.isBoxElement) {
+        item.el.classList.remove(ARROW_BOX_CLASS);
+        item.el.style.borderColor = "";
+      } else {
+        item.el.classList.remove(ARROW_IDENTIFIER_PRETTIFIED_CIRCLE_CLASS);
+        item.el.style.color = "";
+        item.el.style.display = "";
+        item.el.onclick = null;
+        const raw = item.el.dataset.maRaw;
+        if (raw && item.el.textContent !== raw) {
+          item.el.textContent = raw;
+        }
+      }
+    }
+  }
+  collectAnchors() {
+    const selector = `.${RV_TOKEN_CLASS}, .${RV_BOX_CLASS}`;
+    const elements = Array.from(this.svgHost.querySelectorAll(selector));
+    const grouped = {};
+    for (const node of elements) {
+      if (!(node instanceof HTMLElement))
+        continue;
+      const source = node.dataset.maSource;
+      if (!source)
+        continue;
+      const arrowData = arrowSourceToArrowIdentifierData(source);
+      const id = arrowData.identifier;
+      if (!id)
+        continue;
+      if (!(id in grouped)) {
+        grouped[id] = { identifier: id, ends: [], closings: [] };
+      }
+      const item = {
+        el: node,
+        arrowData,
+        isBoxElement: node.classList.contains(RV_BOX_CLASS)
+      };
+      if (arrowData.isBoxClosing) {
+        grouped[id].closings.push(item);
+      } else if (arrowData.isStart) {
+        if (grouped[id].start && arrowData.isBox) {
+          grouped[id].ends.push(item);
+        } else {
+          grouped[id].start = item;
+        }
+      } else {
+        grouped[id].ends.push(item);
+      }
+    }
+    return Object.values(grouped);
+  }
+  getHostOrigin() {
+    const hostRect = this.svgHost.getBoundingClientRect();
+    const isScrollHost = this.svgHost === this.previewView;
+    const left = hostRect.left - (isScrollHost ? this.svgHost.scrollLeft : 0);
+    const top = hostRect.top - (isScrollHost ? this.svgHost.scrollTop : 0);
+    const scrollRect = this.previewView.getBoundingClientRect();
+    const minSafeX = scrollRect.left - left + 5;
+    const maxSafeX = scrollRect.right - left - 5;
+    const sectionEl = this.svgHost.querySelector(".markdown-preview-section");
+    const contentEl = sectionEl instanceof HTMLElement ? sectionEl : this.svgHost;
+    const contentRect = contentEl.getBoundingClientRect();
+    const cs = window.getComputedStyle(contentEl);
+    const padLeft = parseFloat(cs.paddingLeft) || 0;
+    const padRight = parseFloat(cs.paddingRight) || 0;
+    let contentLeft = contentRect.left + padLeft - left;
+    let contentRight = contentRect.right - padRight - left;
+    if (contentRight <= contentLeft) {
+      contentLeft = contentRect.left - left;
+      contentRight = contentRect.right - left;
+    }
+    return { left, top, minSafeX, maxSafeX, contentLeft, contentRight };
+  }
+  domRectToSvgRect(rect, origin) {
+    return {
+      left: rect.left - origin.left,
+      top: rect.top - origin.top,
+      right: rect.right - origin.left,
+      bottom: rect.bottom - origin.top,
+      width: rect.width,
+      height: rect.height
+    };
+  }
+  getBlockElement(el) {
+    const block = el.closest("p, li, td, th, blockquote, h1, h2, h3, h4, h5, h6");
+    return block instanceof HTMLElement ? block : null;
+  }
+  getBlockLeft(el, origin) {
+    const block = this.getBlockElement(el);
+    if (!block)
+      return null;
+    const rect = block.getBoundingClientRect();
+    if (rect.width <= 0)
+      return null;
+    return rect.left - origin.left;
+  }
+  getBlockRect(el, origin) {
+    const block = this.getBlockElement(el);
+    if (!block)
+      return null;
+    const rect = block.getBoundingClientRect();
+    if (rect.width <= 0 && rect.height <= 0)
+      return null;
+    return this.domRectToSvgRect(rect, origin);
+  }
+};
+var ReadingViewArrowsManager = class {
+  constructor(workspace, getSettings) {
+    this.workspace = workspace;
+    this.getSettings = getSettings;
+    this.instances = /* @__PURE__ */ new Map();
+  }
+  postProcess(el, _ctx) {
+    const hasTokens = this.tokenizeElement(el);
+    if (!hasTokens)
+      return;
+    this.wrapBoxesInElement(el);
+    const previewView = el.closest(".markdown-preview-view");
+    if (previewView instanceof HTMLElement) {
+      this.ensureInstance(previewView).scheduleRender();
+    } else {
+      requestAnimationFrame(() => {
+        if (!el.isConnected)
+          return;
+        const attachedPreview = el.closest(".markdown-preview-view");
+        if (attachedPreview instanceof HTMLElement) {
+          this.ensureInstance(attachedPreview).scheduleRender();
+        }
+      });
+    }
+  }
+  refreshAll() {
+    this.pruneDisconnected();
+    this.workspace.iterateAllLeaves((leaf) => {
+      if (!(leaf.view instanceof import_obsidian3.MarkdownView))
+        return;
+      const previewView = leaf.view.containerEl.querySelector(".markdown-preview-view");
+      if (!(previewView instanceof HTMLElement))
+        return;
+      const hasAny = previewView.querySelector(`.${RV_TOKEN_CLASS}, .${RV_BOX_CLASS}`);
+      if (hasAny) {
+        this.ensureInstance(previewView).scheduleRender();
+      }
+    });
+    this.instances.forEach((instance) => {
+      instance.scheduleRender();
+    });
+  }
+  destroyAll() {
+    this.instances.forEach((instance) => instance.destroy());
+    this.instances.clear();
+  }
+  ensureInstance(previewView) {
+    this.pruneDisconnected();
+    const existing = this.instances.get(previewView);
+    if (existing && existing.isConnected()) {
+      return existing;
+    }
+    if (existing) {
+      existing.destroy();
+      this.instances.delete(previewView);
+    }
+    const created = new ReadingViewInstance(previewView, this.getSettings);
+    this.instances.set(previewView, created);
+    return created;
+  }
+  pruneDisconnected() {
+    for (const [el, instance] of Array.from(this.instances.entries())) {
+      if (!instance.isConnected()) {
+        instance.destroy();
+        this.instances.delete(el);
+      }
+    }
+  }
+  tokenizeElement(root) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const textNodes = [];
+    let node;
+    while (node = walker.nextNode()) {
+      if (!(node instanceof Text))
+        continue;
+      const value = node.nodeValue;
+      if (!value || !value.includes("{") || !value.includes("}"))
+        continue;
+      const parentEl = node.parentElement;
+      if (!parentEl || parentEl.closest(EXCLUDED_ANCESTOR_SELECTOR))
+        continue;
+      textNodes.push(node);
+    }
+    let foundAny = false;
+    for (const textNode of textNodes) {
+      const text = textNode.nodeValue || "";
+      ARROW_SOURCE_REGEX.lastIndex = 0;
+      let match;
+      let lastIndex = 0;
+      const fragment = document.createDocumentFragment();
+      let matchedThisNode = false;
+      while ((match = ARROW_SOURCE_REGEX.exec(text)) !== null) {
+        const raw = match[0];
+        const source = match[1];
+        if (!source.trim())
+          continue;
+        matchedThisNode = true;
+        foundAny = true;
+        if (match.index > lastIndex) {
+          fragment.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
+        }
+        const span = document.createElement("span");
+        span.className = RV_TOKEN_CLASS;
+        span.dataset.maSource = source;
+        span.dataset.maRaw = raw;
+        span.textContent = raw;
+        fragment.appendChild(span);
+        lastIndex = match.index + raw.length;
+      }
+      if (matchedThisNode) {
+        if (lastIndex < text.length) {
+          fragment.appendChild(document.createTextNode(text.slice(lastIndex)));
+        }
+        textNode.parentNode?.replaceChild(fragment, textNode);
+      }
+    }
+    return foundAny;
+  }
+  wrapBoxesInElement(root) {
+    const tokens = Array.from(root.querySelectorAll(`.${RV_TOKEN_CLASS}`));
+    const openBoxes = /* @__PURE__ */ new Map();
+    for (const node of tokens) {
+      if (!(node instanceof HTMLElement) || !node.isConnected)
+        continue;
+      const source = node.dataset.maSource;
+      if (!source)
+        continue;
+      const data = arrowSourceToArrowIdentifierData(source);
+      if (!data.identifier)
+        continue;
+      if (data.isBox && !data.isBoxClosing) {
+        const queue = openBoxes.get(data.identifier) || [];
+        queue.push(node);
+        openBoxes.set(data.identifier, queue);
+      } else if (data.isBoxClosing) {
+        const queue = openBoxes.get(data.identifier);
+        if (!queue || queue.length === 0)
+          continue;
+        const openToken = queue.shift();
+        if (!openToken || !openToken.isConnected)
+          continue;
+        if (openToken.parentNode && openToken.parentNode === node.parentNode) {
+          try {
+            const range = document.createRange();
+            range.setStartAfter(openToken);
+            range.setEndBefore(node);
+            const contents = range.extractContents();
+            const boxSpan = document.createElement("span");
+            boxSpan.className = RV_BOX_CLASS;
+            boxSpan.dataset.maSource = openToken.dataset.maSource || "";
+            boxSpan.dataset.maRaw = openToken.dataset.maRaw || "";
+            boxSpan.appendChild(contents);
+            openToken.parentNode.insertBefore(boxSpan, openToken);
+            openToken.remove();
+            node.remove();
+          } catch {
+          }
+        }
+      }
+    }
+  }
+};
+
+// src/quickInsertModal.ts
+var import_obsidian4 = require("obsidian");
+var COLOR_PRESETS = [
+  { label: "Blue", value: "#1e90ff", swatch: "#1e90ff" },
+  { label: "Red", value: "#ef4444", swatch: "#ef4444" },
+  { label: "Green", value: "#22c55e", swatch: "#22c55e" },
+  { label: "Orange", value: "#f59e0b", swatch: "#f59e0b" },
+  { label: "Purple", value: "#a855f7", swatch: "#a855f7" },
+  { label: "Pink", value: "#ec4899", swatch: "#ec4899" },
+  { label: "Cyan", value: "#06b6d4", swatch: "#06b6d4" },
+  { label: "Theme", value: "var(--text-normal)", swatch: "var(--text-normal)" }
+];
+var ARROW_SCAN_REGEX = /{([^{}]+)}/g;
+function stripCodeFromMarkdown(docText) {
+  return docText.replace(/```[\s\S]*?```/g, "").replace(/`[^`\n]*`/g, "");
+}
+function scanNoteArrowIds(docText) {
+  const cleaned = stripCodeFromMarkdown(docText);
+  const allIds = /* @__PURE__ */ new Set();
+  const starts = /* @__PURE__ */ new Map();
+  const endedIds = /* @__PURE__ */ new Set();
+  ARROW_SCAN_REGEX.lastIndex = 0;
+  let match;
+  while ((match = ARROW_SCAN_REGEX.exec(cleaned)) !== null) {
+    const data = arrowSourceToArrowIdentifierData(match[1]);
+    if (!data.identifier)
+      continue;
+    allIds.add(data.identifier);
+    if (data.isBoxClosing)
+      continue;
+    if (data.isStart) {
+      if (starts.has(data.identifier) && data.isBox) {
+        endedIds.add(data.identifier);
+      } else {
+        starts.set(data.identifier, { isBox: Boolean(data.isBox) });
+      }
+    } else {
+      endedIds.add(data.identifier);
+    }
+  }
+  const allStartIds = Array.from(starts.keys());
+  const pendingStartIds = allStartIds.filter((id) => !endedIds.has(id));
+  let n = 1;
+  while (allIds.has(`a${n}`)) {
+    n++;
+  }
+  return {
+    allIds,
+    starts,
+    pendingStartIds,
+    allStartIds,
+    nextAutoId: `a${n}`
+  };
+}
+function insertMatchingArrowEnd(editor, plugin) {
+  const scanned = scanNoteArrowIds(editor.getValue());
+  const last = plugin.lastInsertedArrow;
+  let targetId = null;
+  let isBox = false;
+  if (last && scanned.pendingStartIds.includes(last.id)) {
+    targetId = last.id;
+    isBox = last.isBox;
+  } else if (scanned.pendingStartIds.length > 0) {
+    targetId = scanned.pendingStartIds[scanned.pendingStartIds.length - 1];
+    isBox = scanned.starts.get(targetId)?.isBox ?? false;
+  } else if (last && scanned.starts.has(last.id)) {
+    targetId = last.id;
+    isBox = last.isBox;
+  } else if (scanned.allStartIds.length > 0) {
+    targetId = scanned.allStartIds[scanned.allStartIds.length - 1];
+    isBox = scanned.starts.get(targetId)?.isBox ?? false;
+  }
+  if (!targetId) {
+    new import_obsidian4.Notice("No arrow start found in this note. Run 'Insert arrow (Quick Insert)' first.");
+    return;
+  }
+  const selection = editor.getSelection();
+  if (isBox) {
+    const openTag = `{${targetId}|box}`;
+    const closeTag = `{/${targetId}}`;
+    if (selection) {
+      editor.replaceSelection(`${openTag}${selection}${closeTag}`);
+    } else {
+      const cursor = editor.getCursor();
+      editor.replaceSelection(`${openTag}${closeTag}`);
+      editor.setCursor({ line: cursor.line, ch: cursor.ch + openTag.length });
+    }
+  } else {
+    const endTag = `{${targetId}}`;
+    editor.replaceSelection(selection ? `${selection} ${endTag}` : endTag);
+  }
+  plugin.lastInsertedArrow = { id: targetId, isBox };
+  new import_obsidian4.Notice(`Inserted arrow end: ${targetId}`);
+}
+var QuickInsertArrowModal = class extends import_obsidian4.Modal {
+  constructor(app, editor, plugin, presetMode = "auto") {
+    super(app);
+    this.editor = editor;
+    this.plugin = plugin;
+    this.scanned = scanNoteArrowIds(editor.getValue());
+    const hasSelection = editor.getSelection().length > 0;
+    this.role = "start";
+    this.arrowId = this.scanned.nextAutoId;
+    this.arrowType = presetMode === "box" || hasSelection ? "straight,box" : "margin";
+    this.color = "#1e90ff";
+    this.boxColor = "";
+    this.label = "";
+    this.track = "";
+    this.arrowhead = "default";
+    this.endIsBox = presetMode === "box" || hasSelection;
+  }
+  onOpen() {
+    this.renderForm();
+  }
+  onClose() {
+    this.contentEl.empty();
+  }
+  renderForm() {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.addClass("more-arrows-quick-modal");
+    contentEl.createEl("h3", { text: "MoreArrows \u2014 Quick Insert" });
+    new import_obsidian4.Setting(contentEl).setName("Role").setDesc("Insert an arrow start tag or a matching end tag.").addDropdown((dd) => dd.addOption("start", "Start (\u0E15\u0E49\u0E19\u0E17\u0E32\u0E07)").addOption("end", "End (\u0E1B\u0E25\u0E32\u0E22\u0E17\u0E32\u0E07)").setValue(this.role).onChange((val) => {
+      this.role = val === "end" ? "end" : "start";
+      if (this.role === "end") {
+        const preferred = this.scanned.pendingStartIds[this.scanned.pendingStartIds.length - 1] || this.plugin.lastInsertedArrow?.id || this.scanned.allStartIds[this.scanned.allStartIds.length - 1];
+        if (preferred) {
+          this.arrowId = preferred;
+          this.endIsBox = this.scanned.starts.get(preferred)?.isBox ?? this.endIsBox;
+        }
+      } else if (this.scanned.starts.has(this.arrowId)) {
+        this.arrowId = this.scanned.nextAutoId;
+      }
+      this.renderForm();
+    }));
+    if (this.role === "end" && this.scanned.allStartIds.length > 0) {
+      new import_obsidian4.Setting(contentEl).setName("Existing Arrow ID").setDesc("Quickly pick a start ID already in this note.").addDropdown((dd) => {
+        for (const id of this.scanned.allStartIds) {
+          const isPending = this.scanned.pendingStartIds.includes(id);
+          const isBox = this.scanned.starts.get(id)?.isBox;
+          const suffix = [isPending ? "pending" : "", isBox ? "box" : ""].filter(Boolean).join(", ");
+          dd.addOption(id, suffix ? `${id} (${suffix})` : id);
+        }
+        if (this.scanned.allStartIds.includes(this.arrowId)) {
+          dd.setValue(this.arrowId);
+        }
+        dd.onChange((val) => {
+          this.arrowId = val;
+          this.endIsBox = this.scanned.starts.get(val)?.isBox ?? false;
+          this.renderForm();
+        });
+      });
+    }
+    new import_obsidian4.Setting(contentEl).setName("Arrow ID").setDesc("Unique name linking start and end (e.g. a1, flow1).").addText((text) => text.setPlaceholder("a1").setValue(this.arrowId).onChange((val) => {
+      this.arrowId = val.replace(/[{}|]/g, "").trim();
+    }));
+    if (this.role === "start") {
+      new import_obsidian4.Setting(contentEl).setName("Arrow Type").addDropdown((dd) => dd.addOption("margin", "margin (\u0E02\u0E2D\u0E1A\u0E0B\u0E49\u0E32\u0E22)").addOption("diagonal", "diagonal (\u0E40\u0E2A\u0E49\u0E19\u0E42\u0E04\u0E49\u0E07\u0E17\u0E41\u0E22\u0E07)").addOption("straight", "straight (\u0E40\u0E2A\u0E49\u0E19\u0E15\u0E23\u0E07)").addOption("straight,box", "straight,box (\u0E01\u0E25\u0E48\u0E2D\u0E07 + \u0E40\u0E2A\u0E49\u0E19\u0E15\u0E23\u0E07)").addOption("diagonal,box", "diagonal,box (\u0E01\u0E25\u0E48\u0E2D\u0E07 + \u0E40\u0E2A\u0E49\u0E19\u0E42\u0E04\u0E49\u0E07)").addOption("box", "margin,box (\u0E01\u0E25\u0E48\u0E2D\u0E07 + \u0E02\u0E2D\u0E1A\u0E0B\u0E49\u0E32\u0E22)").setValue(this.arrowType).onChange((val) => {
+        this.arrowType = val;
+        this.renderForm();
+      }));
+      const colorSetting = new import_obsidian4.Setting(contentEl).setName("Color").setDesc("Pick a preset swatch or type any CSS color.");
+      const swatchBar = colorSetting.controlEl.createDiv({
+        cls: "more-arrows-color-swatches"
+      });
+      for (const preset of COLOR_PRESETS) {
+        const btn = swatchBar.createEl("button", {
+          cls: "more-arrows-color-swatch",
+          attr: {
+            type: "button",
+            title: preset.label,
+            "aria-label": preset.label
+          }
+        });
+        btn.style.backgroundColor = preset.swatch;
+        if (this.color === preset.value) {
+          btn.addClass("is-active");
+        }
+        btn.onclick = () => {
+          this.color = preset.value;
+          this.renderForm();
+        };
+      }
+      new import_obsidian4.Setting(contentEl).setName("Custom Color").addText((text) => text.setPlaceholder("#1e90ff").setValue(this.color).onChange((val) => {
+        this.color = val.replace(/[{}|]/g, "").trim();
+      }));
+      if (this.arrowType.includes("box")) {
+        new import_obsidian4.Setting(contentEl).setName("Box Border Color (Optional)").setDesc("Leave empty to reuse the arrow color.").addText((text) => text.setPlaceholder("#60a5fa").setValue(this.boxColor).onChange((val) => {
+          this.boxColor = val.replace(/[{}|]/g, "").trim();
+        }));
+      }
+      new import_obsidian4.Setting(contentEl).setName("Label (Optional)").setDesc("Short text shown on the arrow line (e.g. \u0E16\u0E49\u0E32\u0E44\u0E1F\u0E14\u0E31\u0E1A, 24V DC).").addText((text) => text.setPlaceholder("\u0E40\u0E0A\u0E48\u0E19 \u0E16\u0E49\u0E32\u0E44\u0E1F\u0E14\u0E31\u0E1A \u0E2B\u0E23\u0E37\u0E2D 24V DC").setValue(this.label).onChange((val) => {
+        this.label = val.replace(/[{}|]/g, "");
+      }));
+      if (this.arrowType === "margin" || this.arrowType === "box") {
+        new import_obsidian4.Setting(contentEl).setName("Margin Track (0\u201330, Optional)").setDesc("Horizontal lane offset for parallel margin arrows.").addText((text) => text.setPlaceholder("0").setValue(this.track).onChange((val) => {
+          this.track = val.replace(/[^0-9]/g, "");
+        }));
+      }
+      new import_obsidian4.Setting(contentEl).setName("Start Arrowhead").addDropdown((dd) => dd.addOption("default", "Default (no head at start)").addOption("double", "Arrow at start (double-headed)").setValue(this.arrowhead === "double" ? "double" : "default").onChange((val) => {
+        this.arrowhead = val === "double" ? "double" : "default";
+      }));
+    } else {
+      new import_obsidian4.Setting(contentEl).setName("Box Target").setDesc("Wrap target text in a box ({id|box}...{/id}).").addToggle((toggle) => toggle.setValue(this.endIsBox).onChange((val) => {
+        this.endIsBox = val;
+      }));
+      new import_obsidian4.Setting(contentEl).setName("End Arrowhead").addDropdown((dd) => dd.addOption("default", "Default (with arrowhead)").addOption("no-arrow", "No arrowhead (no-arrow)").setValue(this.arrowhead === "no-arrow" ? "no-arrow" : "default").onChange((val) => {
+        this.arrowhead = val === "no-arrow" ? "no-arrow" : "default";
+      }));
+    }
+    new import_obsidian4.Setting(contentEl).addButton((btn) => btn.setButtonText("Insert").setCta().onClick(() => this.submit())).addButton((btn) => btn.setButtonText("Cancel").onClick(() => this.close()));
+  }
+  submit() {
+    const id = this.arrowId.trim() || this.scanned.nextAutoId;
+    const selection = this.editor.getSelection();
+    if (this.role === "start") {
+      const parts = [id];
+      const effectiveColor = this.color.trim() || this.plugin.settings.defaultArrowColor || "#1e90ff";
+      const isBox = this.arrowType.includes("box");
+      if (isBox && this.boxColor.trim()) {
+        parts.push(`${effectiveColor}, ${this.boxColor.trim()}`);
+      } else {
+        parts.push(effectiveColor);
+      }
+      if (this.arrowType !== "margin") {
+        parts.push(this.arrowType);
+      }
+      if ((this.arrowType === "margin" || this.arrowType === "box") && this.track.trim()) {
+        const parsedTrack = parseInt(this.track.trim(), 10);
+        if (!isNaN(parsedTrack) && parsedTrack >= 0 && parsedTrack <= 30) {
+          parts.push(parsedTrack.toString());
+        }
+      }
+      if (this.arrowhead === "double") {
+        parts.push("arrow");
+      }
+      if (this.label.trim()) {
+        parts.push(`label=${this.label.trim()}`);
+      }
+      const openTag = `{${parts.join("|")}}`;
+      if (isBox) {
+        const closeTag = `{/${id}}`;
+        if (selection) {
+          this.editor.replaceSelection(`${openTag}${selection}${closeTag}`);
+        } else {
+          const cursor = this.editor.getCursor();
+          this.editor.replaceSelection(`${openTag}${closeTag}`);
+          this.editor.setCursor({ line: cursor.line, ch: cursor.ch + openTag.length });
+        }
+      } else {
+        this.editor.replaceSelection(selection ? `${selection} ${openTag}` : openTag);
+      }
+      this.plugin.lastInsertedArrow = { id, isBox };
+      new import_obsidian4.Notice(`Inserted arrow start: ${id}`);
+    } else {
+      const isBox = this.endIsBox;
+      const parts = [id];
+      if (isBox) {
+        parts.push("box");
+      }
+      if (this.arrowhead === "no-arrow") {
+        parts.push("no-arrow");
+      }
+      const endTag = `{${parts.join("|")}}`;
+      if (isBox) {
+        const closeTag = `{/${id}}`;
+        if (selection) {
+          this.editor.replaceSelection(`${endTag}${selection}${closeTag}`);
+        } else {
+          const cursor = this.editor.getCursor();
+          this.editor.replaceSelection(`${endTag}${closeTag}`);
+          this.editor.setCursor({ line: cursor.line, ch: cursor.ch + endTag.length });
+        }
+      } else {
+        this.editor.replaceSelection(selection ? `${selection} ${endTag}` : endTag);
+      }
+      this.plugin.lastInsertedArrow = { id, isBox };
+      new import_obsidian4.Notice(`Inserted arrow end: ${id}`);
+    }
+    this.close();
+  }
+};
+
 // src/main.ts
-var ArrowsPlugin = class extends import_obsidian3.Plugin {
+var ArrowsPlugin = class extends import_obsidian5.Plugin {
+  constructor() {
+    super(...arguments);
+    this.lastInsertedArrow = null;
+  }
   async onload() {
     await this.loadSettings();
     this.addSettingTab(new ArrowsSettingTab(this.app, this));
@@ -1359,8 +2305,42 @@ var ArrowsPlugin = class extends import_obsidian3.Plugin {
       arrowsViewPlugin.extension
     ];
     this.registerEditorExtension(this.extensions);
+    this.readingViewManager = new ReadingViewArrowsManager(this.app.workspace, () => this.settings);
+    this.registerMarkdownPostProcessor((el, ctx) => {
+      this.readingViewManager.postProcess(el, ctx);
+    });
+    this.registerEvent(this.app.workspace.on("layout-change", () => {
+      this.readingViewManager.refreshAll();
+    }));
+    this.registerEvent(this.app.workspace.on("active-leaf-change", () => {
+      this.readingViewManager.refreshAll();
+    }));
+    this.addCommand({
+      id: "insert-arrow-quick",
+      name: "Insert arrow (Quick Insert)",
+      editorCallback: (editor) => {
+        new QuickInsertArrowModal(this.app, editor, this, "auto").open();
+      }
+    });
+    this.addCommand({
+      id: "insert-arrow-end",
+      name: "Insert matching arrow end",
+      editorCallback: (editor) => {
+        insertMatchingArrowEnd(editor, this);
+      }
+    });
+    this.addCommand({
+      id: "wrap-arrow-box",
+      name: "Wrap selection as arrow box",
+      editorCallback: (editor) => {
+        new QuickInsertArrowModal(this.app, editor, this, "box").open();
+      }
+    });
   }
   onunload() {
+    if (this.readingViewManager) {
+      this.readingViewManager.destroyAll();
+    }
   }
   async loadSettings() {
     this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
@@ -1374,6 +2354,9 @@ var ArrowsPlugin = class extends import_obsidian3.Plugin {
         effects: reconfigureArrowsConfig(this.settings)
       });
     });
+    if (this.readingViewManager) {
+      this.readingViewManager.refreshAll();
+    }
   }
   reloadArrowsViewPlugin() {
     iterateCM6(this.app.workspace, (view) => {
@@ -1381,5 +2364,8 @@ var ArrowsPlugin = class extends import_obsidian3.Plugin {
         effects: refreshAllArrows.of(null)
       });
     });
+    if (this.readingViewManager) {
+      this.readingViewManager.refreshAll();
+    }
   }
 };
