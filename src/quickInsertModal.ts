@@ -1,6 +1,11 @@
 import { App, Editor, Modal, Notice, Setting } from "obsidian";
 import ArrowsPlugin from "./main";
-import { arrowSourceToArrowIdentifierData } from "./utils";
+import { LabelOrientation } from "./settings";
+import {
+	arrowSourceToArrowIdentifierData,
+	serializeArrowEndTag,
+	serializeArrowStartTag
+} from "./utils";
 
 export interface LastInsertedArrowInfo {
 	id: string;
@@ -105,7 +110,7 @@ export function insertMatchingArrowEnd(editor: Editor, plugin: ArrowsPlugin) {
 
 	const selection = editor.getSelection();
 	if (isBox) {
-		const openTag = `{${targetId}|box}`;
+		const openTag = serializeArrowEndTag({ identifier: targetId, isBox: true });
 		const closeTag = `{/${targetId}}`;
 		if (selection) {
 			editor.replaceSelection(`${openTag}${selection}${closeTag}`);
@@ -115,7 +120,7 @@ export function insertMatchingArrowEnd(editor: Editor, plugin: ArrowsPlugin) {
 			editor.setCursor({ line: cursor.line, ch: cursor.ch + openTag.length });
 		}
 	} else {
-		const endTag = `{${targetId}}`;
+		const endTag = serializeArrowEndTag({ identifier: targetId, isBox: false });
 		editor.replaceSelection(selection ? `${selection} ${endTag}` : endTag);
 	}
 
@@ -134,6 +139,8 @@ export class QuickInsertArrowModal extends Modal {
 	private color: string;
 	private boxColor: string;
 	private label: string;
+	private labelOrientation: LabelOrientation;
+	private labelOrientationTouched = false;
 	private track: string;
 	private arrowhead: "default" | "double" | "no-arrow";
 	private endIsBox: boolean;
@@ -156,9 +163,18 @@ export class QuickInsertArrowModal extends Modal {
 		this.color = "#1e90ff";
 		this.boxColor = "";
 		this.label = "";
+		this.labelOrientation = this.getDefaultLabelOrientationForType(this.arrowType);
+		this.labelOrientationTouched = false;
 		this.track = "";
 		this.arrowhead = "default";
 		this.endIsBox = presetMode === "box" || hasSelection;
+	}
+
+	private getDefaultLabelOrientationForType(arrowType: string): LabelOrientation {
+		if (arrowType === "margin" || arrowType === "box") {
+			return this.plugin.settings.marginLabelOrientation ?? "vertical";
+		}
+		return "horizontal";
 	}
 
 	onOpen() {
@@ -252,6 +268,9 @@ export class QuickInsertArrowModal extends Modal {
 						.setValue(this.arrowType)
 						.onChange((val) => {
 							this.arrowType = val;
+							if (!this.labelOrientationTouched) {
+								this.labelOrientation = this.getDefaultLabelOrientationForType(val);
+							}
 							this.renderForm();
 						})
 				);
@@ -309,6 +328,8 @@ export class QuickInsertArrowModal extends Modal {
 					);
 			}
 
+			let orientationSettingEl: HTMLElement | null = null;
+
 			new Setting(contentEl)
 				.setName("Label (Optional)")
 				.setDesc("Short text shown on the arrow line (e.g. ถ้าไฟดับ, 24V DC).")
@@ -318,8 +339,56 @@ export class QuickInsertArrowModal extends Modal {
 						.setValue(this.label)
 						.onChange((val) => {
 							this.label = val.replace(/[{}|]/g, "");
+							if (orientationSettingEl) {
+								orientationSettingEl.toggleClass("is-hidden", this.label.trim().length === 0);
+							}
 						})
 				);
+
+			const orientationSetting = new Setting(contentEl)
+				.setName("Label Orientation")
+				.setDesc("แนวข้อความของป้ายกำกับบนเส้นลูกศร");
+			orientationSettingEl = orientationSetting.settingEl;
+			orientationSettingEl.toggleClass("is-hidden", this.label.trim().length === 0);
+
+			const segmentedGroup = orientationSetting.controlEl.createDiv({
+				cls: "more-arrows-segmented",
+				attr: {
+					role: "group",
+					"aria-label": "Label Orientation"
+				}
+			});
+
+			const horizontalBtn = segmentedGroup.createEl("button", {
+				text: "แนวนอน",
+				cls: "more-arrows-segmented-btn",
+				attr: { type: "button" }
+			});
+			const verticalBtn = segmentedGroup.createEl("button", {
+				text: "แนวตั้ง",
+				cls: "more-arrows-segmented-btn",
+				attr: { type: "button" }
+			});
+
+			const syncSegmentedActive = () => {
+				const isHoriz = this.labelOrientation === "horizontal";
+				horizontalBtn.toggleClass("is-active", isHoriz);
+				horizontalBtn.setAttribute("aria-pressed", String(isHoriz));
+				verticalBtn.toggleClass("is-active", !isHoriz);
+				verticalBtn.setAttribute("aria-pressed", String(!isHoriz));
+			};
+			syncSegmentedActive();
+
+			horizontalBtn.onclick = () => {
+				this.labelOrientation = "horizontal";
+				this.labelOrientationTouched = true;
+				syncSegmentedActive();
+			};
+			verticalBtn.onclick = () => {
+				this.labelOrientation = "vertical";
+				this.labelOrientationTouched = true;
+				syncSegmentedActive();
+			};
 
 			if (this.arrowType === "margin" || this.arrowType === "box") {
 				new Setting(contentEl)
@@ -386,36 +455,32 @@ export class QuickInsertArrowModal extends Modal {
 		const selection = this.editor.getSelection();
 
 		if (this.role === "start") {
-			const parts: string[] = [id];
 			const effectiveColor = this.color.trim() || this.plugin.settings.defaultArrowColor || "#1e90ff";
 			const isBox = this.arrowType.includes("box");
-
-			if (isBox && this.boxColor.trim()) {
-				parts.push(`${effectiveColor}, ${this.boxColor.trim()}`);
-			} else {
-				parts.push(effectiveColor);
-			}
-
-			if (this.arrowType !== "margin") {
-				parts.push(this.arrowType);
-			}
+			let parsedTrack: number | undefined;
 
 			if ((this.arrowType === "margin" || this.arrowType === "box") && this.track.trim()) {
-				const parsedTrack = parseInt(this.track.trim(), 10);
-				if (!isNaN(parsedTrack) && parsedTrack >= 0 && parsedTrack <= 30) {
-					parts.push(parsedTrack.toString());
+				const candidate = parseInt(this.track.trim(), 10);
+				if (!isNaN(candidate) && candidate >= 0 && candidate <= 30) {
+					parsedTrack = candidate;
 				}
 			}
 
-			if (this.arrowhead === "double") {
-				parts.push("arrow");
-			}
-
-			if (this.label.trim()) {
-				parts.push(`label=${this.label.trim()}`);
-			}
-
-			const openTag = `{${parts.join("|")}}`;
+			const trimmedLabel = this.label.trim();
+			const openTag = serializeArrowStartTag(
+				{
+					identifier: id,
+					color: effectiveColor,
+					boxColor: isBox ? this.boxColor.trim() || undefined : undefined,
+					type: this.arrowType,
+					isBox,
+					track: parsedTrack,
+					arrowArrowhead: this.arrowhead === "double" ? "arrow" : undefined,
+					label: trimmedLabel || undefined,
+					labelOrientation: trimmedLabel ? this.labelOrientation : undefined
+				},
+				this.getDefaultLabelOrientationForType(this.arrowType)
+			);
 			if (isBox) {
 				const closeTag = `{/${id}}`;
 				if (selection) {
@@ -433,14 +498,11 @@ export class QuickInsertArrowModal extends Modal {
 			new Notice(`Inserted arrow start: ${id}`);
 		} else {
 			const isBox = this.endIsBox;
-			const parts: string[] = [id];
-			if (isBox) {
-				parts.push("box");
-			}
-			if (this.arrowhead === "no-arrow") {
-				parts.push("no-arrow");
-			}
-			const endTag = `{${parts.join("|")}}`;
+			const endTag = serializeArrowEndTag({
+				identifier: id,
+				isBox,
+				arrowArrowhead: this.arrowhead === "no-arrow" ? "no-arrow" : undefined
+			});
 
 			if (isBox) {
 				const closeTag = `{/${id}}`;

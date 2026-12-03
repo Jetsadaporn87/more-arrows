@@ -39,15 +39,41 @@ export default class ArrowsPlugin extends Plugin {
 
 		this.registerEvent(
 			this.app.workspace.on("layout-change", () => {
-				this.readingViewManager.refreshAll();
+				this.readingViewManager.scheduleRefreshAll();
 			})
 		);
 
 		this.registerEvent(
 			this.app.workspace.on("active-leaf-change", () => {
-				this.readingViewManager.refreshAll();
+				this.readingViewManager.scheduleRefreshAll();
 			})
 		);
+
+		this.registerEvent(
+			this.app.workspace.on("file-open", () => {
+				this.readingViewManager.invalidateCaches();
+				this.readingViewManager.scheduleRefreshAll();
+			})
+		);
+
+		this.registerEvent(
+			this.app.workspace.on("editor-change", () => {
+				this.readingViewManager.invalidateCaches();
+			})
+		);
+
+		this.registerEvent(
+			this.app.vault.on("modify", (file) => {
+				const activeFile = this.app.workspace.getActiveFile();
+				if (activeFile && file.path === activeFile.path) {
+					this.readingViewManager.invalidateCaches();
+				}
+			})
+		);
+
+		this.app.workspace.onLayoutReady(() => {
+			this.readingViewManager.scheduleRefreshAll();
+		});
 
 		this.addCommand({
 			id: "insert-arrow-quick",

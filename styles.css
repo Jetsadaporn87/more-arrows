@@ -36,14 +36,14 @@
 
 body.is-mobile .markdown-source-view.mod-cm6 .cm-contentContainer .cm-content,
 body.is-mobile .markdown-preview-view .markdown-preview-sizer {
-    padding-left: 24px !important;
-    padding-right: 18px !important;
+    padding-left: 34px !important;
+    padding-right: 24px !important;
 }
 
 .more-arrows-label-bg {
     fill: var(--background-primary);
-    fill-opacity: 0.92;
-    stroke-width: 1.25px;
+    fill-opacity: 1;
+    stroke: none;
 }
 
 .more-arrows-label-text {
@@ -74,6 +74,41 @@ body.is-mobile .markdown-preview-view .markdown-preview-sizer {
 .more-arrows-color-swatch.is-active {
     border-color: var(--text-normal);
     transform: scale(1.1);
+}
+
+.more-arrows-quick-modal .setting-item.is-hidden {
+    display: none;
+}
+
+.more-arrows-segmented {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px;
+    border-radius: 8px;
+    background: var(--background-modifier-form-field);
+    border: 1px solid var(--background-modifier-border);
+}
+
+.more-arrows-segmented-btn {
+    min-height: 32px;
+    padding: 4px 12px;
+    border-radius: 6px;
+    border: none;
+    background: transparent;
+    color: var(--text-normal);
+    box-shadow: none;
+    cursor: pointer;
+    font-weight: 500;
+}
+
+body.is-mobile .more-arrows-segmented-btn {
+    min-height: 36px;
+}
+
+.more-arrows-segmented-btn.is-active {
+    background: var(--interactive-accent);
+    color: var(--text-on-accent);
 }
 
 .arrows-custom-colors-input textarea {

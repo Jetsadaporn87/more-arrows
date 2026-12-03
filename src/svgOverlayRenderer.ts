@@ -1,4 +1,5 @@
 import * as constants from "./consts";
+import { LabelOrientation } from "./settings";
 import { Point } from "./svgPathGenerator";
 import { MarkerKind } from "./utils";
 
@@ -11,6 +12,18 @@ export interface SvgArrowEntry {
 	signature: string;
 }
 
+export interface LabelLayoutHint {
+	/** Right-edge ceiling (e.g. textLeft - 8 for margin arrows) so pills do not overlap text when space permits. */
+	maxRight?: number;
+	/** Preferred right edge when placing a margin label to the left of trunkX (e.g. trunkX - 6). */
+	preferRight?: number;
+	/** Straight segment vector so short vertical arrows can place the pill beside the shaft instead of hiding it. */
+	segmentDx?: number;
+	segmentDy?: number;
+	/** Text orientation for the label pill. */
+	orientation?: LabelOrientation;
+}
+
 export interface ArrowRenderSpec {
 	key: string;
 	pathD: string;
@@ -20,6 +33,7 @@ export interface ArrowRenderSpec {
 	endMarker: MarkerKind | null;
 	label?: string;
 	labelPoint?: Point;
+	labelHint?: LabelLayoutHint;
 }
 
 export interface OverlayHorizontalBounds {
@@ -70,8 +84,17 @@ export class SvgOverlayRenderer {
 				? this.ensureMarker(spec.endMarker === "arrow" ? "arrow-end" : "disc", spec.color)
 				: "";
 
+			const hintKey = spec.labelHint
+				? [
+					spec.labelHint.maxRight?.toFixed(1) ?? "",
+					spec.labelHint.preferRight?.toFixed(1) ?? "",
+					spec.labelHint.segmentDx?.toFixed(1) ?? "",
+					spec.labelHint.segmentDy?.toFixed(1) ?? "",
+					spec.labelHint.orientation ?? ""
+				].join(",")
+				: "";
 			const labelKey = spec.label && spec.labelPoint
-				? `${spec.label}@${spec.labelPoint.x.toFixed(1)},${spec.labelPoint.y.toFixed(1)}@${bounds.minSafeX.toFixed(0)},${bounds.maxSafeX.toFixed(0)}`
+				? `${spec.label}@${spec.labelPoint.x.toFixed(1)},${spec.labelPoint.y.toFixed(1)}@${bounds.minSafeX.toFixed(0)},${bounds.maxSafeX.toFixed(0)}@${hintKey}`
 				: "";
 			const signature = [
 				spec.pathD,
@@ -104,7 +127,8 @@ export class SvgOverlayRenderer {
 							spec.labelPoint,
 							spec.color,
 							spec.opacity,
-							bounds
+							bounds,
+							spec.labelHint
 						);
 					}
 					existing.signature = signature;
@@ -130,7 +154,8 @@ export class SvgOverlayRenderer {
 						spec.labelPoint,
 						spec.color,
 						spec.opacity,
-						bounds
+						bounds,
+						spec.labelHint
 					);
 				}
 				newArrows.set(spec.key, entry);
@@ -191,7 +216,8 @@ export class SvgOverlayRenderer {
 		point: Point,
 		color: string,
 		opacity: string,
-		bounds: OverlayHorizontalBounds
+		bounds: OverlayHorizontalBounds,
+		hint?: LabelLayoutHint
 	): SVGGElement {
 		const group = document.createElementNS(SVG_NS, "g");
 		group.classList.add(constants.ARROW_LABEL_CLASS);
@@ -201,7 +227,6 @@ export class SvgOverlayRenderer {
 		rect.classList.add(constants.ARROW_LABEL_BG_CLASS);
 		rect.setAttribute("rx", "4");
 		rect.setAttribute("ry", "4");
-		rect.style.stroke = color;
 
 		const text = document.createElementNS(SVG_NS, "text");
 		text.classList.add(constants.ARROW_LABEL_TEXT_CLASS);
@@ -230,25 +255,75 @@ export class SvgOverlayRenderer {
 		}
 
 		const padX = 6;
-		const padY = 3;
+		const padY = 2;
 		const boxW = textWidth + padX * 2;
 		const boxH = textHeight + padY * 2;
+		const isVertical = hint?.orientation === "vertical";
+		const visualW = isVertical ? boxH : boxW;
+		const visualH = isVertical ? boxW : boxH;
 
 		let cx = point.x;
-		const minCx = bounds.minSafeX + boxW / 2;
-		const maxCx = bounds.maxSafeX - boxW / 2;
+		const minCx = bounds.minSafeX + visualW / 2;
+		const maxCx = bounds.maxSafeX - visualW / 2;
+
+		// Short near-vertical straight arrows: place pill beside the shaft so it doesn't hide the arrow
+		if (hint?.segmentDx !== undefined && hint?.segmentDy !== undefined) {
+			const segDist = Math.hypot(hint.segmentDx, hint.segmentDy);
+			if (segDist < visualH + 18 && Math.abs(hint.segmentDx) < visualW * 0.6) {
+				const rightCx = point.x + visualW / 2 + 8;
+				const leftCx = point.x - visualW / 2 - 8;
+				if (rightCx <= maxCx) {
+					cx = rightCx;
+				} else if (leftCx >= minCx) {
+					cx = leftCx;
+				}
+			}
+		}
+
+		// Margin arrows:
+		// - Vertical: stay centered on point.x (trunkX) while clamping within [minCx, maxRight - visualW / 2]
+		// - Horizontal: align left of trunkX (or at most textLeft - 8) so horizontal text doesn't overlap paragraph
+		if (isVertical) {
+			if (hint?.maxRight !== undefined) {
+				const upperCx = hint.maxRight - visualW / 2;
+				cx = minCx <= upperCx ? Math.max(minCx, Math.min(cx, upperCx)) : minCx;
+			}
+		} else if (hint?.preferRight !== undefined) {
+			const preferredCx = hint.preferRight - visualW / 2;
+			const upperCx = hint.maxRight !== undefined ? hint.maxRight - visualW / 2 : maxCx;
+			if (minCx <= upperCx) {
+				cx = Math.max(minCx, Math.min(upperCx, preferredCx));
+			} else {
+				cx = minCx;
+			}
+		} else if (hint?.maxRight !== undefined) {
+			const upperCx = hint.maxRight - visualW / 2;
+			cx = minCx <= upperCx ? Math.min(cx, upperCx) : minCx;
+		}
+
 		if (minCx <= maxCx) {
 			cx = Math.max(minCx, Math.min(maxCx, cx));
 		}
 		const cy = point.y;
 
-		rect.setAttribute("x", (cx - boxW / 2).toFixed(2));
-		rect.setAttribute("y", (cy - boxH / 2).toFixed(2));
-		rect.setAttribute("width", boxW.toFixed(2));
-		rect.setAttribute("height", boxH.toFixed(2));
+		if (isVertical) {
+			group.setAttribute("transform", `translate(${cx.toFixed(2)}, ${cy.toFixed(2)}) rotate(-90)`);
+			rect.setAttribute("x", (-boxW / 2).toFixed(2));
+			rect.setAttribute("y", (-boxH / 2).toFixed(2));
+			rect.setAttribute("width", boxW.toFixed(2));
+			rect.setAttribute("height", boxH.toFixed(2));
 
-		text.setAttribute("x", cx.toFixed(2));
-		text.setAttribute("y", cy.toFixed(2));
+			text.setAttribute("x", "0");
+			text.setAttribute("y", "0");
+		} else {
+			rect.setAttribute("x", (cx - boxW / 2).toFixed(2));
+			rect.setAttribute("y", (cy - boxH / 2).toFixed(2));
+			rect.setAttribute("width", boxW.toFixed(2));
+			rect.setAttribute("height", boxH.toFixed(2));
+
+			text.setAttribute("x", cx.toFixed(2));
+			text.setAttribute("y", cy.toFixed(2));
+		}
 
 		return group;
 	}

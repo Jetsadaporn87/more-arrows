@@ -2,18 +2,21 @@ import { App, PluginSettingTab, Setting, debounce } from 'obsidian';
 import ArrowsPlugin from './main';
 
 export type DiagonalArrowStyle = "straight" | "fluid" | "arc" | "magnet";
+export type LabelOrientation = "horizontal" | "vertical";
 
 export interface ArrowsPluginSettings {
 	defaultArrowColor: string;
 	diagonalArrowStyle: DiagonalArrowStyle;
 	userDefinedColors: string;
+	marginLabelOrientation: LabelOrientation;
 }
 
 
 export const DEFAULT_SETTINGS: ArrowsPluginSettings = {
 	defaultArrowColor: "var(--text-normal)",
 	diagonalArrowStyle: "fluid",
-	userDefinedColors: ""
+	userDefinedColors: "",
+	marginLabelOrientation: "vertical"
 }
 
 
@@ -58,6 +61,22 @@ export class ArrowsSettingTab extends PluginSettingTab {
 				this.plugin.reloadArrowsViewPlugin();
 				await this.plugin.saveSettings();
 			}));
+
+		new Setting(containerEl)
+			.setName('Margin label orientation')
+			.setDesc('Default text orientation for labels on margin arrows.')
+			.addDropdown(text => text
+				.addOptions({
+					vertical: "Vertical (แนวตั้ง -90°)",
+					horizontal: "Horizontal (แนวนอน)"
+				})
+				.setValue(this.plugin.settings.marginLabelOrientation)
+				.onChange(async (value) => {
+					this.plugin.settings.marginLabelOrientation = value as LabelOrientation;
+					this.plugin.reconfigureArrowsConfig();
+					this.plugin.reloadArrowsViewPlugin();
+					await this.plugin.saveSettings();
+				}));
 
 
 		const customColorsSetting = new Setting(containerEl)

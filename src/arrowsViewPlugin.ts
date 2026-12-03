@@ -240,7 +240,8 @@ export class ArrowsViewPlugin {
                             tagName: "span",
                             class: constants.ARROW_BOX_CLASS,
                             attributes: {
-                                style: `border-color: ${effectiveBoxColor};`
+                                style: `border-color: ${effectiveBoxColor};`,
+                                "data-arrow-box-for": String(start.from)
                             }
                         }).range(start.to, boxClosing.from);
                         
@@ -264,7 +265,8 @@ export class ArrowsViewPlugin {
                                 tagName: "span",
                                 class: constants.ARROW_BOX_CLASS,
                                 attributes: {
-                                    style: `border-color: ${effectiveBoxColor};`
+                                    style: `border-color: ${effectiveBoxColor};`,
+                                    "data-arrow-box-for": String(end.from)
                                 }
                             }).range(end.to, boxClosing.from);
                             
@@ -314,7 +316,7 @@ export class ArrowsViewPlugin {
                     // If this identifier has isBox, use an invisible circle that can still be a target for arrows
                     if (arrowIdentifier.arrowData.isBox) {
                         deco = Decoration.replace({
-                            widget: new InvisibleCircle(arrowIdentifier.arrowData),
+                            widget: new InvisibleCircle(arrowIdentifier.arrowData, arrowIdentifier.from),
                             inclusive: false,
                             block: false,
                             arrowIdentifierPosData: arrowIdentifier,
@@ -323,7 +325,7 @@ export class ArrowsViewPlugin {
                     }
                     else {
                         deco = Decoration.replace({
-                            widget: new PrettifiedCircle(color, arrowIdentifier.arrowData),
+                            widget: new PrettifiedCircle(color, arrowIdentifier.arrowData, arrowIdentifier.from),
                             inclusive: false,
                             block: false,
                             arrowIdentifierPosData: arrowIdentifier,
@@ -335,6 +337,9 @@ export class ArrowsViewPlugin {
                     deco = Decoration.mark({
                         tagName: "span",
                         class: constants.ARROW_IDENTIFIER_CLASS,
+                        attributes: {
+                            "data-arrow-pos": String(arrowIdentifier.from)
+                        },
                         arrowIdentifierPosData: arrowIdentifier
                     }).range(arrowIdentifier.from, arrowIdentifier.to);
                 }
@@ -389,22 +394,25 @@ export const arrowsViewPlugin = ViewPlugin.fromClass(
 class PrettifiedCircle extends WidgetType {
     private readonly color: string;
     private readonly arrowIdentifierData: ArrowIdentifierData;
+    private readonly pos: number;
 
-    constructor(color: string, arrowIdentifierData: ArrowIdentifierData) {
+    constructor(color: string, arrowIdentifierData: ArrowIdentifierData, pos: number) {
         super();
 
         this.color = color;
         this.arrowIdentifierData = arrowIdentifierData;
+        this.pos = pos;
     }
 
     eq(other: PrettifiedCircle) {
-        return (other.color === this.color);
+        return other.color === this.color && other.pos === this.pos;
     }
 
     toDOM() {
         const span = document.createElement("span");
         span.style.color = this.color;
         span.className = constants.ARROW_IDENTIFIER_PRETTIFIED_CIRCLE_CLASS;
+        span.setAttribute("data-arrow-pos", String(this.pos));
 
         span.textContent = "●" // •
         return span;
@@ -437,19 +445,22 @@ class EmptyWidget extends WidgetType {
 
 class InvisibleCircle extends WidgetType {
     private readonly arrowIdentifierData: ArrowIdentifierData;
+    private readonly pos: number;
 
-    constructor(arrowIdentifierData: ArrowIdentifierData) {
+    constructor(arrowIdentifierData: ArrowIdentifierData, pos: number) {
         super();
         this.arrowIdentifierData = arrowIdentifierData;
+        this.pos = pos;
     }
 
     eq(other: InvisibleCircle) {
-        return true;
+        return other.pos === this.pos;
     }
 
     toDOM() {
         const span = document.createElement("span");
         span.className = constants.ARROW_IDENTIFIER_PRETTIFIED_CIRCLE_CLASS;
+        span.setAttribute("data-arrow-pos", String(this.pos));
         span.style.opacity = "0";
         span.style.width = "0";
         span.style.height = "0";

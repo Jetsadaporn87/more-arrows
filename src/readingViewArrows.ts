@@ -1,7 +1,7 @@
-import { MarkdownPostProcessorContext, MarkdownView, Workspace } from "obsidian";
+import { MarkdownPostProcessorContext, MarkdownRenderChild, MarkdownView, Workspace } from "obsidian";
 import * as constants from "./consts";
 import { ArrowsPluginSettings } from "./settings";
-import { ArrowRenderSpec, SvgOverlayRenderer } from "./svgOverlayRenderer";
+import { ArrowRenderSpec, LabelLayoutHint, SvgOverlayRenderer } from "./svgOverlayRenderer";
 import {
 	GeneratedArrowPath,
 	Point,
@@ -12,8 +12,10 @@ import {
 } from "./svgPathGenerator";
 import {
 	ArrowIdentifierData,
+	OffscreenPosition,
 	arrowSourceToArrowIdentifierData,
 	colorToEffectiveColor,
+	getEffectiveLabelOrientation,
 	getStartEndMarkers
 } from "./utils";
 
@@ -27,9 +29,24 @@ const EXCLUDED_ANCESTOR_SELECTOR = [
 	"svg",
 	".math",
 	".MathJax",
+	".frontmatter-container",
+	".metadata-container",
 	`.${constants.RV_TOKEN_CLASS}`,
 	`.${constants.RV_BOX_CLASS}`
 ].join(", ");
+
+class ArrowPreviewRenderChild extends MarkdownRenderChild {
+	private onMount: () => void;
+
+	constructor(containerEl: HTMLElement, onMount: () => void) {
+		super(containerEl);
+		this.onMount = onMount;
+	}
+
+	onload() {
+		this.onMount();
+	}
+}
 
 interface RvAnchorItem {
 	el: HTMLElement;
@@ -53,20 +70,107 @@ interface RvHostOrigin {
 	contentRight: number;
 }
 
+interface CachedEndAnchor {
+	arrowData: ArrowIdentifierData;
+	rect: Rect;
+	blockLeft: number | null;
+}
+
+interface CachedArrowAnchor {
+	startArrowData?: ArrowIdentifierData;
+	startRect?: Rect;
+	startBlockLeft?: number | null;
+	ends: CachedEndAnchor[];
+	textLeft?: number;
+}
+
+interface DocArrowMeta {
+	start: ArrowIdentifierData;
+	ends: ArrowIdentifierData[];
+	startBeforeEnd: boolean;
+}
+
+function parseDocArrowMeta(docText: string): Map<string, DocArrowMeta> {
+	const cleaned = docText
+		.replace(/```[\s\S]*?```/g, "")
+		.replace(/`[^`\n]*`/g, "");
+	const temp = new Map<
+		string,
+		{ start?: ArrowIdentifierData; startIdx?: number; ends: ArrowIdentifierData[]; firstEndIdx?: number }
+	>();
+
+	ARROW_SOURCE_REGEX.lastIndex = 0;
+	let match: RegExpExecArray | null;
+	while ((match = ARROW_SOURCE_REGEX.exec(cleaned)) !== null) {
+		const rawSource = match[1];
+		if (!rawSource.trim()) continue;
+		const data = arrowSourceToArrowIdentifierData(rawSource);
+		if (!data.identifier || data.isBoxClosing) continue;
+
+		let entry = temp.get(data.identifier);
+		if (!entry) {
+			entry = { ends: [] };
+			temp.set(data.identifier, entry);
+		}
+
+		if (data.isStart) {
+			if (entry.start && data.isBox) {
+				if (entry.firstEndIdx === undefined) entry.firstEndIdx = match.index;
+				entry.ends.push(data);
+			} else {
+				entry.start = data;
+				entry.startIdx = match.index;
+			}
+		} else {
+			if (entry.firstEndIdx === undefined) entry.firstEndIdx = match.index;
+			entry.ends.push(data);
+		}
+	}
+
+	const result = new Map<string, DocArrowMeta>();
+	for (const [id, entry] of temp.entries()) {
+		if (!entry.start || entry.ends.length === 0) continue;
+		const startBeforeEnd =
+			entry.startIdx !== undefined && entry.firstEndIdx !== undefined
+				? entry.startIdx <= entry.firstEndIdx
+				: true;
+		result.set(id, {
+			start: entry.start,
+			ends: entry.ends,
+			startBeforeEnd
+		});
+	}
+	return result;
+}
+
 class ReadingViewInstance {
 	private previewView: HTMLElement;
 	private svgHost: HTMLElement;
 	private svg: SVGSVGElement;
 	private renderer: SvgOverlayRenderer;
 	private getSettings: () => ArrowsPluginSettings;
+	private onNodesAdded?: (root: HTMLElement) => void;
+	private getDocText?: () => string | null;
 	private resizeObserver: ResizeObserver | null = null;
 	private mutationObserver: MutationObserver | null = null;
 	private rafId: number | null = null;
 	private isRendering = false;
+	private anchorCache: Map<string, CachedArrowAnchor> = new Map();
+	private docArrowMeta: Map<string, DocArrowMeta> = new Map();
+	private docMetaDirty = true;
+	private lastPreviewWidth = 0;
+	private lastHostWidth = 0;
 
-	constructor(previewView: HTMLElement, getSettings: () => ArrowsPluginSettings) {
+	constructor(
+		previewView: HTMLElement,
+		getSettings: () => ArrowsPluginSettings,
+		onNodesAdded?: (root: HTMLElement) => void,
+		getDocText?: () => string | null
+	) {
 		this.previewView = previewView;
 		this.getSettings = getSettings;
+		this.onNodesAdded = onNodesAdded;
+		this.getDocText = getDocText;
 
 		const sizer = previewView.querySelector(".markdown-preview-sizer");
 		this.svgHost = sizer instanceof HTMLElement ? sizer : previewView;
@@ -81,8 +185,20 @@ class ReadingViewInstance {
 		this.setupObservers();
 	}
 
+	setGetDocText(getDocText?: () => string | null) {
+		if (getDocText && !this.getDocText) {
+			this.getDocText = getDocText;
+			this.docMetaDirty = true;
+		}
+	}
+
+	clearCache() {
+		this.anchorCache.clear();
+		this.docMetaDirty = true;
+	}
+
 	isConnected(): boolean {
-		return this.previewView.isConnected && this.svg.isConnected;
+		return this.previewView.isConnected;
 	}
 
 	scheduleRender() {
@@ -108,31 +224,119 @@ class ReadingViewInstance {
 			this.mutationObserver.disconnect();
 			this.mutationObserver = null;
 		}
+		this.anchorCache.clear();
+		this.docArrowMeta.clear();
 		this.renderer.removeAllArrows();
 		this.svg.remove();
 	}
 
-	private setupObservers() {
-		if (typeof ResizeObserver !== "undefined") {
-			this.resizeObserver = new ResizeObserver(() => {
-				this.scheduleRender();
-			});
+	private observeHost() {
+		if (this.resizeObserver) {
+			this.resizeObserver.disconnect();
 			this.resizeObserver.observe(this.svgHost);
 			if (this.svgHost !== this.previewView) {
 				this.resizeObserver.observe(this.previewView);
 			}
 		}
 
+		if (this.mutationObserver) {
+			this.mutationObserver.disconnect();
+			this.mutationObserver.observe(this.svgHost, { childList: true, subtree: true });
+		}
+	}
+
+	private ensureSvgAttached() {
+		const sizer = this.previewView.querySelector(".markdown-preview-sizer");
+		const targetHost = sizer instanceof HTMLElement ? sizer : this.previewView;
+		const hostChanged = targetHost !== this.svgHost;
+
+		if (hostChanged) {
+			this.svgHost = targetHost;
+		}
+
+		if (!this.svg.isConnected || this.svg.parentElement !== this.svgHost) {
+			this.svgHost.appendChild(this.svg);
+		}
+
+		if (hostChanged) {
+			this.observeHost();
+		}
+
+		this.mutationObserver?.takeRecords();
+	}
+
+	private setupObservers() {
+		if (typeof ResizeObserver !== "undefined") {
+			this.resizeObserver = new ResizeObserver(() => {
+				const previewWidth = Math.round(this.previewView.getBoundingClientRect().width);
+				const hostWidth = Math.round(this.svgHost.getBoundingClientRect().width);
+				if (previewWidth === 0) return;
+
+				const widthChanged =
+					Math.abs(previewWidth - this.lastPreviewWidth) > 1 ||
+					Math.abs(hostWidth - this.lastHostWidth) > 1;
+				if (!widthChanged) return;
+
+				if (this.lastPreviewWidth > 0) {
+					this.anchorCache.clear();
+				}
+				this.lastPreviewWidth = previewWidth;
+				this.lastHostWidth = hostWidth;
+				this.scheduleRender();
+			});
+		}
+
 		if (typeof MutationObserver !== "undefined") {
 			this.mutationObserver = new MutationObserver((mutations) => {
 				if (this.isRendering) return;
-				const relevant = mutations.some((m) => m.target !== this.svg && !this.svg.contains(m.target));
+
+				let relevant = false;
+				const toScan = new Set<HTMLElement>();
+
+				for (const m of mutations) {
+					const targetEl = m.target instanceof HTMLElement ? m.target : m.target.parentElement;
+					if (
+						m.target === this.svg ||
+						this.svg.contains(m.target) ||
+						targetEl?.closest(`.${constants.RV_TOKEN_CLASS}, .${constants.RV_BOX_CLASS}`)
+					) {
+						continue;
+					}
+
+					relevant = true;
+					for (const added of Array.from(m.addedNodes)) {
+						if (added instanceof HTMLElement) {
+							if (
+								this.svg.contains(added) ||
+								added.classList.contains(constants.RV_TOKEN_CLASS) ||
+								added.classList.contains(constants.RV_BOX_CLASS)
+							) {
+								continue;
+							}
+							toScan.add(added);
+						} else if (
+							added instanceof Text &&
+							m.target instanceof HTMLElement &&
+							!this.svg.contains(m.target) &&
+							!m.target.closest(`.${constants.RV_TOKEN_CLASS}, .${constants.RV_BOX_CLASS}`)
+						) {
+							toScan.add(m.target);
+						}
+					}
+				}
+
+				if (this.onNodesAdded && toScan.size > 0) {
+					toScan.forEach((node) => this.onNodesAdded?.(node));
+				}
+
 				if (relevant) {
+					this.mutationObserver?.takeRecords();
 					this.scheduleRender();
 				}
 			});
-			this.mutationObserver.observe(this.svgHost, { childList: true, subtree: false });
 		}
+
+		this.observeHost();
 	}
 
 	private render() {
@@ -140,79 +344,300 @@ class ReadingViewInstance {
 		this.isRendering = true;
 
 		try {
+			this.ensureSvgAttached();
+			const previewRect = this.previewView.getBoundingClientRect();
+			if (previewRect.width === 0 && previewRect.height === 0) return;
+
+			const previewWidth = Math.round(previewRect.width);
+			const hostWidth = Math.round(this.svgHost.getBoundingClientRect().width);
+			if (
+				this.lastPreviewWidth > 0 &&
+				(Math.abs(previewWidth - this.lastPreviewWidth) > 1 ||
+					Math.abs(hostWidth - this.lastHostWidth) > 1)
+			) {
+				this.anchorCache.clear();
+			}
+			this.lastPreviewWidth = previewWidth;
+			this.lastHostWidth = hostWidth;
+
+			if (this.docMetaDirty) {
+				const docText = this.getDocText?.();
+				if (typeof docText === "string") {
+					this.docArrowMeta = parseDocArrowMeta(docText);
+					this.docMetaDirty = false;
+				}
+			}
+
 			const settings = this.getSettings();
 			const collections = this.collectAnchors();
 			const origin = this.getHostOrigin();
+			const visibleTop = previewRect.top - origin.top;
+			const visibleBottom = previewRect.bottom - origin.top;
 			const specs: ArrowRenderSpec[] = [];
 
-			for (const collection of collections) {
-				const start = collection.start;
-				const isResolved = Boolean(start && collection.ends.length > 0);
+			const domMap = new Map<string, RvArrowCollection>();
+			for (const col of collections) {
+				domMap.set(col.identifier, col);
+			}
+			const allIds = new Set<string>([...domMap.keys(), ...this.anchorCache.keys()]);
 
-				if (!isResolved || !start) {
-					this.applyUnresolvedState(collection);
+			for (const id of allIds) {
+				const domCol = domMap.get(id);
+				let cached = this.anchorCache.get(id);
+				const docMeta = this.docArrowMeta.get(id);
+
+				let liveStartRect: Rect | null = null;
+				let liveStartBlockLeft: number | null = null;
+				if (domCol?.start) {
+					const r = this.domRectToSvgRect(domCol.start.el.getBoundingClientRect(), origin);
+					if (r.width > 0 || r.height > 0) {
+						liveStartRect = r;
+						liveStartBlockLeft = this.getBlockLeft(domCol.start.el, origin);
+					}
+				}
+
+				const liveEnds: Array<{ item: RvAnchorItem; rect: Rect; blockLeft: number | null }> = [];
+				if (domCol) {
+					for (const endItem of domCol.ends) {
+						const r = this.domRectToSvgRect(endItem.el.getBoundingClientRect(), origin);
+						if (r.width > 0 || r.height > 0) {
+							liveEnds.push({
+								item: endItem,
+								rect: r,
+								blockLeft: this.getBlockLeft(endItem.el, origin)
+							});
+						}
+					}
+				}
+
+				if (liveStartRect || liveEnds.length > 0) {
+					if (!cached) {
+						cached = { ends: [] };
+						this.anchorCache.set(id, cached);
+					}
+					if (domCol?.start && liveStartRect) {
+						cached.startArrowData = domCol.start.arrowData;
+						cached.startRect = liveStartRect;
+						cached.startBlockLeft = liveStartBlockLeft;
+					}
+					if (liveEnds.length > 0) {
+						if (liveEnds.length >= cached.ends.length) {
+							cached.ends = liveEnds.map((e) => ({
+								arrowData: e.item.arrowData,
+								rect: e.rect,
+								blockLeft: e.blockLeft
+							}));
+						} else {
+							for (const le of liveEnds) {
+								let bestIdx = -1;
+								let bestDist = 40;
+								for (let idx = 0; idx < cached.ends.length; idx++) {
+									const d = Math.abs(cached.ends[idx].rect.top - le.rect.top);
+									if (d < bestDist) {
+										bestDist = d;
+										bestIdx = idx;
+									}
+								}
+								const updated: CachedEndAnchor = {
+									arrowData: le.item.arrowData,
+									rect: le.rect,
+									blockLeft: le.blockLeft
+								};
+								if (bestIdx >= 0) {
+									cached.ends[bestIdx] = updated;
+								} else {
+									cached.ends.push(updated);
+								}
+							}
+						}
+					}
+				}
+
+				const effectiveStartData = domCol?.start?.arrowData ?? cached?.startArrowData ?? docMeta?.start;
+				const hasEnds =
+					(domCol?.ends.length ?? 0) > 0 ||
+					(cached?.ends.length ?? 0) > 0 ||
+					(docMeta?.ends.length ?? 0) > 0;
+				const isResolved = Boolean(effectiveStartData && hasEnds);
+
+				if (!isResolved || !effectiveStartData) {
+					if (domCol) {
+						this.applyUnresolvedState(domCol);
+					}
+					this.anchorCache.delete(id);
 					continue;
 				}
 
-				const effectiveColor = colorToEffectiveColor(start.arrowData.color, settings);
-				const startBoxColor = start.arrowData.boxColor
-					? colorToEffectiveColor(start.arrowData.boxColor, settings)
+				const effectiveColor = colorToEffectiveColor(effectiveStartData.color, settings);
+				const startBoxColor = effectiveStartData.boxColor
+					? colorToEffectiveColor(effectiveStartData.boxColor, settings)
 					: effectiveColor;
 
-				const cycleItems: RvAnchorItem[] = [start, ...collection.ends];
-				cycleItems.forEach((item, index) => {
-					const nextItem = cycleItems[(index + 1) % cycleItems.length];
-					if (item.isBoxElement) {
-						const itemBoxColor = item.arrowData.boxColor
-							? colorToEffectiveColor(item.arrowData.boxColor, settings)
-							: startBoxColor;
-						item.el.classList.add(constants.ARROW_BOX_CLASS);
-						item.el.style.borderColor = itemBoxColor;
-					} else {
-						item.el.classList.add(constants.ARROW_IDENTIFIER_PRETTIFIED_CIRCLE_CLASS);
-						item.el.style.color = effectiveColor;
-						item.el.style.display = "";
-						if (item.el.textContent !== "●") {
-							item.el.textContent = "●";
+				if (domCol) {
+					const cycleItems: RvAnchorItem[] = [
+						...(domCol.start ? [domCol.start] : []),
+						...domCol.ends
+					];
+					cycleItems.forEach((item, index) => {
+						if (item.isBoxElement) {
+							const itemBoxColor = item.arrowData.boxColor
+								? colorToEffectiveColor(item.arrowData.boxColor, settings)
+								: startBoxColor;
+							item.el.classList.add(constants.ARROW_BOX_CLASS);
+							item.el.style.borderColor = itemBoxColor;
+						} else {
+							item.el.classList.add(constants.ARROW_IDENTIFIER_PRETTIFIED_CIRCLE_CLASS);
+							item.el.style.color = effectiveColor;
+							item.el.style.display = "";
+							if (item.el.textContent !== "●") {
+								item.el.textContent = "●";
+							}
+							const isStartItem = domCol.start === item;
+							const nextDomItem =
+								cycleItems.length > 1 ? cycleItems[(index + 1) % cycleItems.length] : null;
+							const fallbackRect = isStartItem ? cached?.ends[0]?.rect : cached?.startRect;
+							item.el.onclick = (ev: MouseEvent) => {
+								ev.preventDefault();
+								if (nextDomItem && nextDomItem !== item) {
+									nextDomItem.el.scrollIntoView({ behavior: "smooth", block: "center" });
+								} else if (fallbackRect) {
+									const targetTop = Math.max(
+										0,
+										fallbackRect.top - this.previewView.clientHeight / 2
+									);
+									this.previewView.scrollTo({ top: targetTop, behavior: "smooth" });
+								}
+							};
 						}
-						item.el.onclick = (ev: MouseEvent) => {
-							ev.preventDefault();
-							nextItem.el.scrollIntoView({ behavior: "smooth", block: "center" });
-						};
-					}
-				});
+					});
 
-				for (const closing of collection.closings) {
-					closing.el.style.display = "none";
+					for (const closing of domCol.closings) {
+						closing.el.style.display = "none";
+					}
 				}
 
-				const multiCount = collection.ends.length;
-				for (let endIndex = 0; endIndex < multiCount; endIndex++) {
-					const end = collection.ends[endIndex];
-					const startRect = this.domRectToSvgRect(start.el.getBoundingClientRect(), origin);
-					const endRect = this.domRectToSvgRect(end.el.getBoundingClientRect(), origin);
+				const multiCount = Math.max(
+					liveEnds.length,
+					cached?.ends.length ?? 0,
+					docMeta?.ends.length ?? 0
+				);
+				if (multiCount === 0) continue;
 
-					if (startRect.width === 0 && startRect.height === 0) continue;
-					if (endRect.width === 0 && endRect.height === 0) continue;
+				let startRect: Rect;
+				let startOffscreen: OffscreenPosition = 0;
+				let startEl: HTMLElement | null = null;
+				let startBlockLeft: number | null = null;
+
+				if (domCol?.start && liveStartRect) {
+					startRect = liveStartRect;
+					startEl = domCol.start.el;
+					startBlockLeft = liveStartBlockLeft;
+				} else if (cached?.startRect) {
+					startRect = cached.startRect;
+					startBlockLeft = cached.startBlockLeft ?? null;
+				} else {
+					startOffscreen = docMeta?.startBeforeEnd === false ? 1 : -1;
+					const y = startOffscreen === -1 ? visibleTop - 40 : visibleBottom + 40;
+					startRect = {
+						left: origin.contentLeft,
+						top: y - 4,
+						right: origin.contentLeft + 8,
+						bottom: y + 4,
+						width: 8,
+						height: 8
+					};
+				}
+
+				// Map each live end onto its matching cached index when partially virtualized
+				const matchedLiveByIdx = new Map<number, (typeof liveEnds)[number]>();
+				if (liveEnds.length > 0) {
+					if (!cached || liveEnds.length >= cached.ends.length) {
+						liveEnds.forEach((le, i) => matchedLiveByIdx.set(i, le));
+					} else {
+						for (const le of liveEnds) {
+							let bestIdx = 0;
+							let bestDist = Infinity;
+							for (let idx = 0; idx < cached.ends.length; idx++) {
+								if (matchedLiveByIdx.has(idx)) continue;
+								const d = Math.abs(cached.ends[idx].rect.top - le.rect.top);
+								if (d < bestDist) {
+									bestDist = d;
+									bestIdx = idx;
+								}
+							}
+							matchedLiveByIdx.set(bestIdx, le);
+						}
+					}
+				}
+
+				const arrowType = effectiveStartData.type || constants.MARGIN;
+				const labelOrientation = getEffectiveLabelOrientation(effectiveStartData, settings);
+
+				for (let endIndex = 0; endIndex < multiCount; endIndex++) {
+					const liveEnd = matchedLiveByIdx.get(endIndex);
+					const cachedEnd = cached?.ends[endIndex];
+					const endArrowData =
+						liveEnd?.item.arrowData ?? cachedEnd?.arrowData ?? docMeta?.ends[endIndex];
+					if (!endArrowData) continue;
+
+					let endRect: Rect;
+					let endOffscreen: OffscreenPosition = 0;
+					let endEl: HTMLElement | null = null;
+					let endBlockLeft: number | null = null;
+
+					if (liveEnd) {
+						endRect = liveEnd.rect;
+						endEl = liveEnd.item.el;
+						endBlockLeft = liveEnd.blockLeft;
+					} else if (cachedEnd) {
+						endRect = cachedEnd.rect;
+						endBlockLeft = cachedEnd.blockLeft;
+					} else {
+						endOffscreen = docMeta?.startBeforeEnd === false ? -1 : 1;
+						const y = endOffscreen === -1 ? visibleTop - 40 : visibleBottom + 40;
+						endRect = {
+							left: origin.contentLeft,
+							top: y - 4,
+							right: origin.contentLeft + 8,
+							bottom: y + 4,
+							width: 8,
+							height: 8
+						};
+					}
+
+					if (startOffscreen !== 0 && startOffscreen === endOffscreen) {
+						continue;
+					}
+					if (arrowType !== constants.MARGIN && startOffscreen !== 0 && endOffscreen !== 0) {
+						continue;
+					}
 
 					const { startMarker, endMarker } = getStartEndMarkers(
-						start.arrowData.arrowArrowhead,
-						end.arrowData.arrowArrowhead
+						effectiveStartData.arrowArrowhead,
+						endArrowData.arrowArrowhead
 					);
 
-					const arrowType = start.arrowData.type || constants.MARGIN;
 					let generated: GeneratedArrowPath | null = null;
+					let labelHint: LabelLayoutHint | undefined;
 
 					if (arrowType === constants.STRAIGHT) {
 						generated = buildStraightArrowPath(
 							startRect,
 							endRect,
-							Boolean(start.arrowData.isBox),
-							Boolean(end.arrowData.isBox)
+							Boolean(effectiveStartData.isBox),
+							Boolean(endArrowData.isBox)
 						);
 					} else if (arrowType === constants.DIAGONAL) {
-						const startLineRect = this.getBlockRect(start.el, origin);
-						const endLineRect = this.getBlockRect(end.el, origin);
+						const startLineRect = startEl ? this.getBlockRect(startEl, origin) : null;
+						const endLineRect = endEl ? this.getBlockRect(endEl, origin) : null;
+						const hasInterveningLine =
+							startEl && endEl ? this.hasInterveningContentBlock(startEl, endEl) : undefined;
+						const startHasTextToRight = startEl
+							? this.hasTextToRightOnSameVisualLine(startEl)
+							: undefined;
+						const endHasTextToRight = endEl
+							? this.hasTextToRightOnSameVisualLine(endEl)
+							: undefined;
 						generated = buildDiagonalArrowPath({
 							startRect,
 							endRect,
@@ -221,50 +646,76 @@ class ReadingViewInstance {
 							contentRight: origin.contentRight,
 							maxSafeX: origin.maxSafeX,
 							style: settings.diagonalArrowStyle,
-							startIsBox: start.arrowData.isBox,
-							endIsBox: end.arrowData.isBox,
+							startIsBox: effectiveStartData.isBox,
+							endIsBox: endArrowData.isBox,
 							multiIndex: endIndex,
-							multiCount
+							multiCount,
+							hasInterveningLine,
+							startHasTextToRight,
+							endHasTextToRight
 						});
 					} else {
-						const startBlockLeft = this.getBlockLeft(start.el, origin);
-						const endBlockLeft = this.getBlockLeft(end.el, origin);
-						let textLeft = origin.contentLeft;
+						let textLeft = cached?.textLeft ?? origin.contentLeft;
+						textLeft = Math.min(textLeft, origin.contentLeft);
 						if (startBlockLeft !== null) textLeft = Math.min(textLeft, startBlockLeft);
 						if (endBlockLeft !== null) textLeft = Math.min(textLeft, endBlockLeft);
+						if (cached) {
+							cached.textLeft = textLeft;
+						}
 
 						const gutterWidth = Math.max(0, textLeft - origin.minSafeX);
-						const anchorGap = gutterWidth >= 40 ? 10 : Math.min(6, Math.max(3, gutterWidth * 0.22));
-						const marginX = Math.max(origin.minSafeX + 4, textLeft - anchorGap);
+						const maxMarginX = textLeft - 8;
+						const anchorGap = gutterWidth >= 40 ? 10 : Math.max(8, Math.min(10, gutterWidth * 0.25));
+						const marginX = Math.min(maxMarginX, Math.max(origin.minSafeX + 4, textLeft - anchorGap));
 
 						const startPoint: Point = {
 							x: marginX,
-							y: start.arrowData.isBox ? startRect.bottom : startRect.top + startRect.height / 2
+							y: startRect.top + startRect.height / 2
 						};
 						const endPoint: Point = {
 							x: marginX,
-							y: end.arrowData.isBox ? endRect.top : endRect.top + endRect.height / 2
+							y: endRect.top + endRect.height / 2
 						};
 
 						generated = buildMarginArrowPath(startPoint, endPoint, {
 							minSafeX: origin.minSafeX,
-							track: start.arrowData.track ?? 0,
-							startOffscreen: 0,
-							endOffscreen: 0
+							track: effectiveStartData.track ?? 0,
+							startOffscreen,
+							endOffscreen
 						});
+						if (generated) {
+							labelHint = {
+								preferRight: generated.labelPoint.x - 6,
+								maxRight: textLeft - 8,
+								orientation: labelOrientation
+							};
+						}
 					}
 
 					if (!generated) continue;
 
+					if (!labelHint && (effectiveStartData.label || generated.segmentDx !== undefined)) {
+						labelHint = {
+							orientation: labelOrientation,
+							...(generated.segmentDx !== undefined && generated.segmentDy !== undefined
+								? {
+									segmentDx: generated.segmentDx,
+									segmentDy: generated.segmentDy
+								}
+								: {})
+						};
+					}
+
 					specs.push({
-						key: `rv::${collection.identifier}::${endIndex}`,
+						key: `rv::${id}::${endIndex}`,
 						pathD: generated.d,
 						color: effectiveColor,
-						opacity: start.arrowData.opacity.toString(),
-						startMarker,
-						endMarker,
-						label: start.arrowData.label,
-						labelPoint: generated.labelPoint
+						opacity: effectiveStartData.opacity.toString(),
+						startMarker: startOffscreen === 0 ? startMarker : null,
+						endMarker: endOffscreen === 0 ? endMarker : null,
+						label: effectiveStartData.label,
+						labelPoint: generated.labelPoint,
+						labelHint
 					});
 				}
 			}
@@ -274,6 +725,7 @@ class ReadingViewInstance {
 				maxSafeX: origin.maxSafeX
 			});
 		} finally {
+			this.mutationObserver?.takeRecords();
 			this.isRendering = false;
 		}
 	}
@@ -366,7 +818,58 @@ class ReadingViewInstance {
 			contentRight = contentRect.right - left;
 		}
 
+		// Measure true text column bounds once per frame from visible blocks
+		const blockBounds = this.measureVisibleBlockColumnBounds(left);
+		if (blockBounds) {
+			contentLeft = blockBounds.left;
+			contentRight = blockBounds.right;
+		}
+
 		return { left, top, minSafeX, maxSafeX, contentLeft, contentRight };
+	}
+
+	private measureVisibleBlockColumnBounds(originLeft: number): { left: number; right: number } | null {
+		const allBlocks = Array.from(
+			this.svgHost.querySelectorAll("p, h1, h2, h3, h4, h5, h6, li, blockquote, pre")
+		);
+		if (allBlocks.length === 0) return null;
+
+		const measureSet = (candidates: Element[]): { left: number; right: number } | null => {
+			let minLeft = Infinity;
+			let maxRight = -Infinity;
+
+			for (const node of candidates) {
+				if (!(node instanceof HTMLElement)) continue;
+				const rect = node.getBoundingClientRect();
+				if (rect.width <= 0 || rect.height <= 0) continue;
+
+				const blockCs = window.getComputedStyle(node);
+				const blockPadLeft = parseFloat(blockCs.paddingLeft) || 0;
+				const blockPadRight = parseFloat(blockCs.paddingRight) || 0;
+
+				const blockLeft = rect.left + blockPadLeft - originLeft;
+				const blockRight = rect.right - blockPadRight - originLeft;
+				if (blockRight <= blockLeft) continue;
+
+				if (blockLeft < minLeft) minLeft = blockLeft;
+				if (blockRight > maxRight) maxRight = blockRight;
+			}
+
+			if (!Number.isFinite(minLeft) || !Number.isFinite(maxRight) || maxRight <= minLeft) {
+				return null;
+			}
+			return { left: minLeft, right: maxRight };
+		};
+
+		// Prefer top-level paragraphs/headings outside lists, quotes, or callouts
+		const plainBlocks = allBlocks.filter(
+			(el) =>
+				el instanceof HTMLElement &&
+				el.matches("p, h1, h2, h3, h4, h5, h6") &&
+				!el.closest("li, blockquote, .callout, td, th")
+		);
+
+		return measureSet(plainBlocks) ?? measureSet(allBlocks);
 	}
 
 	private domRectToSvgRect(rect: DOMRect, origin: RvHostOrigin): Rect {
@@ -390,7 +893,8 @@ class ReadingViewInstance {
 		if (!block) return null;
 		const rect = block.getBoundingClientRect();
 		if (rect.width <= 0) return null;
-		return rect.left - origin.left;
+		const padLeft = parseFloat(window.getComputedStyle(block).paddingLeft) || 0;
+		return rect.left + padLeft - origin.left;
 	}
 
 	private getBlockRect(el: HTMLElement, origin: RvHostOrigin): Rect | null {
@@ -400,12 +904,88 @@ class ReadingViewInstance {
 		if (rect.width <= 0 && rect.height <= 0) return null;
 		return this.domRectToSvgRect(rect, origin);
 	}
+
+	private hasInterveningContentBlock(startEl: HTMLElement, endEl: HTMLElement): boolean | undefined {
+		const startBlock = this.getBlockElement(startEl);
+		const endBlock = this.getBlockElement(endEl);
+		if (!startBlock || !endBlock) return undefined;
+		if (startBlock === endBlock) return false;
+
+		const blocks = Array.from(
+			this.svgHost.querySelectorAll("p, li, td, th, blockquote, h1, h2, h3, h4, h5, h6, pre")
+		);
+		const startIdx = blocks.indexOf(startBlock);
+		const endIdx = blocks.indexOf(endBlock);
+		if (startIdx === -1 || endIdx === -1) return undefined;
+
+		const fromIdx = Math.min(startIdx, endIdx);
+		const toIdx = Math.max(startIdx, endIdx);
+		for (let i = fromIdx + 1; i < toIdx; i++) {
+			const block = blocks[i];
+			if (!(block instanceof HTMLElement)) continue;
+			if (
+				startBlock.contains(block) ||
+				block.contains(startBlock) ||
+				endBlock.contains(block) ||
+				block.contains(endBlock)
+			) {
+				continue;
+			}
+			if ((block.textContent ?? "").trim().length > 0 && block.getBoundingClientRect().height > 0) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private hasTextToRightOnSameVisualLine(targetEl: HTMLElement): boolean | undefined {
+		const block = this.getBlockElement(targetEl);
+		if (!block) return undefined;
+		const targetRect = targetEl.getBoundingClientRect();
+		if (targetRect.width === 0 && targetRect.height === 0) return undefined;
+
+		const targetMidY = targetRect.top + targetRect.height / 2;
+		const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+		const range = document.createRange();
+		let node: Node | null;
+
+		while ((node = walker.nextNode())) {
+			if (!(node instanceof Text)) continue;
+			const relPos = targetEl.compareDocumentPosition(node);
+			if (!(relPos & Node.DOCUMENT_POSITION_FOLLOWING) || (relPos & Node.DOCUMENT_POSITION_CONTAINED_BY)) {
+				continue;
+			}
+
+			const text = node.nodeValue ?? "";
+			const firstNonWs = text.search(/\S/);
+			if (firstNonWs === -1) continue;
+			const trimmedEnd = text.trimEnd().length;
+
+			try {
+				range.setStart(node, firstNonWs);
+				range.setEnd(node, trimmedEnd);
+				const rects = range.getClientRects();
+				for (const r of Array.from(rects)) {
+					if (r.width < 1 || r.height < 1) continue;
+					if (r.top <= targetMidY + 2 && r.bottom >= targetMidY - 2 && r.left >= targetRect.right - 2) {
+						return true;
+					}
+				}
+			} catch {
+				// Ignore transient DOM range errors
+			}
+		}
+
+		return false;
+	}
 }
 
 export class ReadingViewArrowsManager {
 	private getSettings: () => ArrowsPluginSettings;
 	private workspace: Workspace;
 	private instances: Map<HTMLElement, ReadingViewInstance>;
+	private refreshRafId: number | null = null;
+	private refreshTimeoutId: number | null = null;
 
 	constructor(workspace: Workspace, getSettings: () => ArrowsPluginSettings) {
 		this.workspace = workspace;
@@ -413,24 +993,55 @@ export class ReadingViewArrowsManager {
 		this.instances = new Map();
 	}
 
-	postProcess(el: HTMLElement, _ctx: MarkdownPostProcessorContext) {
-		const hasTokens = this.tokenizeElement(el);
-		if (!hasTokens) return;
+	private tokenizeAndWrap(root: HTMLElement): boolean {
+		const found = this.tokenizeElement(root);
+		this.wrapBoxesInElement(root);
+		return found;
+	}
 
-		this.wrapBoxesInElement(el);
+	scheduleRefreshAll() {
+		if (this.refreshRafId !== null) {
+			cancelAnimationFrame(this.refreshRafId);
+		}
+		this.refreshRafId = requestAnimationFrame(() => {
+			this.refreshRafId = null;
+			this.refreshAll();
+		});
+
+		if (this.refreshTimeoutId !== null) {
+			window.clearTimeout(this.refreshTimeoutId);
+		}
+		this.refreshTimeoutId = window.setTimeout(() => {
+			this.refreshTimeoutId = null;
+			this.refreshAll();
+		}, 120);
+	}
+
+	invalidateCaches() {
+		this.instances.forEach((instance) => instance.clearCache());
+	}
+
+	postProcess(el: HTMLElement, ctx: MarkdownPostProcessorContext) {
+		const hasTokens = this.tokenizeAndWrap(el);
+		if (!hasTokens) return;
 
 		const previewView = el.closest(".markdown-preview-view");
 		if (previewView instanceof HTMLElement) {
 			this.ensureInstance(previewView).scheduleRender();
-		} else {
-			requestAnimationFrame(() => {
-				if (!el.isConnected) return;
-				const attachedPreview = el.closest(".markdown-preview-view");
-				if (attachedPreview instanceof HTMLElement) {
-					this.ensureInstance(attachedPreview).scheduleRender();
-				}
-			});
+			return;
 		}
+
+		this.scheduleRefreshAll();
+		ctx.addChild(
+			new ArrowPreviewRenderChild(el, () => {
+				const pv = el.closest(".markdown-preview-view");
+				if (pv instanceof HTMLElement) {
+					this.ensureInstance(pv).scheduleRender();
+				} else {
+					this.scheduleRefreshAll();
+				}
+			})
+		);
 	}
 
 	refreshAll() {
@@ -438,14 +1049,15 @@ export class ReadingViewArrowsManager {
 
 		this.workspace.iterateAllLeaves((leaf) => {
 			if (!(leaf.view instanceof MarkdownView)) return;
-			const previewView = leaf.view.containerEl.querySelector(".markdown-preview-view");
+			const view = leaf.view;
+			const previewView = view.containerEl.querySelector(".markdown-preview-view");
 			if (!(previewView instanceof HTMLElement)) return;
-			const hasAny = previewView.querySelector(
-				`.${constants.RV_TOKEN_CLASS}, .${constants.RV_BOX_CLASS}`
-			);
-			if (hasAny) {
-				this.ensureInstance(previewView).scheduleRender();
-			}
+
+			const scanRoot =
+				(previewView.querySelector(".markdown-preview-sizer") as HTMLElement | null) ?? previewView;
+			this.tokenizeAndWrap(scanRoot);
+
+			this.ensureInstance(previewView, () => view.getViewData()).scheduleRender();
 		});
 
 		this.instances.forEach((instance) => {
@@ -454,21 +1066,38 @@ export class ReadingViewArrowsManager {
 	}
 
 	destroyAll() {
+		if (this.refreshRafId !== null) {
+			cancelAnimationFrame(this.refreshRafId);
+			this.refreshRafId = null;
+		}
+		if (this.refreshTimeoutId !== null) {
+			window.clearTimeout(this.refreshTimeoutId);
+			this.refreshTimeoutId = null;
+		}
 		this.instances.forEach((instance) => instance.destroy());
 		this.instances.clear();
 	}
 
-	private ensureInstance(previewView: HTMLElement): ReadingViewInstance {
+	private ensureInstance(
+		previewView: HTMLElement,
+		getDocText?: () => string | null
+	): ReadingViewInstance {
 		this.pruneDisconnected();
 		const existing = this.instances.get(previewView);
 		if (existing && existing.isConnected()) {
+			existing.setGetDocText(getDocText);
 			return existing;
 		}
 		if (existing) {
 			existing.destroy();
 			this.instances.delete(previewView);
 		}
-		const created = new ReadingViewInstance(previewView, this.getSettings);
+		const created = new ReadingViewInstance(
+			previewView,
+			this.getSettings,
+			(node) => this.tokenizeAndWrap(node),
+			getDocText
+		);
 		this.instances.set(previewView, created);
 		return created;
 	}
@@ -482,7 +1111,39 @@ export class ReadingViewArrowsManager {
 		}
 	}
 
+	private unwrapTagAnchorsInsideBraces(root: HTMLElement) {
+		const tagLinks = Array.from(root.querySelectorAll("a.tag"));
+		for (const link of tagLinks) {
+			if (!(link instanceof HTMLElement) || !link.isConnected) continue;
+			if (link.closest(EXCLUDED_ANCESTOR_SELECTOR)) continue;
+			const parent = link.parentElement;
+			if (!parent) continue;
+
+			let beforeText = "";
+			let afterText = "";
+			let seen = false;
+			for (const child of Array.from(parent.childNodes)) {
+				if (child === link) {
+					seen = true;
+					continue;
+				}
+				const text = child.textContent ?? "";
+				if (!seen) {
+					beforeText += text;
+				} else {
+					afterText += text;
+				}
+			}
+
+			if (beforeText.lastIndexOf("{") > beforeText.lastIndexOf("}") && afterText.includes("}")) {
+				parent.replaceChild(document.createTextNode(link.textContent ?? ""), link);
+				parent.normalize();
+			}
+		}
+	}
+
 	private tokenizeElement(root: HTMLElement): boolean {
+		this.unwrapTagAnchorsInsideBraces(root);
 		const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
 		const textNodes: Text[] = [];
 		let node: Node | null;
