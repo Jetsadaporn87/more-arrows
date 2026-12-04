@@ -115,3 +115,112 @@ body.is-mobile .more-arrows-segmented-btn {
     height: 6em;
     width: 20em;
 }
+
+/* Phase 3A: Hover / Tap-to-Focus */
+.more-arrows-svg .more-arrows-hitbox {
+    pointer-events: stroke;
+    cursor: pointer;
+}
+
+.more-arrows-svg .more-arrows-label {
+    pointer-events: all;
+    cursor: pointer;
+}
+
+.more-arrows-path,
+.more-arrows-label,
+.arrow-box,
+.arrow-identifier-prettified-circle {
+    transition: opacity 0.16s ease, stroke-width 0.16s ease, box-shadow 0.16s ease;
+}
+
+.more-arrows-svg.has-active-focus .more-arrows-path:not(.is-focused),
+.more-arrows-svg.has-active-focus .more-arrows-label:not(.is-focused),
+.has-active-focus .arrow-box:not(.is-focused),
+.has-active-focus .arrow-identifier-prettified-circle:not(.is-focused) {
+    opacity: 0.18 !important;
+}
+
+.more-arrows-svg.has-active-focus .more-arrows-path.is-focused,
+.more-arrows-svg.has-active-focus .more-arrows-label.is-focused,
+.has-active-focus .arrow-box.is-focused,
+.has-active-focus .arrow-identifier-prettified-circle.is-focused {
+    opacity: 1 !important;
+}
+
+.more-arrows-svg .more-arrows-path.is-focused {
+    stroke-width: 3.5px;
+}
+
+.arrow-box.is-focused {
+    box-shadow: 0 0 0 2px var(--ma-box-color, currentColor);
+}
+
+/* Phase 2: Preset Chips & Settings Editor */
+.more-arrows-preset-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 10px;
+}
+
+.more-arrows-preset-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 30px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--background-modifier-border);
+    background: var(--background-modifier-form-field);
+    color: var(--text-normal);
+    font-size: var(--font-ui-small);
+    font-weight: 500;
+    cursor: pointer;
+    box-shadow: none;
+    transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.more-arrows-preset-chip:hover {
+    background: var(--background-modifier-hover);
+}
+
+body.is-mobile .more-arrows-preset-chip {
+    min-height: 34px;
+}
+
+.more-arrows-preset-chip.is-active {
+    border-color: var(--interactive-accent);
+    background: var(--background-modifier-hover);
+}
+
+.more-arrows-preset-chip-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    display: inline-block;
+    flex-shrink: 0;
+    box-shadow: 0 0 0 1px var(--background-modifier-border);
+}
+
+.more-arrows-preset-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.more-arrows-preset-editor {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px;
+    margin: 8px 0 16px;
+    border-radius: 8px;
+    border: 1px solid var(--background-modifier-border);
+    background: var(--background-secondary);
+}
+
+.more-arrows-preset-editor .setting-item {
+    border-top: none;
+    padding: 6px 0;
+}

@@ -31,15 +31,47 @@ var import_obsidian5 = require("obsidian");
 
 // src/settings.ts
 var import_obsidian = require("obsidian");
+var DEFAULT_PRESETS = [
+  {
+    id: "main-flow",
+    name: "Main Flow",
+    color: "#1e90ff",
+    boxColor: "#60a5fa",
+    arrowType: "straight,box",
+    lineStyle: "solid",
+    arrowhead: "default"
+  },
+  {
+    id: "fault-alarm",
+    name: "Fault / Alarm",
+    color: "#ef4444",
+    arrowType: "margin",
+    lineStyle: "dashed",
+    arrowhead: "default",
+    labelOrientation: "vertical"
+  },
+  {
+    id: "reference",
+    name: "Reference",
+    color: "#a855f7",
+    arrowType: "diagonal",
+    lineStyle: "dotted",
+    arrowhead: "default"
+  }
+];
 var DEFAULT_SETTINGS = {
   defaultArrowColor: "var(--text-normal)",
   diagonalArrowStyle: "fluid",
   userDefinedColors: "",
-  marginLabelOrientation: "vertical"
+  marginLabelOrientation: "vertical",
+  presets: DEFAULT_PRESETS.map((p) => ({ ...p }))
 };
 var ArrowsSettingTab = class extends import_obsidian.PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
+    this.editingPresetId = null;
+    this.isAddingPreset = false;
+    this.draftPreset = null;
     this.plugin = plugin;
   }
   display() {
@@ -77,6 +109,144 @@ var ArrowsSettingTab = class extends import_obsidian.PluginSettingTab {
       await this.plugin.saveSettings();
     }));
     customColorsSetting.controlEl.addClass("arrows-custom-colors-input");
+    this.renderPresetsSection(containerEl);
+  }
+  renderPresetsSection(containerEl) {
+    containerEl.createEl("h3", { text: "Arrow Presets" });
+    new import_obsidian.Setting(containerEl).setName("Quick Insert presets").setDesc("Save reusable arrow styles for 1-click selection in the Quick Insert modal.").addButton((btn) => btn.setButtonText("Add Preset").setCta().onClick(() => {
+      this.editingPresetId = null;
+      this.isAddingPreset = true;
+      this.draftPreset = {
+        id: `preset-${Date.now()}`,
+        name: "",
+        color: "#1e90ff",
+        boxColor: "",
+        arrowType: "margin",
+        lineStyle: "solid",
+        arrowhead: "default"
+      };
+      this.display();
+    })).addButton((btn) => btn.setButtonText("Reset Default Presets").onClick(async () => {
+      this.plugin.settings.presets = DEFAULT_PRESETS.map((p) => ({ ...p }));
+      this.editingPresetId = null;
+      this.isAddingPreset = false;
+      this.draftPreset = null;
+      await this.plugin.saveSettings();
+      new import_obsidian.Notice("Default arrow presets restored.");
+      this.display();
+    }));
+    const presets = this.plugin.settings.presets ?? [];
+    for (const preset of presets) {
+      const summaryParts = [
+        preset.arrowType,
+        preset.lineStyle || "solid",
+        preset.arrowhead === "double" ? "double-headed" : "default head"
+      ];
+      if (preset.boxColor) {
+        summaryParts.push(`box: ${preset.boxColor}`);
+      }
+      if (preset.labelOrientation) {
+        summaryParts.push(`label: ${preset.labelOrientation}`);
+      }
+      const rowSetting = new import_obsidian.Setting(containerEl).setDesc(summaryParts.join(" \xB7 ")).addButton((btn) => btn.setButtonText("Edit").onClick(() => {
+        this.isAddingPreset = false;
+        this.editingPresetId = preset.id;
+        this.draftPreset = { ...preset };
+        this.display();
+      })).addButton((btn) => btn.setButtonText("Delete").setWarning().onClick(async () => {
+        this.plugin.settings.presets = this.plugin.settings.presets.filter((p) => p.id !== preset.id);
+        if (this.editingPresetId === preset.id) {
+          this.editingPresetId = null;
+          this.draftPreset = null;
+        }
+        await this.plugin.saveSettings();
+        this.display();
+      }));
+      rowSetting.nameEl.empty();
+      const titleRow = rowSetting.nameEl.createDiv({ cls: "more-arrows-preset-row" });
+      const dot = titleRow.createSpan({ cls: "more-arrows-preset-chip-dot" });
+      dot.style.backgroundColor = preset.color;
+      titleRow.createSpan({ text: preset.name });
+      if (this.editingPresetId === preset.id && this.draftPreset) {
+        this.renderPresetEditor(containerEl, this.draftPreset, false);
+      }
+    }
+    if (this.isAddingPreset && this.draftPreset) {
+      this.renderPresetEditor(containerEl, this.draftPreset, true);
+    }
+  }
+  renderPresetEditor(containerEl, draft, isNew) {
+    const editorEl = containerEl.createDiv({ cls: "more-arrows-preset-editor" });
+    editorEl.createEl("h4", {
+      text: isNew ? "New Arrow Preset" : `Edit Preset \u2014 ${draft.name || draft.id}`
+    });
+    new import_obsidian.Setting(editorEl).setName("Name").addText((text) => text.setPlaceholder("e.g. Main Flow").setValue(draft.name).onChange((val) => {
+      draft.name = val;
+    }));
+    new import_obsidian.Setting(editorEl).setName("Arrow Type").addDropdown((dd) => dd.addOption("margin", "margin (\u0E02\u0E2D\u0E1A\u0E0B\u0E49\u0E32\u0E22)").addOption("diagonal", "diagonal (\u0E40\u0E2A\u0E49\u0E19\u0E42\u0E04\u0E49\u0E07\u0E17\u0E41\u0E22\u0E07)").addOption("straight", "straight (\u0E40\u0E2A\u0E49\u0E19\u0E15\u0E23\u0E07)").addOption("straight,box", "straight,box (\u0E01\u0E25\u0E48\u0E2D\u0E07 + \u0E40\u0E2A\u0E49\u0E19\u0E15\u0E23\u0E07)").addOption("diagonal,box", "diagonal,box (\u0E01\u0E25\u0E48\u0E2D\u0E07 + \u0E40\u0E2A\u0E49\u0E19\u0E42\u0E04\u0E49\u0E07)").addOption("box", "margin,box (\u0E01\u0E25\u0E48\u0E2D\u0E07 + \u0E02\u0E2D\u0E1A\u0E0B\u0E49\u0E32\u0E22)").setValue(draft.arrowType).onChange((val) => {
+      draft.arrowType = val;
+      this.display();
+    }));
+    new import_obsidian.Setting(editorEl).setName("Color").setDesc("Any valid CSS color or user-defined color name.").addText((text) => text.setPlaceholder("#1e90ff").setValue(draft.color).onChange((val) => {
+      draft.color = val.replace(/[{}|]/g, "").trim();
+    }));
+    if (draft.arrowType.includes("box")) {
+      new import_obsidian.Setting(editorEl).setName("Box Border Color (Optional)").setDesc("Leave empty to reuse the arrow color.").addText((text) => text.setPlaceholder("#60a5fa").setValue(draft.boxColor ?? "").onChange((val) => {
+        draft.boxColor = val.replace(/[{}|]/g, "").trim() || void 0;
+      }));
+    }
+    new import_obsidian.Setting(editorEl).setName("Line Style").addDropdown((dd) => dd.addOption("solid", "Solid").addOption("dashed", "Dashed").addOption("dotted", "Dotted").setValue(draft.lineStyle).onChange((val) => {
+      draft.lineStyle = val;
+    }));
+    new import_obsidian.Setting(editorEl).setName("Start Arrowhead").addDropdown((dd) => dd.addOption("default", "Default (no head at start)").addOption("double", "Double-headed (arrow at start)").setValue(draft.arrowhead).onChange((val) => {
+      draft.arrowhead = val === "double" ? "double" : "default";
+    }));
+    new import_obsidian.Setting(editorEl).setName("Label Orientation (Optional)").addDropdown((dd) => dd.addOption("", "Auto (follow arrow type / settings)").addOption("horizontal", "Horizontal (\u0E41\u0E19\u0E27\u0E19\u0E2D\u0E19)").addOption("vertical", "Vertical (\u0E41\u0E19\u0E27\u0E15\u0E31\u0E49\u0E07)").setValue(draft.labelOrientation ?? "").onChange((val) => {
+      draft.labelOrientation = val === "horizontal" || val === "vertical" ? val : void 0;
+    }));
+    new import_obsidian.Setting(editorEl).addButton((btn) => btn.setButtonText("Save Preset").setCta().onClick(async () => {
+      const trimmedName = draft.name.trim();
+      if (!trimmedName) {
+        new import_obsidian.Notice("Preset name cannot be empty.");
+        return;
+      }
+      const effectiveColor = draft.color.trim() || this.plugin.settings.defaultArrowColor || "#1e90ff";
+      const isBox = draft.arrowType.includes("box");
+      const trimmedBoxColor = isBox ? draft.boxColor?.trim() : void 0;
+      const savedPreset = {
+        id: draft.id || `preset-${Date.now()}`,
+        name: trimmedName,
+        color: effectiveColor,
+        ...trimmedBoxColor ? { boxColor: trimmedBoxColor } : {},
+        arrowType: draft.arrowType || "margin",
+        lineStyle: draft.lineStyle || "solid",
+        arrowhead: draft.arrowhead === "double" ? "double" : "default",
+        ...draft.labelOrientation ? { labelOrientation: draft.labelOrientation } : {}
+      };
+      if (!Array.isArray(this.plugin.settings.presets)) {
+        this.plugin.settings.presets = [];
+      }
+      if (isNew) {
+        this.plugin.settings.presets.push(savedPreset);
+      } else {
+        const idx = this.plugin.settings.presets.findIndex((p) => p.id === this.editingPresetId);
+        if (idx >= 0) {
+          this.plugin.settings.presets[idx] = savedPreset;
+        } else {
+          this.plugin.settings.presets.push(savedPreset);
+        }
+      }
+      this.editingPresetId = null;
+      this.isAddingPreset = false;
+      this.draftPreset = null;
+      await this.plugin.saveSettings();
+      this.display();
+    })).addButton((btn) => btn.setButtonText("Cancel").onClick(() => {
+      this.editingPresetId = null;
+      this.isAddingPreset = false;
+      this.draftPreset = null;
+      this.display();
+    }));
   }
 };
 
@@ -177,6 +347,9 @@ var MatchDecoratorAll = class {
     return deco;
   }
 };
+
+// src/arrowsManager.ts
+var import_language2 = require("@codemirror/language");
 
 // src/utils.ts
 var import_view = require("@codemirror/view");
@@ -582,6 +755,78 @@ function buildRoundedPolylinePath(points, maxRadius) {
   cmds.push(`L ${fmt(last.x)} ${fmt(last.y)}`);
   return cmds.join(" ");
 }
+function assignMarginTracks(items, availableGutter) {
+  const result = /* @__PURE__ */ new Map();
+  if (items.length === 0)
+    return result;
+  const PAD = 8;
+  const MAX_TRACK = 30;
+  const step = availableGutter >= 60 ? 3 : 5;
+  const placed = [];
+  const intervalsOverlap = (aMin, aMax, bMin, bMax) => aMin <= bMax && bMin <= aMax;
+  const overlapAmount = (aMin, aMax, bMin, bMax) => Math.max(0, Math.min(aMax, bMax) - Math.max(aMin, bMin));
+  const autoItems = [];
+  for (const item of items) {
+    if (item.explicitTrack !== void 0) {
+      const track = clamp(Math.round(item.explicitTrack), 0, MAX_TRACK);
+      const lo = Math.min(item.minY, item.maxY) - PAD;
+      const hi = Math.max(item.minY, item.maxY) + PAD;
+      result.set(item.key, track);
+      placed.push({ track, minY: lo, maxY: hi });
+    } else {
+      autoItems.push(item);
+    }
+  }
+  autoItems.sort((a, b) => {
+    const aMin = Math.min(a.minY, a.maxY);
+    const bMin = Math.min(b.minY, b.maxY);
+    if (Math.abs(aMin - bMin) > 0.5) {
+      return aMin - bMin;
+    }
+    const aSpan = Math.abs(a.maxY - a.minY);
+    const bSpan = Math.abs(b.maxY - b.minY);
+    if (Math.abs(aSpan - bSpan) > 0.5) {
+      return aSpan - bSpan;
+    }
+    return a.key.localeCompare(b.key);
+  });
+  const candidates = [];
+  for (let t = 0; t <= MAX_TRACK; t += step) {
+    candidates.push(t);
+  }
+  for (const item of autoItems) {
+    const lo = Math.min(item.minY, item.maxY) - PAD;
+    const hi = Math.max(item.minY, item.maxY) + PAD;
+    let chosenTrack = null;
+    for (const candidate of candidates) {
+      const conflicts = placed.some((p) => Math.abs(candidate - p.track) < step && intervalsOverlap(lo, hi, p.minY, p.maxY));
+      if (!conflicts) {
+        chosenTrack = candidate;
+        break;
+      }
+    }
+    if (chosenTrack === null) {
+      let bestTrack = candidates[0];
+      let bestScore = Infinity;
+      for (const candidate of candidates) {
+        let score = 0;
+        for (const p of placed) {
+          if (Math.abs(candidate - p.track) < step) {
+            score += overlapAmount(lo, hi, p.minY, p.maxY);
+          }
+        }
+        if (score < bestScore) {
+          bestScore = score;
+          bestTrack = candidate;
+        }
+      }
+      chosenTrack = bestTrack;
+    }
+    result.set(item.key, chosenTrack);
+    placed.push({ track: chosenTrack, minY: lo, maxY: hi });
+  }
+  return result;
+}
 function buildMarginArrowPath(start, end, options) {
   const clampedTrack = clamp(options.track, 0, 30);
   const anchorX = Math.min(start.x, end.x);
@@ -770,16 +1015,16 @@ function buildDiagonalArrowPath(input) {
   const hasWrappedAboveBottom = bottomLine !== null && bottomRect.top - bottomLine.top > 10;
   const hasInterveningText = hasWrappedBelowTop || hasWrappedAboveBottom || input.hasInterveningLine === true || input.hasInterveningLine === void 0 && verticalGap > 28;
   if (!hasInterveningText) {
-    const startPad = input.startIsBox ? 3.5 : 3;
-    const endPad = input.endIsBox ? 3.5 : 3;
-    const startPt = {
-      x: startCx,
-      y: isTargetBelow ? input.startRect.bottom + startPad : input.startRect.top - startPad
-    };
-    const endPt = {
-      x: endCx,
-      y: isTargetBelow ? input.endRect.top - endPad : input.endRect.bottom + endPad
-    };
+    const startRimY = input.startIsBox ? isTargetBelow ? input.startRect.bottom + 3.5 : input.startRect.top - 3.5 : (() => {
+      const r = Math.min(input.startRect.width / 2, 5.5);
+      return isTargetBelow ? startCy + r + 3.5 : startCy - r - 3.5;
+    })();
+    const endRimY = input.endIsBox ? isTargetBelow ? input.endRect.top - 3.5 : input.endRect.bottom + 3.5 : (() => {
+      const r = Math.min(input.endRect.width / 2, 5.5);
+      return isTargetBelow ? endCy - r - 3.5 : endCy + r + 3.5;
+    })();
+    const startPt = { x: startCx, y: startRimY };
+    const endPt = { x: endCx, y: endRimY };
     const minY = Math.min(startPt.y, endPt.y);
     const maxY = Math.max(startPt.y, endPt.y);
     if (maxY - minY < 2) {
@@ -794,8 +1039,11 @@ function buildDiagonalArrowPath(input) {
         labelPoint: quadMidpoint(startPt, ctrl, endPt)
       };
     }
-    const c1 = { x: startPt.x, y: midY };
-    const c2 = { x: endPt.x, y: midY };
+    const halfY = Math.max(1, Math.abs(endPt.y - startPt.y) / 2);
+    const spanDx = endPt.x - startPt.x;
+    const pullX = Math.sign(spanDx) * Math.min(Math.abs(spanDx) * 0.22, halfY * 1.6);
+    const c1 = { x: startPt.x + pullX, y: midY };
+    const c2 = { x: endPt.x - pullX, y: midY };
     return {
       d: `M ${fmt(startPt.x)} ${fmt(startPt.y)} C ${fmt(c1.x)} ${fmt(c1.y)}, ${fmt(c2.x)} ${fmt(c2.y)}, ${fmt(endPt.x)} ${fmt(endPt.y)}`,
       labelPoint: cubicMidpoint(startPt, c1, c2, endPt)
@@ -898,6 +1146,71 @@ var SVG_NS = "http://www.w3.org/2000/svg";
 var nextSvgInstanceId = 1;
 var SvgOverlayRenderer = class {
   constructor(svg) {
+    this.interactionRoot = null;
+    this.svgHasSeparateListeners = false;
+    this.focusedArrowId = null;
+    this.pinnedArrowId = null;
+    this.handlePointerOver = (event) => {
+      if (event.pointerType === "touch")
+        return;
+      const target = event.target instanceof Element ? event.target.closest("[data-arrow-id]") : null;
+      const arrowId = target?.getAttribute("data-arrow-id");
+      if (!arrowId || !this.hasRenderedArrow(arrowId))
+        return;
+      this.setFocusedArrow(arrowId);
+    };
+    this.handlePointerOut = (event) => {
+      if (event.pointerType === "touch")
+        return;
+      const fromEl = event.target instanceof Element ? event.target.closest("[data-arrow-id]") : null;
+      if (!fromEl)
+        return;
+      const fromId = fromEl.getAttribute("data-arrow-id");
+      const toEl = event.relatedTarget instanceof Element ? event.relatedTarget.closest("[data-arrow-id]") : null;
+      const toId = toEl?.getAttribute("data-arrow-id") ?? null;
+      if (toId && toId === fromId) {
+        return;
+      }
+      if (toId && this.hasRenderedArrow(toId)) {
+        this.setFocusedArrow(toId);
+        return;
+      }
+      if (this.pinnedArrowId && this.hasRenderedArrow(this.pinnedArrowId)) {
+        this.setFocusedArrow(this.pinnedArrowId);
+      } else {
+        this.setFocusedArrow(null);
+      }
+    };
+    this.handlePointerLeaveRoot = (event) => {
+      if (event.pointerType === "touch")
+        return;
+      if (this.pinnedArrowId && this.hasRenderedArrow(this.pinnedArrowId)) {
+        this.setFocusedArrow(this.pinnedArrowId);
+      } else {
+        this.setFocusedArrow(null);
+      }
+    };
+    this.handleClick = (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      const svgInteractive = target?.closest(".more-arrows-hitbox, .more-arrows-label");
+      if (svgInteractive) {
+        const arrowId = svgInteractive.getAttribute("data-arrow-id");
+        if (arrowId && this.hasRenderedArrow(arrowId)) {
+          if (this.focusedArrowId === arrowId && this.pinnedArrowId !== arrowId) {
+            this.pinnedArrowId = arrowId;
+            this.applyFocusClasses();
+          } else {
+            this.toggleFocusedArrow(arrowId);
+          }
+        }
+        return;
+      }
+      if (this.focusedArrowId !== null && !target?.closest("[data-arrow-id]")) {
+        this.pinnedArrowId = null;
+        this.setFocusedArrow(null);
+      }
+    };
+    this.svg = svg;
     this.arrows = /* @__PURE__ */ new Map();
     this.markerCache = /* @__PURE__ */ new Map();
     this.instanceId = nextSvgInstanceId++;
@@ -905,11 +1218,126 @@ var SvgOverlayRenderer = class {
     this.defs = document.createElementNS(SVG_NS, "defs");
     this.pathsLayer = document.createElementNS(SVG_NS, "g");
     this.pathsLayer.classList.add("more-arrows-layer");
+    this.hitboxesLayer = document.createElementNS(SVG_NS, "g");
+    this.hitboxesLayer.classList.add("more-arrows-hitboxes-layer");
     this.labelsLayer = document.createElementNS(SVG_NS, "g");
     this.labelsLayer.classList.add("more-arrows-labels-layer");
     svg.appendChild(this.defs);
     svg.appendChild(this.pathsLayer);
+    svg.appendChild(this.hitboxesLayer);
     svg.appendChild(this.labelsLayer);
+  }
+  attachInteractionRoot(rootEl) {
+    if (this.interactionRoot === rootEl)
+      return;
+    this.detachInteractionRoot();
+    this.interactionRoot = rootEl;
+    rootEl.addEventListener("pointerover", this.handlePointerOver);
+    rootEl.addEventListener("pointerout", this.handlePointerOut);
+    rootEl.addEventListener("pointerleave", this.handlePointerLeaveRoot);
+    rootEl.addEventListener("click", this.handleClick);
+    if (!rootEl.contains(this.svg)) {
+      this.svgHasSeparateListeners = true;
+      this.svg.addEventListener("pointerover", this.handlePointerOver);
+      this.svg.addEventListener("pointerout", this.handlePointerOut);
+      this.svg.addEventListener("click", this.handleClick);
+    }
+    if (this.focusedArrowId !== null) {
+      this.applyFocusClasses();
+    }
+  }
+  detachInteractionRoot() {
+    if (this.interactionRoot) {
+      this.interactionRoot.removeEventListener("pointerover", this.handlePointerOver);
+      this.interactionRoot.removeEventListener("pointerout", this.handlePointerOut);
+      this.interactionRoot.removeEventListener("pointerleave", this.handlePointerLeaveRoot);
+      this.interactionRoot.removeEventListener("click", this.handleClick);
+      this.clearFocusClassesIn(this.interactionRoot);
+      this.interactionRoot = null;
+    }
+    if (this.svgHasSeparateListeners) {
+      this.svg.removeEventListener("pointerover", this.handlePointerOver);
+      this.svg.removeEventListener("pointerout", this.handlePointerOut);
+      this.svg.removeEventListener("click", this.handleClick);
+      this.svgHasSeparateListeners = false;
+    }
+  }
+  setFocusedArrow(arrowId) {
+    if (arrowId === null) {
+      this.pinnedArrowId = null;
+    }
+    if (this.focusedArrowId === arrowId) {
+      if (arrowId !== null) {
+        this.applyFocusClasses();
+      }
+      return;
+    }
+    this.focusedArrowId = arrowId;
+    this.applyFocusClasses();
+  }
+  toggleFocusedArrow(arrowId) {
+    if (this.focusedArrowId === arrowId) {
+      this.pinnedArrowId = null;
+      this.setFocusedArrow(null);
+    } else {
+      this.pinnedArrowId = arrowId;
+      this.setFocusedArrow(arrowId);
+    }
+  }
+  getFocusedArrow() {
+    return this.focusedArrowId;
+  }
+  destroy() {
+    this.detachInteractionRoot();
+    this.focusedArrowId = null;
+    this.pinnedArrowId = null;
+    this.clearFocusClassesIn(this.svg);
+    this.removeAllArrows();
+  }
+  hasRenderedArrow(arrowId) {
+    for (const entry of this.arrows.values()) {
+      if (entry.arrowId === arrowId) {
+        return true;
+      }
+    }
+    return false;
+  }
+  clearFocusClassesIn(container) {
+    container.classList.remove("has-active-focus");
+    const focused = container.querySelectorAll(".is-focused");
+    for (const el of Array.from(focused)) {
+      el.classList.remove("is-focused");
+    }
+  }
+  applyFocusClassesIn(container, arrowId) {
+    container.classList.add("has-active-focus");
+    const candidates = container.querySelectorAll("[data-arrow-id]");
+    for (const el of Array.from(candidates)) {
+      if (el.getAttribute("data-arrow-id") === arrowId) {
+        el.classList.add("is-focused");
+      } else {
+        el.classList.remove("is-focused");
+      }
+    }
+  }
+  applyFocusClasses() {
+    if (this.focusedArrowId === null) {
+      this.clearFocusClassesIn(this.svg);
+      if (this.interactionRoot) {
+        this.clearFocusClassesIn(this.interactionRoot);
+      }
+      return;
+    }
+    const arrowId = this.focusedArrowId;
+    if (this.interactionRoot) {
+      this.applyFocusClassesIn(this.interactionRoot, arrowId);
+      this.svg.classList.add("has-active-focus");
+      if (!this.interactionRoot.contains(this.svg)) {
+        this.applyFocusClassesIn(this.svg, arrowId);
+      }
+    } else {
+      this.applyFocusClassesIn(this.svg, arrowId);
+    }
   }
   syncArrows(specs, bounds) {
     const oldArrows = this.arrows;
@@ -926,9 +1354,11 @@ var SvgOverlayRenderer = class {
       ].join(",") : "";
       const labelKey = spec.label && spec.labelPoint ? `${spec.label}@${spec.labelPoint.x.toFixed(1)},${spec.labelPoint.y.toFixed(1)}@${bounds.minSafeX.toFixed(0)},${bounds.maxSafeX.toFixed(0)}@${hintKey}` : "";
       const signature = [
+        spec.arrowId,
         spec.pathD,
         spec.color,
         spec.opacity,
+        spec.lineStyle ?? "solid",
         startMarkerId,
         endMarkerId,
         labelKey
@@ -937,13 +1367,15 @@ var SvgOverlayRenderer = class {
       if (existing) {
         oldArrows.delete(spec.key);
         if (existing.signature !== signature) {
-          this.applyPathAttributes(existing.pathEl, spec.pathD, spec.color, spec.opacity, startMarkerId, endMarkerId);
+          existing.arrowId = spec.arrowId;
+          this.applyPathAttributes(existing.pathEl, spec.arrowId, spec.pathD, spec.color, spec.opacity, spec.lineStyle, startMarkerId, endMarkerId);
+          this.applyHitboxAttributes(existing.hitboxEl, spec.arrowId, spec.pathD);
           if (existing.labelEl) {
             existing.labelEl.remove();
             existing.labelEl = void 0;
           }
           if (spec.label && spec.labelPoint) {
-            existing.labelEl = this.createLabelGroup(spec.label, spec.labelPoint, spec.color, spec.opacity, bounds, spec.labelHint);
+            existing.labelEl = this.createLabelGroup(spec.arrowId, spec.label, spec.labelPoint, spec.color, spec.opacity, bounds, spec.labelHint);
           }
           existing.signature = signature;
         }
@@ -951,22 +1383,39 @@ var SvgOverlayRenderer = class {
       } else {
         const pathEl = document.createElementNS(SVG_NS, "path");
         pathEl.classList.add("more-arrows-path");
-        this.applyPathAttributes(pathEl, spec.pathD, spec.color, spec.opacity, startMarkerId, endMarkerId);
+        this.applyPathAttributes(pathEl, spec.arrowId, spec.pathD, spec.color, spec.opacity, spec.lineStyle, startMarkerId, endMarkerId);
         this.pathsLayer.appendChild(pathEl);
-        const entry = { pathEl, signature };
+        const hitboxEl = document.createElementNS(SVG_NS, "path");
+        hitboxEl.classList.add("more-arrows-hitbox");
+        this.applyHitboxAttributes(hitboxEl, spec.arrowId, spec.pathD);
+        this.hitboxesLayer.appendChild(hitboxEl);
+        const entry = {
+          arrowId: spec.arrowId,
+          pathEl,
+          hitboxEl,
+          signature
+        };
         if (spec.label && spec.labelPoint) {
-          entry.labelEl = this.createLabelGroup(spec.label, spec.labelPoint, spec.color, spec.opacity, bounds, spec.labelHint);
+          entry.labelEl = this.createLabelGroup(spec.arrowId, spec.label, spec.labelPoint, spec.color, spec.opacity, bounds, spec.labelHint);
         }
         newArrows.set(spec.key, entry);
       }
     }
     this.removeAllArrows(oldArrows);
     this.arrows = newArrows;
+    if (this.focusedArrowId !== null) {
+      if (this.hasRenderedArrow(this.focusedArrowId)) {
+        this.applyFocusClasses();
+      } else {
+        this.setFocusedArrow(null);
+      }
+    }
   }
   removeAllArrows(arrows) {
     const target = arrows ?? this.arrows;
     target.forEach((entry, key) => {
       entry.pathEl.remove();
+      entry.hitboxEl.remove();
       if (entry.labelEl) {
         entry.labelEl.remove();
       }
@@ -975,9 +1424,13 @@ var SvgOverlayRenderer = class {
     if (!arrows) {
       this.defs.replaceChildren();
       this.markerCache.clear();
+      if (this.focusedArrowId !== null) {
+        this.setFocusedArrow(null);
+      }
     }
   }
-  applyPathAttributes(pathEl, pathD, color, opacity, startMarkerId, endMarkerId) {
+  applyPathAttributes(pathEl, arrowId, pathD, color, opacity, lineStyle, startMarkerId, endMarkerId) {
+    pathEl.setAttribute("data-arrow-id", arrowId);
     pathEl.setAttribute("d", pathD);
     pathEl.setAttribute("fill", "none");
     pathEl.setAttribute("stroke", color);
@@ -985,6 +1438,13 @@ var SvgOverlayRenderer = class {
     pathEl.setAttribute("stroke-linecap", "round");
     pathEl.setAttribute("stroke-linejoin", "round");
     pathEl.style.opacity = opacity;
+    if (lineStyle === "dashed") {
+      pathEl.setAttribute("stroke-dasharray", "7 5");
+    } else if (lineStyle === "dotted") {
+      pathEl.setAttribute("stroke-dasharray", "2 5");
+    } else {
+      pathEl.removeAttribute("stroke-dasharray");
+    }
     if (startMarkerId) {
       pathEl.setAttribute("marker-start", `url(#${startMarkerId})`);
     } else {
@@ -996,9 +1456,20 @@ var SvgOverlayRenderer = class {
       pathEl.removeAttribute("marker-end");
     }
   }
-  createLabelGroup(label, point, color, opacity, bounds, hint) {
+  applyHitboxAttributes(hitboxEl, arrowId, pathD) {
+    hitboxEl.setAttribute("data-arrow-id", arrowId);
+    hitboxEl.setAttribute("d", pathD);
+    hitboxEl.setAttribute("fill", "none");
+    hitboxEl.setAttribute("stroke", "transparent");
+    hitboxEl.setAttribute("stroke-width", "14");
+    hitboxEl.setAttribute("stroke-linecap", "round");
+    hitboxEl.setAttribute("stroke-linejoin", "round");
+    hitboxEl.setAttribute("pointer-events", "stroke");
+  }
+  createLabelGroup(arrowId, label, point, color, opacity, bounds, hint) {
     const group = document.createElementNS(SVG_NS, "g");
     group.classList.add(ARROW_LABEL_CLASS);
+    group.setAttribute("data-arrow-id", arrowId);
     group.style.opacity = opacity;
     const rect = document.createElementNS(SVG_NS, "rect");
     rect.classList.add(ARROW_LABEL_BG_CLASS);
@@ -1134,17 +1605,26 @@ var SvgOverlayRenderer = class {
 // src/arrowsManager.ts
 var ArrowsManager = class {
   constructor(view, svg, svgHost) {
+    this.lastOrigin = null;
+    this.lastSpecsCount = 0;
+    this.lastAnchorCount = 0;
     this.view = view;
     this.svgHost = svgHost;
     this.renderer = new SvgOverlayRenderer(svg);
+    this.renderer.attachInteractionRoot(svgHost);
   }
   drawArrows(arrowIdentifierCollections) {
     const origin = this.getHostOrigin();
     const config = getArrowConfigFromView(this.view);
     const specs = [];
+    const pendingMargins = [];
+    const marginTrackGroups = /* @__PURE__ */ new Map();
+    let minAnchorX = Infinity;
     for (const collection of arrowIdentifierCollections) {
       const start = collection.start;
       if (!start)
+        continue;
+      if (this.isPosFolded(start.from))
         continue;
       const startOffscreen = posToOffscreenPosition(this.view, start.from);
       const startEl = startOffscreen === 0 ? this.resolveOnscreenElement(start) : null;
@@ -1153,6 +1633,8 @@ var ArrowsManager = class {
       const multiCount = collection.ends.length;
       for (let endIndex = 0; endIndex < multiCount; endIndex++) {
         const end = collection.ends[endIndex];
+        if (this.isPosFolded(end.from))
+          continue;
         const endOffscreen = posToOffscreenPosition(this.view, end.to);
         if (startOffscreen !== 0 && startOffscreen === endOffscreen) {
           continue;
@@ -1204,20 +1686,41 @@ var ArrowsManager = class {
           const anchors = this.resolveMarginAnchors(start, end, startEl, endEl, startOffscreen, endOffscreen, origin);
           if (!anchors)
             continue;
-          const track = start.arrowData.track ?? 0;
-          generated = buildMarginArrowPath(anchors.startPoint, anchors.endPoint, {
-            minSafeX: origin.minSafeX,
-            track,
-            startOffscreen,
-            endOffscreen
-          });
-          if (generated) {
-            labelHint = {
-              preferRight: generated.labelPoint.x - 6,
-              maxRight: anchors.textLeft - 8,
-              orientation: labelOrientation
-            };
+          const groupKey = collection.identifier;
+          const lo = Math.min(anchors.startPoint.y, anchors.endPoint.y);
+          const hi = Math.max(anchors.startPoint.y, anchors.endPoint.y);
+          const existingGroup = marginTrackGroups.get(groupKey);
+          if (existingGroup) {
+            existingGroup.minY = Math.min(existingGroup.minY, lo);
+            existingGroup.maxY = Math.max(existingGroup.maxY, hi);
+          } else {
+            marginTrackGroups.set(groupKey, {
+              key: groupKey,
+              minY: lo,
+              maxY: hi,
+              explicitTrack: start.arrowData.track
+            });
           }
+          minAnchorX = Math.min(minAnchorX, anchors.startPoint.x, anchors.endPoint.x);
+          pendingMargins.push({
+            key: `${collection.identifier}::${endIndex}`,
+            arrowId: collection.identifier,
+            groupKey,
+            startPoint: anchors.startPoint,
+            endPoint: anchors.endPoint,
+            textLeft: anchors.textLeft,
+            explicitTrack: start.arrowData.track,
+            startOffscreen,
+            endOffscreen,
+            color,
+            opacity: start.arrowData.opacity.toString(),
+            lineStyle: start.arrowData.lineStyle,
+            startMarker: showStartMarker ? startMarker : null,
+            endMarker: showEndMarker ? endMarker : null,
+            label: start.arrowData.label,
+            labelOrientation
+          });
+          continue;
         }
         if (!generated)
           continue;
@@ -1232,9 +1735,11 @@ var ArrowsManager = class {
         }
         specs.push({
           key: `${collection.identifier}::${endIndex}`,
+          arrowId: collection.identifier,
           pathD: generated.d,
           color,
           opacity: start.arrowData.opacity.toString(),
+          lineStyle: start.arrowData.lineStyle,
           startMarker: showStartMarker ? startMarker : null,
           endMarker: showEndMarker ? endMarker : null,
           label: start.arrowData.label,
@@ -1243,13 +1748,73 @@ var ArrowsManager = class {
         });
       }
     }
+    if (pendingMargins.length > 0) {
+      const availableGutter = Number.isFinite(minAnchorX) ? Math.max(0, minAnchorX - origin.minSafeX) : 0;
+      const trackMap = assignMarginTracks(Array.from(marginTrackGroups.values()), availableGutter);
+      for (const item of pendingMargins) {
+        const resolvedTrack = trackMap.get(item.groupKey) ?? item.explicitTrack ?? 0;
+        const generated = buildMarginArrowPath(item.startPoint, item.endPoint, {
+          minSafeX: origin.minSafeX,
+          track: resolvedTrack,
+          startOffscreen: item.startOffscreen,
+          endOffscreen: item.endOffscreen
+        });
+        if (!generated)
+          continue;
+        specs.push({
+          key: item.key,
+          arrowId: item.arrowId,
+          pathD: generated.d,
+          color: item.color,
+          opacity: item.opacity,
+          lineStyle: item.lineStyle,
+          startMarker: item.startMarker,
+          endMarker: item.endMarker,
+          label: item.label,
+          labelPoint: generated.labelPoint,
+          labelHint: {
+            preferRight: generated.labelPoint.x - 6,
+            maxRight: item.textLeft - 8,
+            orientation: item.labelOrientation
+          }
+        });
+      }
+    }
     this.renderer.syncArrows(specs, {
       minSafeX: origin.minSafeX,
       maxSafeX: origin.maxSafeX
     });
+    this.lastOrigin = origin;
+    this.lastSpecsCount = specs.length;
+    this.lastAnchorCount = arrowIdentifierCollections.reduce((count, col) => count + (col.start ? 1 : 0) + col.ends.length, 0);
+  }
+  getDebugSnapshot() {
+    return {
+      hostClass: this.svgHost.className,
+      origin: this.lastOrigin,
+      anchors: this.lastAnchorCount,
+      specs: this.lastSpecsCount,
+      focusedArrow: this.renderer.getFocusedArrow()
+    };
   }
   removeAllArrows(arrows) {
     this.renderer.removeAllArrows(arrows);
+    if (!arrows) {
+      this.lastSpecsCount = 0;
+    }
+  }
+  destroy() {
+    this.renderer.destroy();
+  }
+  isPosFolded(pos) {
+    let folded = false;
+    (0, import_language2.foldedRanges)(this.view.state).between(pos, pos, (from, to) => {
+      if (pos > from && pos <= to) {
+        folded = true;
+        return false;
+      }
+    });
+    return folded;
   }
   getHostOrigin() {
     const hostRect = this.svgHost.getBoundingClientRect();
@@ -1654,7 +2219,7 @@ var ArrowsViewPlugin = class {
       const decos = this.arrowIdentifierCollectionsToDecos(this.arrowIdentifierCollections, update.view);
       this.decorations = decos;
     }
-    if (update.docChanged || update.selectionSet || update.viewportChanged || update.geometryChanged) {
+    if (update.docChanged || update.selectionSet || update.viewportChanged || update.geometryChanged || update.heightChanged) {
       this.scheduleDraw();
     }
   }
@@ -1667,7 +2232,7 @@ var ArrowsViewPlugin = class {
       this.resizeObserver.disconnect();
       this.resizeObserver = null;
     }
-    this.arrowsManager.removeAllArrows();
+    this.arrowsManager.destroy();
     this.svg.remove();
   }
   arrowIdentifierRangesToArrowIdentifierPosData(arrowIdentifierRanges, state) {
@@ -1744,8 +2309,9 @@ var ArrowsViewPlugin = class {
               tagName: "span",
               class: ARROW_BOX_CLASS,
               attributes: {
-                style: `border-color: ${effectiveBoxColor};`,
-                "data-arrow-box-for": String(start.from)
+                style: `border-color: ${effectiveBoxColor}; --ma-box-color: ${effectiveBoxColor};`,
+                "data-arrow-box-for": String(start.from),
+                "data-arrow-id": arrowIdentifierCollection.identifier
               }
             }).range(start.to, boxClosing.from);
             decos.push(boxDeco);
@@ -1760,8 +2326,9 @@ var ArrowsViewPlugin = class {
                 tagName: "span",
                 class: ARROW_BOX_CLASS,
                 attributes: {
-                  style: `border-color: ${effectiveBoxColor};`,
-                  "data-arrow-box-for": String(end.from)
+                  style: `border-color: ${effectiveBoxColor}; --ma-box-color: ${effectiveBoxColor};`,
+                  "data-arrow-box-for": String(end.from),
+                  "data-arrow-id": arrowIdentifierCollection.identifier
                 }
               }).range(end.to, boxClosing.from);
               decos.push(boxDeco);
@@ -1781,6 +2348,9 @@ var ArrowsViewPlugin = class {
             const deco2 = import_view2.Decoration.mark({
               tagName: "span",
               class: ARROW_IDENTIFIER_CLASS,
+              attributes: {
+                "data-arrow-id": arrowIdentifier.arrowData.identifier
+              },
               arrowIdentifierPosData: arrowIdentifier
             }).range(arrowIdentifier.from, arrowIdentifier.to);
             decos.push(deco2);
@@ -1820,7 +2390,8 @@ var ArrowsViewPlugin = class {
             tagName: "span",
             class: ARROW_IDENTIFIER_CLASS,
             attributes: {
-              "data-arrow-pos": String(arrowIdentifier.from)
+              "data-arrow-pos": String(arrowIdentifier.from),
+              "data-arrow-id": arrowIdentifier.arrowData.identifier
             },
             arrowIdentifierPosData: arrowIdentifier
           }).range(arrowIdentifier.from, arrowIdentifier.to);
@@ -1867,13 +2438,14 @@ var PrettifiedCircle = class extends import_view2.WidgetType {
     this.pos = pos;
   }
   eq(other) {
-    return other.color === this.color && other.pos === this.pos;
+    return other.color === this.color && other.pos === this.pos && other.arrowIdentifierData.identifier === this.arrowIdentifierData.identifier;
   }
   toDOM() {
     const span = document.createElement("span");
     span.style.color = this.color;
     span.className = ARROW_IDENTIFIER_PRETTIFIED_CIRCLE_CLASS;
     span.setAttribute("data-arrow-pos", String(this.pos));
+    span.setAttribute("data-arrow-id", this.arrowIdentifierData.identifier);
     span.textContent = "\u25CF";
     return span;
   }
@@ -1904,12 +2476,13 @@ var InvisibleCircle = class extends import_view2.WidgetType {
     this.pos = pos;
   }
   eq(other) {
-    return other.pos === this.pos;
+    return other.pos === this.pos && other.arrowIdentifierData.identifier === this.arrowIdentifierData.identifier;
   }
   toDOM() {
     const span = document.createElement("span");
     span.className = ARROW_IDENTIFIER_PRETTIFIED_CIRCLE_CLASS;
     span.setAttribute("data-arrow-pos", String(this.pos));
+    span.setAttribute("data-arrow-id", this.arrowIdentifierData.identifier);
     span.style.opacity = "0";
     span.style.width = "0";
     span.style.height = "0";
@@ -2004,6 +2577,26 @@ var ReadingViewInstance = class {
     this.docMetaDirty = true;
     this.lastPreviewWidth = 0;
     this.lastHostWidth = 0;
+    this.lastOrigin = null;
+    this.lastSpecsCount = 0;
+    this.lastDomAnchorCount = 0;
+    this.collapseTimerId = null;
+    this.handleCollapseClick = (ev) => {
+      const target = ev.target instanceof Element ? ev.target : null;
+      if (!target?.closest(".collapse-indicator, .heading-collapse-indicator, .list-collapse-indicator")) {
+        return;
+      }
+      this.clearCache();
+      this.scheduleRender();
+      if (this.collapseTimerId !== null) {
+        window.clearTimeout(this.collapseTimerId);
+      }
+      this.collapseTimerId = window.setTimeout(() => {
+        this.collapseTimerId = null;
+        this.clearCache();
+        this.scheduleRender();
+      }, 60);
+    };
     this.previewView = previewView;
     this.getSettings = getSettings;
     this.onNodesAdded = onNodesAdded;
@@ -2016,6 +2609,7 @@ var ReadingViewInstance = class {
     this.svgHost.appendChild(svg);
     this.svg = svg;
     this.renderer = new SvgOverlayRenderer(svg);
+    this.renderer.attachInteractionRoot(this.svgHost);
     this.setupObservers();
   }
   setGetDocText(getDocText) {
@@ -2031,6 +2625,18 @@ var ReadingViewInstance = class {
   isConnected() {
     return this.previewView.isConnected;
   }
+  getDebugSnapshot() {
+    return {
+      connected: this.isConnected(),
+      hostClass: this.svgHost.className,
+      origin: this.lastOrigin,
+      domAnchors: this.lastDomAnchorCount,
+      cachedArrows: this.anchorCache.size,
+      docMetaArrows: this.docArrowMeta.size,
+      specs: this.lastSpecsCount,
+      focusedArrow: this.renderer.getFocusedArrow()
+    };
+  }
   scheduleRender() {
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
@@ -2045,6 +2651,11 @@ var ReadingViewInstance = class {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
+    if (this.collapseTimerId !== null) {
+      window.clearTimeout(this.collapseTimerId);
+      this.collapseTimerId = null;
+    }
+    this.previewView.removeEventListener("click", this.handleCollapseClick, true);
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
       this.resizeObserver = null;
@@ -2055,7 +2666,7 @@ var ReadingViewInstance = class {
     }
     this.anchorCache.clear();
     this.docArrowMeta.clear();
-    this.renderer.removeAllArrows();
+    this.renderer.destroy();
     this.svg.remove();
   }
   observeHost() {
@@ -2068,7 +2679,13 @@ var ReadingViewInstance = class {
     }
     if (this.mutationObserver) {
       this.mutationObserver.disconnect();
-      this.mutationObserver.observe(this.svgHost, { childList: true, subtree: true });
+      this.mutationObserver.observe(this.svgHost, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["class"],
+        attributeOldValue: true
+      });
     }
   }
   ensureSvgAttached() {
@@ -2083,6 +2700,7 @@ var ReadingViewInstance = class {
     }
     if (hostChanged) {
       this.observeHost();
+      this.renderer.attachInteractionRoot(this.svgHost);
     }
     this.mutationObserver?.takeRecords();
   }
@@ -2104,15 +2722,29 @@ var ReadingViewInstance = class {
         this.scheduleRender();
       });
     }
+    this.previewView.addEventListener("click", this.handleCollapseClick, true);
     if (typeof MutationObserver !== "undefined") {
       this.mutationObserver = new MutationObserver((mutations) => {
         if (this.isRendering)
           return;
         let relevant = false;
+        let collapseChanged = false;
         const toScan = /* @__PURE__ */ new Set();
         for (const m of mutations) {
           const targetEl = m.target instanceof HTMLElement ? m.target : m.target.parentElement;
           if (m.target === this.svg || this.svg.contains(m.target) || targetEl?.closest(`.${RV_TOKEN_CLASS}, .${RV_BOX_CLASS}`)) {
+            continue;
+          }
+          if (m.type === "attributes") {
+            if (!(m.target instanceof HTMLElement) || m.target === this.svgHost || m.target.hasAttribute("data-arrow-id") || m.target.classList.contains(ARROW_BOX_CLASS) || m.target.classList.contains(ARROW_IDENTIFIER_PRETTIFIED_CIRCLE_CLASS)) {
+              continue;
+            }
+            const hadCollapsed = Boolean(m.oldValue && /\bis-collapsed\b/.test(m.oldValue));
+            const hasCollapsed = m.target.classList.contains("is-collapsed");
+            if (hadCollapsed !== hasCollapsed) {
+              collapseChanged = true;
+              relevant = true;
+            }
             continue;
           }
           relevant = true;
@@ -2129,6 +2761,9 @@ var ReadingViewInstance = class {
         }
         if (this.onNodesAdded && toScan.size > 0) {
           toScan.forEach((node) => this.onNodesAdded?.(node));
+        }
+        if (collapseChanged) {
+          this.anchorCache.clear();
         }
         if (relevant) {
           this.mutationObserver?.takeRecords();
@@ -2166,7 +2801,11 @@ var ReadingViewInstance = class {
       const origin = this.getHostOrigin();
       const visibleTop = previewRect.top - origin.top;
       const visibleBottom = previewRect.bottom - origin.top;
+      const hostHeight = this.svgHost.scrollHeight;
       const specs = [];
+      const pendingMargins = [];
+      const marginTrackGroups = /* @__PURE__ */ new Map();
+      let minAnchorX = Infinity;
       const domMap = /* @__PURE__ */ new Map();
       for (const col of collections) {
         domMap.set(col.identifier, col);
@@ -2196,6 +2835,21 @@ var ReadingViewInstance = class {
                 blockLeft: this.getBlockLeft(endItem.el, origin)
               });
             }
+          }
+        }
+        const startInDomButHidden = Boolean(domCol?.start && !liveStartRect);
+        const hasAnyDomEnd = Boolean(domCol && domCol.ends.length > 0);
+        const allDomEndsHidden = hasAnyDomEnd && liveEnds.length === 0;
+        if (startInDomButHidden || allDomEndsHidden) {
+          this.anchorCache.delete(id);
+          continue;
+        }
+        if (!domCol?.start && !hasAnyDomEnd && cached) {
+          const staleStart = Boolean(cached.startRect && cached.startRect.top > hostHeight + 20);
+          const staleEnds = cached.ends.length > 0 && cached.ends.every((e) => e.rect.top > hostHeight + 20);
+          if (staleStart || staleEnds) {
+            this.anchorCache.delete(id);
+            continue;
           }
         }
         if (liveStartRect || liveEnds.length > 0) {
@@ -2258,10 +2912,12 @@ var ReadingViewInstance = class {
             ...domCol.ends
           ];
           cycleItems.forEach((item, index) => {
+            item.el.setAttribute("data-arrow-id", id);
             if (item.isBoxElement) {
               const itemBoxColor = item.arrowData.boxColor ? colorToEffectiveColor(item.arrowData.boxColor, settings) : startBoxColor;
               item.el.classList.add(ARROW_BOX_CLASS);
               item.el.style.borderColor = itemBoxColor;
+              item.el.style.setProperty("--ma-box-color", itemBoxColor);
             } else {
               item.el.classList.add(ARROW_IDENTIFIER_PRETTIFIED_CIRCLE_CLASS);
               item.el.style.color = effectiveColor;
@@ -2290,29 +2946,6 @@ var ReadingViewInstance = class {
         const multiCount = Math.max(liveEnds.length, cached?.ends.length ?? 0, docMeta?.ends.length ?? 0);
         if (multiCount === 0)
           continue;
-        let startRect;
-        let startOffscreen = 0;
-        let startEl = null;
-        let startBlockLeft = null;
-        if (domCol?.start && liveStartRect) {
-          startRect = liveStartRect;
-          startEl = domCol.start.el;
-          startBlockLeft = liveStartBlockLeft;
-        } else if (cached?.startRect) {
-          startRect = cached.startRect;
-          startBlockLeft = cached.startBlockLeft ?? null;
-        } else {
-          startOffscreen = docMeta?.startBeforeEnd === false ? 1 : -1;
-          const y = startOffscreen === -1 ? visibleTop - 40 : visibleBottom + 40;
-          startRect = {
-            left: origin.contentLeft,
-            top: y - 4,
-            right: origin.contentLeft + 8,
-            bottom: y + 4,
-            width: 8,
-            height: 8
-          };
-        }
         const matchedLiveByIdx = /* @__PURE__ */ new Map();
         if (liveEnds.length > 0) {
           if (!cached || liveEnds.length >= cached.ends.length) {
@@ -2336,55 +2969,100 @@ var ReadingViewInstance = class {
         }
         const arrowType = effectiveStartData.type || MARGIN;
         const labelOrientation = getEffectiveLabelOrientation(effectiveStartData, settings);
+        const startIsLive = Boolean(domCol?.start && liveStartRect);
         for (let endIndex = 0; endIndex < multiCount; endIndex++) {
           const liveEnd = matchedLiveByIdx.get(endIndex);
           const cachedEnd = cached?.ends[endIndex];
           const endArrowData = liveEnd?.item.arrowData ?? cachedEnd?.arrowData ?? docMeta?.ends[endIndex];
           if (!endArrowData)
             continue;
-          let endRect;
-          let endOffscreen = 0;
-          let endEl = null;
-          let endBlockLeft = null;
-          if (liveEnd) {
-            endRect = liveEnd.rect;
-            endEl = liveEnd.item.el;
-            endBlockLeft = liveEnd.blockLeft;
-          } else if (cachedEnd) {
-            endRect = cachedEnd.rect;
-            endBlockLeft = cachedEnd.blockLeft;
+          const endIsLive = Boolean(liveEnd);
+          let edgeStartRect = null;
+          let edgeStartOffscreen = 0;
+          let edgeStartEl = null;
+          let edgeStartBlockLeft = null;
+          if (startIsLive && domCol?.start && liveStartRect) {
+            edgeStartRect = liveStartRect;
+            edgeStartEl = domCol.start.el;
+            edgeStartBlockLeft = liveStartBlockLeft;
+          } else if (cached?.startRect) {
+            const invertedWithLiveEnd = endIsLive && liveEnd && docMeta && (docMeta.startBeforeEnd && cached.startRect.top >= liveEnd.rect.top || !docMeta.startBeforeEnd && cached.startRect.top <= liveEnd.rect.top);
+            if (invertedWithLiveEnd) {
+              delete cached.startRect;
+              edgeStartOffscreen = docMeta.startBeforeEnd ? -1 : 1;
+            } else {
+              edgeStartRect = cached.startRect;
+              edgeStartBlockLeft = cached.startBlockLeft ?? null;
+            }
           } else {
-            endOffscreen = docMeta?.startBeforeEnd === false ? -1 : 1;
-            const y = endOffscreen === -1 ? visibleTop - 40 : visibleBottom + 40;
-            endRect = {
+            edgeStartOffscreen = docMeta?.startBeforeEnd === false ? 1 : -1;
+          }
+          let edgeEndRect = null;
+          let edgeEndOffscreen = 0;
+          let edgeEndEl = null;
+          let edgeEndBlockLeft = null;
+          if (endIsLive && liveEnd) {
+            edgeEndRect = liveEnd.rect;
+            edgeEndEl = liveEnd.item.el;
+            edgeEndBlockLeft = liveEnd.blockLeft;
+          } else if (cachedEnd) {
+            const invertedWithLiveStart = startIsLive && liveStartRect && docMeta && (docMeta.startBeforeEnd && cachedEnd.rect.top <= liveStartRect.top || !docMeta.startBeforeEnd && cachedEnd.rect.top >= liveStartRect.top);
+            if (invertedWithLiveStart) {
+              edgeEndOffscreen = docMeta.startBeforeEnd ? 1 : -1;
+            } else {
+              edgeEndRect = cachedEnd.rect;
+              edgeEndBlockLeft = cachedEnd.blockLeft;
+            }
+          } else {
+            edgeEndOffscreen = docMeta?.startBeforeEnd === false ? -1 : 1;
+          }
+          if (arrowType !== MARGIN) {
+            if (edgeStartOffscreen !== 0 || edgeEndOffscreen !== 0 || !edgeStartRect || !edgeEndRect) {
+              continue;
+            }
+            if ((!startIsLive || !endIsLive) && docMeta) {
+              const wrongOrder = docMeta.startBeforeEnd ? edgeStartRect.top > edgeEndRect.top + 8 : edgeStartRect.top < edgeEndRect.top - 8;
+              if (wrongOrder) {
+                continue;
+              }
+            }
+          } else {
+            if (edgeStartOffscreen !== 0 && edgeStartOffscreen === edgeEndOffscreen) {
+              continue;
+            }
+            const makeSyntheticRect = (y) => ({
               left: origin.contentLeft,
               top: y - 4,
               right: origin.contentLeft + 8,
               bottom: y + 4,
               width: 8,
               height: 8
-            };
-          }
-          if (startOffscreen !== 0 && startOffscreen === endOffscreen) {
-            continue;
-          }
-          if (arrowType !== MARGIN && startOffscreen !== 0 && endOffscreen !== 0) {
-            continue;
+            });
+            if (edgeStartOffscreen !== 0) {
+              const y = edgeEndRect !== null ? edgeStartOffscreen === -1 ? Math.min(visibleTop - 240, edgeEndRect.top - 120) : Math.max(visibleBottom + 240, edgeEndRect.bottom + 120) : edgeStartOffscreen === -1 ? visibleTop - 240 : visibleBottom + 240;
+              edgeStartRect = makeSyntheticRect(y);
+            }
+            if (edgeEndOffscreen !== 0) {
+              const y = edgeStartRect !== null ? edgeEndOffscreen === -1 ? Math.min(visibleTop - 240, edgeStartRect.top - 120) : Math.max(visibleBottom + 240, edgeStartRect.bottom + 120) : edgeEndOffscreen === -1 ? visibleTop - 240 : visibleBottom + 240;
+              edgeEndRect = makeSyntheticRect(y);
+            }
+            if (!edgeStartRect || !edgeEndRect)
+              continue;
           }
           const { startMarker, endMarker } = getStartEndMarkers(effectiveStartData.arrowArrowhead, endArrowData.arrowArrowhead);
           let generated = null;
           let labelHint;
           if (arrowType === STRAIGHT) {
-            generated = buildStraightArrowPath(startRect, endRect, Boolean(effectiveStartData.isBox), Boolean(endArrowData.isBox));
+            generated = buildStraightArrowPath(edgeStartRect, edgeEndRect, Boolean(effectiveStartData.isBox), Boolean(endArrowData.isBox));
           } else if (arrowType === DIAGONAL) {
-            const startLineRect = startEl ? this.getBlockRect(startEl, origin) : null;
-            const endLineRect = endEl ? this.getBlockRect(endEl, origin) : null;
-            const hasInterveningLine = startEl && endEl ? this.hasInterveningContentBlock(startEl, endEl) : void 0;
-            const startHasTextToRight = startEl ? this.hasTextToRightOnSameVisualLine(startEl) : void 0;
-            const endHasTextToRight = endEl ? this.hasTextToRightOnSameVisualLine(endEl) : void 0;
+            const startLineRect = edgeStartEl ? this.getBlockRect(edgeStartEl, origin) : null;
+            const endLineRect = edgeEndEl ? this.getBlockRect(edgeEndEl, origin) : null;
+            const hasInterveningLine = edgeStartEl && edgeEndEl ? this.hasInterveningContentBlock(edgeStartEl, edgeEndEl) : void 0;
+            const startHasTextToRight = edgeStartEl ? this.hasTextToRightOnSameVisualLine(edgeStartEl) : void 0;
+            const endHasTextToRight = edgeEndEl ? this.hasTextToRightOnSameVisualLine(edgeEndEl) : void 0;
             generated = buildDiagonalArrowPath({
-              startRect,
-              endRect,
+              startRect: edgeStartRect,
+              endRect: edgeEndRect,
               startLineRect,
               endLineRect,
               contentRight: origin.contentRight,
@@ -2401,10 +3079,10 @@ var ReadingViewInstance = class {
           } else {
             let textLeft = cached?.textLeft ?? origin.contentLeft;
             textLeft = Math.min(textLeft, origin.contentLeft);
-            if (startBlockLeft !== null)
-              textLeft = Math.min(textLeft, startBlockLeft);
-            if (endBlockLeft !== null)
-              textLeft = Math.min(textLeft, endBlockLeft);
+            if (edgeStartBlockLeft !== null)
+              textLeft = Math.min(textLeft, edgeStartBlockLeft);
+            if (edgeEndBlockLeft !== null)
+              textLeft = Math.min(textLeft, edgeEndBlockLeft);
             if (cached) {
               cached.textLeft = textLeft;
             }
@@ -2414,25 +3092,46 @@ var ReadingViewInstance = class {
             const marginX = Math.min(maxMarginX, Math.max(origin.minSafeX + 4, textLeft - anchorGap));
             const startPoint = {
               x: marginX,
-              y: startRect.top + startRect.height / 2
+              y: edgeStartRect.top + edgeStartRect.height / 2
             };
             const endPoint = {
               x: marginX,
-              y: endRect.top + endRect.height / 2
+              y: edgeEndRect.top + edgeEndRect.height / 2
             };
-            generated = buildMarginArrowPath(startPoint, endPoint, {
-              minSafeX: origin.minSafeX,
-              track: effectiveStartData.track ?? 0,
-              startOffscreen,
-              endOffscreen
-            });
-            if (generated) {
-              labelHint = {
-                preferRight: generated.labelPoint.x - 6,
-                maxRight: textLeft - 8,
-                orientation: labelOrientation
-              };
+            const lo = Math.min(startPoint.y, endPoint.y);
+            const hi = Math.max(startPoint.y, endPoint.y);
+            const existingGroup = marginTrackGroups.get(id);
+            if (existingGroup) {
+              existingGroup.minY = Math.min(existingGroup.minY, lo);
+              existingGroup.maxY = Math.max(existingGroup.maxY, hi);
+            } else {
+              marginTrackGroups.set(id, {
+                key: id,
+                minY: lo,
+                maxY: hi,
+                explicitTrack: effectiveStartData.track
+              });
             }
+            minAnchorX = Math.min(minAnchorX, startPoint.x, endPoint.x);
+            pendingMargins.push({
+              key: `rv::${id}::${endIndex}`,
+              arrowId: id,
+              groupKey: id,
+              startPoint,
+              endPoint,
+              textLeft,
+              explicitTrack: effectiveStartData.track,
+              startOffscreen: edgeStartOffscreen,
+              endOffscreen: edgeEndOffscreen,
+              color: effectiveColor,
+              opacity: effectiveStartData.opacity.toString(),
+              lineStyle: effectiveStartData.lineStyle,
+              startMarker: edgeStartOffscreen === 0 ? startMarker : null,
+              endMarker: edgeEndOffscreen === 0 ? endMarker : null,
+              label: effectiveStartData.label,
+              labelOrientation
+            });
+            continue;
           }
           if (!generated)
             continue;
@@ -2447,14 +3146,48 @@ var ReadingViewInstance = class {
           }
           specs.push({
             key: `rv::${id}::${endIndex}`,
+            arrowId: id,
             pathD: generated.d,
             color: effectiveColor,
             opacity: effectiveStartData.opacity.toString(),
-            startMarker: startOffscreen === 0 ? startMarker : null,
-            endMarker: endOffscreen === 0 ? endMarker : null,
+            lineStyle: effectiveStartData.lineStyle,
+            startMarker: edgeStartOffscreen === 0 ? startMarker : null,
+            endMarker: edgeEndOffscreen === 0 ? endMarker : null,
             label: effectiveStartData.label,
             labelPoint: generated.labelPoint,
             labelHint
+          });
+        }
+      }
+      if (pendingMargins.length > 0) {
+        const availableGutter = Number.isFinite(minAnchorX) ? Math.max(0, minAnchorX - origin.minSafeX) : 0;
+        const trackMap = assignMarginTracks(Array.from(marginTrackGroups.values()), availableGutter);
+        for (const item of pendingMargins) {
+          const resolvedTrack = trackMap.get(item.groupKey) ?? item.explicitTrack ?? 0;
+          const generated = buildMarginArrowPath(item.startPoint, item.endPoint, {
+            minSafeX: origin.minSafeX,
+            track: resolvedTrack,
+            startOffscreen: item.startOffscreen,
+            endOffscreen: item.endOffscreen
+          });
+          if (!generated)
+            continue;
+          specs.push({
+            key: item.key,
+            arrowId: item.arrowId,
+            pathD: generated.d,
+            color: item.color,
+            opacity: item.opacity,
+            lineStyle: item.lineStyle,
+            startMarker: item.startMarker,
+            endMarker: item.endMarker,
+            label: item.label,
+            labelPoint: generated.labelPoint,
+            labelHint: {
+              preferRight: generated.labelPoint.x - 6,
+              maxRight: item.textLeft - 8,
+              orientation: item.labelOrientation
+            }
           });
         }
       }
@@ -2462,6 +3195,9 @@ var ReadingViewInstance = class {
         minSafeX: origin.minSafeX,
         maxSafeX: origin.maxSafeX
       });
+      this.lastOrigin = origin;
+      this.lastSpecsCount = specs.length;
+      this.lastDomAnchorCount = collections.reduce((count, col) => count + (col.start ? 1 : 0) + col.ends.length, 0);
     } finally {
       this.mutationObserver?.takeRecords();
       this.isRendering = false;
@@ -2474,9 +3210,12 @@ var ReadingViewInstance = class {
       ...collection.closings
     ];
     for (const item of items) {
+      item.el.removeAttribute("data-arrow-id");
+      item.el.classList.remove("is-focused");
       if (item.isBoxElement) {
         item.el.classList.remove(ARROW_BOX_CLASS);
         item.el.style.borderColor = "";
+        item.el.style.removeProperty("--ma-box-color");
       } else {
         item.el.classList.remove(ARROW_IDENTIFIER_PRETTIFIED_CIRCLE_CLASS);
         item.el.style.color = "";
@@ -2717,6 +3456,10 @@ var ReadingViewArrowsManager = class {
   invalidateCaches() {
     this.instances.forEach((instance) => instance.clearCache());
   }
+  getDebugSnapshots() {
+    this.pruneDisconnected();
+    return Array.from(this.instances.values()).map((instance) => instance.getDebugSnapshot());
+  }
   postProcess(el, ctx) {
     const hasTokens = this.tokenizeAndWrap(el);
     if (!hasTokens)
@@ -2917,6 +3660,422 @@ var ReadingViewArrowsManager = class {
 
 // src/quickInsertModal.ts
 var import_obsidian4 = require("obsidian");
+
+// src/arrowDocumentOps.ts
+var ARROW_TOKEN_REGEX = /{([^{}\r\n]+)}/g;
+function isSpaceOrTab(ch) {
+  return ch === " " || ch === "	";
+}
+function isWhitespace(ch) {
+  return ch === " " || ch === "	" || ch === "\n" || ch === "\r";
+}
+function maskRangePreservingNewlines(text, start, end) {
+  let out = "";
+  for (let i = start; i < end; i++) {
+    const ch = text[i];
+    out += ch === "\n" || ch === "\r" ? ch : " ";
+  }
+  return out;
+}
+function maskExcludedMarkdown(docText) {
+  const n = docText.length;
+  const chunks = [];
+  let i = 0;
+  while (i < n) {
+    const atLineStart = i === 0 || docText[i - 1] === "\n";
+    if (atLineStart) {
+      let j = i;
+      while (j < n && isSpaceOrTab(docText[j])) {
+        j++;
+      }
+      const fenceChar = docText[j];
+      if (fenceChar === "`" || fenceChar === "~") {
+        let fenceEnd = j;
+        while (fenceEnd < n && docText[fenceEnd] === fenceChar) {
+          fenceEnd++;
+        }
+        const fenceLen = fenceEnd - j;
+        if (fenceLen >= 3) {
+          let lineEnd = docText.indexOf("\n", fenceEnd);
+          if (lineEnd === -1)
+            lineEnd = n;
+          const infoString = docText.slice(fenceEnd, lineEnd);
+          const isValidFence = fenceChar === "~" || !infoString.includes("`");
+          if (isValidFence) {
+            let pos = lineEnd < n ? lineEnd + 1 : n;
+            let blockEnd = pos;
+            while (pos < n) {
+              let nextLineEnd = docText.indexOf("\n", pos);
+              if (nextLineEnd === -1)
+                nextLineEnd = n;
+              let k = pos;
+              while (k < nextLineEnd && isSpaceOrTab(docText[k])) {
+                k++;
+              }
+              let closeEnd = k;
+              while (closeEnd < nextLineEnd && docText[closeEnd] === fenceChar) {
+                closeEnd++;
+              }
+              const closeLen = closeEnd - k;
+              let tail = closeEnd;
+              while (tail < nextLineEnd && (isSpaceOrTab(docText[tail]) || docText[tail] === "\r")) {
+                tail++;
+              }
+              blockEnd = nextLineEnd < n ? nextLineEnd + 1 : n;
+              pos = blockEnd;
+              if (closeLen >= fenceLen && tail === nextLineEnd) {
+                break;
+              }
+            }
+            chunks.push(maskRangePreservingNewlines(docText, i, blockEnd));
+            i = blockEnd;
+            continue;
+          }
+        }
+      }
+    }
+    const ch = docText[i];
+    if (ch === "\\" && i + 1 < n) {
+      const next = docText[i + 1];
+      if (next === "\\" || next === "$" || next === "`") {
+        chunks.push(ch, next);
+        i += 2;
+        continue;
+      }
+    }
+    if (ch === "`") {
+      let tickEnd = i;
+      while (tickEnd < n && docText[tickEnd] === "`") {
+        tickEnd++;
+      }
+      const tickCount = tickEnd - i;
+      let k = tickEnd;
+      let closeEnd = -1;
+      while (k < n) {
+        if (docText[k] === "\n") {
+          const nextCharIdx = docText[k + 1] === "\r" ? k + 2 : k + 1;
+          if (nextCharIdx < n && docText[nextCharIdx] === "\n") {
+            break;
+          }
+          k++;
+          continue;
+        }
+        if (docText[k] === "`") {
+          let runEnd = k;
+          while (runEnd < n && docText[runEnd] === "`") {
+            runEnd++;
+          }
+          if (runEnd - k === tickCount) {
+            closeEnd = runEnd;
+            break;
+          }
+          k = runEnd;
+          continue;
+        }
+        k++;
+      }
+      if (closeEnd !== -1) {
+        chunks.push(maskRangePreservingNewlines(docText, i, closeEnd));
+        i = closeEnd;
+      } else {
+        chunks.push(docText.slice(i, tickEnd));
+        i = tickEnd;
+      }
+      continue;
+    }
+    if (ch === "$" && i + 1 < n && docText[i + 1] === "$") {
+      let k = i + 2;
+      let closeEnd = -1;
+      while (k < n) {
+        if (docText[k] === "\\" && k + 1 < n) {
+          k += 2;
+          continue;
+        }
+        if (docText[k] === "$" && k + 1 < n && docText[k + 1] === "$") {
+          closeEnd = k + 2;
+          break;
+        }
+        k++;
+      }
+      if (closeEnd !== -1) {
+        chunks.push(maskRangePreservingNewlines(docText, i, closeEnd));
+        i = closeEnd;
+      } else {
+        chunks.push("$$");
+        i += 2;
+      }
+      continue;
+    }
+    if (ch === "$" && i + 1 < n && !isWhitespace(docText[i + 1])) {
+      let k = i + 1;
+      let closeEnd = -1;
+      while (k < n && docText[k] !== "\n" && docText[k] !== "\r") {
+        if (docText[k] === "\\" && k + 1 < n) {
+          k += 2;
+          continue;
+        }
+        if (docText[k] === "$") {
+          if (k + 1 < n && docText[k + 1] === "$") {
+            break;
+          }
+          if (!isWhitespace(docText[k - 1])) {
+            closeEnd = k + 1;
+            break;
+          }
+        }
+        k++;
+      }
+      if (closeEnd !== -1) {
+        chunks.push(maskRangePreservingNewlines(docText, i, closeEnd));
+        i = closeEnd;
+      } else {
+        chunks.push("$");
+        i += 1;
+      }
+      continue;
+    }
+    chunks.push(ch);
+    i++;
+  }
+  return chunks.join("");
+}
+function scanDocumentArrowTokens(docText) {
+  const masked = maskExcludedMarkdown(docText);
+  const tokens = [];
+  ARROW_TOKEN_REGEX.lastIndex = 0;
+  let match;
+  while ((match = ARROW_TOKEN_REGEX.exec(masked)) !== null) {
+    const from = match.index;
+    const to = from + match[0].length;
+    const raw = docText.slice(from, to);
+    const data = arrowSourceToArrowIdentifierData(raw.slice(1, -1));
+    if (!data.identifier || !data.identifier.trim())
+      continue;
+    tokens.push({ from, to, raw, data });
+  }
+  return tokens;
+}
+function classifyArrowTokensForId(tokens, targetId) {
+  let start = null;
+  const ends = [];
+  const boxClosings = [];
+  for (const token of tokens) {
+    if (token.data.identifier !== targetId)
+      continue;
+    if (token.data.isBoxClosing) {
+      boxClosings.push(token);
+    } else if (token.data.isStart) {
+      if (start && token.data.isBox) {
+        ends.push(token);
+      } else if (!start) {
+        start = token;
+      } else {
+        ends.push(token);
+      }
+    } else {
+      ends.push(token);
+    }
+  }
+  return { start, ends, boxClosings };
+}
+function findArrowIdAtOffset(docText, offset) {
+  if (offset < 0 || offset > docText.length) {
+    return null;
+  }
+  const tokens = scanDocumentArrowTokens(docText);
+  for (const token of tokens) {
+    if (offset >= token.from && offset <= token.to) {
+      return token.data.identifier;
+    }
+  }
+  const openBoxesById = /* @__PURE__ */ new Map();
+  let bestMatch = null;
+  for (const token of tokens) {
+    const id = token.data.identifier;
+    if (token.data.isBoxClosing) {
+      const stack = openBoxesById.get(id);
+      if (stack && stack.length > 0) {
+        const openToken = stack.pop();
+        if (offset >= openToken.from && offset <= token.to) {
+          const spanLen = token.to - openToken.from;
+          if (!bestMatch || spanLen < bestMatch.spanLen) {
+            bestMatch = { id, spanLen };
+          }
+        }
+      }
+    } else if (token.data.isBox) {
+      let stack = openBoxesById.get(id);
+      if (!stack) {
+        stack = [];
+        openBoxesById.set(id, stack);
+      }
+      stack.push(token);
+    }
+  }
+  return bestMatch ? bestMatch.id : null;
+}
+function getArrowEditInitialState(docText, targetId) {
+  if (!targetId)
+    return null;
+  const tokens = scanDocumentArrowTokens(docText);
+  const { start, ends } = classifyArrowTokensForId(tokens, targetId);
+  if (!start)
+    return null;
+  const data = start.data;
+  const isBox = Boolean(data.isBox);
+  const baseType = data.type || MARGIN;
+  const arrowType = isBox ? baseType === MARGIN ? BOX : `${baseType},${BOX}` : baseType;
+  return {
+    identifier: data.identifier,
+    color: data.color ?? "",
+    boxColor: data.boxColor ?? "",
+    arrowType,
+    isBox,
+    track: data.track !== void 0 ? String(data.track) : "",
+    arrowhead: data.arrowArrowhead === ARROW ? "double" : "default",
+    lineStyle: data.lineStyle ?? "solid",
+    label: data.label ?? "",
+    labelOrientation: data.labelOrientation,
+    endCount: ends.length
+  };
+}
+function buildEditArrowChanges(docText, oldId, updatedStart, newId, defaultOrientation) {
+  if (!oldId)
+    return [];
+  const sanitizedNewId = newId.trim() || oldId;
+  const tokens = scanDocumentArrowTokens(docText);
+  const { start, ends, boxClosings } = classifyArrowTokensForId(tokens, oldId);
+  if (!start && ends.length === 0 && boxClosings.length === 0) {
+    return [];
+  }
+  const newIsBox = Boolean(updatedStart.isBox || updatedStart.type && updatedStart.type.toLowerCase().includes(BOX));
+  const matchedClosingByOpen = /* @__PURE__ */ new Map();
+  const openStack = [];
+  for (const token of tokens) {
+    if (token.data.identifier !== oldId)
+      continue;
+    if (token.data.isBoxClosing) {
+      if (openStack.length > 0) {
+        const openToken = openStack.pop();
+        matchedClosingByOpen.set(openToken, token);
+      }
+    } else if (token.data.isBox) {
+      openStack.push(token);
+    }
+  }
+  const changes = [];
+  const closeTag = `{/${sanitizedNewId}}`;
+  if (start) {
+    const preservedOpacity = updatedStart.opacity !== void 0 ? updatedStart.opacity : start.data.opacity > 0 && start.data.opacity < 1 ? start.data.opacity : void 0;
+    let serializedStart = serializeArrowStartTag({
+      ...updatedStart,
+      identifier: sanitizedNewId,
+      opacity: preservedOpacity
+    }, defaultOrientation);
+    if (newIsBox && !matchedClosingByOpen.has(start)) {
+      serializedStart += closeTag;
+    }
+    if (serializedStart !== start.raw) {
+      changes.push({
+        from: start.from,
+        to: start.to,
+        insert: serializedStart
+      });
+    }
+  }
+  for (const end of ends) {
+    const endBoxColor = end.data.boxColor ?? (end.data.isStart ? end.data.color : void 0);
+    let serializedEnd = serializeArrowEndTag({
+      identifier: sanitizedNewId,
+      isBox: newIsBox,
+      arrowArrowhead: end.data.arrowArrowhead,
+      boxColor: endBoxColor
+    });
+    if (newIsBox && !matchedClosingByOpen.has(end)) {
+      serializedEnd += closeTag;
+    }
+    if (serializedEnd !== end.raw) {
+      changes.push({
+        from: end.from,
+        to: end.to,
+        insert: serializedEnd
+      });
+    }
+  }
+  for (const closing of boxClosings) {
+    const insert = newIsBox ? closeTag : "";
+    if (insert !== closing.raw) {
+      changes.push({
+        from: closing.from,
+        to: closing.to,
+        insert
+      });
+    }
+  }
+  changes.sort((a, b) => a.from - b.from);
+  return changes;
+}
+function buildDeleteArrowChanges(docText, targetId) {
+  if (!targetId)
+    return [];
+  const tokens = scanDocumentArrowTokens(docText);
+  const targetTokens = tokens.filter((t) => t.data.identifier === targetId);
+  if (targetTokens.length === 0)
+    return [];
+  const rawRanges = [];
+  for (const token of targetTokens) {
+    let from = token.from;
+    let to = token.to;
+    const isBoxTag = Boolean(token.data.isBox || token.data.isBoxClosing);
+    if (!isBoxTag) {
+      const prevChar = from > 0 ? docText[from - 1] : "";
+      const nextChar = to < docText.length ? docText[to] : "";
+      if (prevChar === " " && nextChar === " ") {
+        to += 1;
+      } else if (prevChar === " " && (to === docText.length || nextChar === "\n" || nextChar === "\r")) {
+        const charBeforeSpace = from >= 2 ? docText[from - 2] : "\n";
+        if (charBeforeSpace !== "\n" && charBeforeSpace !== "\r" && charBeforeSpace !== " " && charBeforeSpace !== "	") {
+          from -= 1;
+        }
+      } else if ((from === 0 || prevChar === "\n" || prevChar === "\r") && nextChar === " ") {
+        to += 1;
+      }
+    }
+    rawRanges.push({ from, to, cleanSpaces: !isBoxTag });
+  }
+  rawRanges.sort((a, b) => a.from - b.from || a.to - b.to);
+  const merged = [];
+  for (const range of rawRanges) {
+    const prev = merged[merged.length - 1];
+    if (prev && range.from <= prev.to) {
+      prev.to = Math.max(prev.to, range.to);
+      prev.cleanSpaces = prev.cleanSpaces || range.cleanSpaces;
+      prev.mergedCount += 1;
+    } else {
+      merged.push({ ...range, mergedCount: 1 });
+    }
+  }
+  for (let idx = 0; idx < merged.length; idx++) {
+    const range = merged[idx];
+    if (!range.cleanSpaces && range.mergedCount < 2)
+      continue;
+    const prevChar = range.from > 0 ? docText[range.from - 1] : "";
+    const nextChar = range.to < docText.length ? docText[range.to] : "";
+    const nextRangeFrom = idx + 1 < merged.length ? merged[idx + 1].from : docText.length;
+    if (prevChar === " " && nextChar === " " && range.to + 1 <= nextRangeFrom) {
+      range.to += 1;
+    } else if (prevChar === " " && (range.to === docText.length || nextChar === "\n" || nextChar === "\r")) {
+      const prevRangeTo = idx > 0 ? merged[idx - 1].to : 0;
+      const charBeforeSpace = range.from >= 2 ? docText[range.from - 2] : "\n";
+      if (range.from - 1 >= prevRangeTo && charBeforeSpace !== "\n" && charBeforeSpace !== "\r" && charBeforeSpace !== " " && charBeforeSpace !== "	") {
+        range.from -= 1;
+      }
+    }
+  }
+  return merged.map(({ from, to }) => ({ from, to, insert: "" }));
+}
+
+// src/quickInsertModal.ts
 var COLOR_PRESETS = [
   { label: "Blue", value: "#1e90ff", swatch: "#1e90ff" },
   { label: "Red", value: "#ef4444", swatch: "#ef4444" },
@@ -2927,19 +4086,13 @@ var COLOR_PRESETS = [
   { label: "Cyan", value: "#06b6d4", swatch: "#06b6d4" },
   { label: "Theme", value: "var(--text-normal)", swatch: "var(--text-normal)" }
 ];
-var ARROW_SCAN_REGEX = /{([^{}]+)}/g;
-function stripCodeFromMarkdown(docText) {
-  return docText.replace(/```[\s\S]*?```/g, "").replace(/`[^`\n]*`/g, "");
-}
 function scanNoteArrowIds(docText) {
-  const cleaned = stripCodeFromMarkdown(docText);
+  const tokens = scanDocumentArrowTokens(docText);
   const allIds = /* @__PURE__ */ new Set();
   const starts = /* @__PURE__ */ new Map();
   const endedIds = /* @__PURE__ */ new Set();
-  ARROW_SCAN_REGEX.lastIndex = 0;
-  let match;
-  while ((match = ARROW_SCAN_REGEX.exec(cleaned)) !== null) {
-    const data = arrowSourceToArrowIdentifierData(match[1]);
+  for (const token of tokens) {
+    const { data } = token;
     if (!data.identifier)
       continue;
     allIds.add(data.identifier);
@@ -3009,13 +4162,47 @@ function insertMatchingArrowEnd(editor, plugin) {
   plugin.lastInsertedArrow = { id: targetId, isBox };
   new import_obsidian4.Notice(`Inserted arrow end: ${targetId}`);
 }
+function applyAtomicTextChanges(editor, changes) {
+  if (changes.length === 0)
+    return false;
+  const cm = editor.cm;
+  if (cm && typeof cm.dispatch === "function") {
+    cm.dispatch({ changes });
+    return true;
+  }
+  const sortedDesc = [...changes].sort((a, b) => b.from - a.from);
+  for (const change of sortedDesc) {
+    const fromPos = editor.offsetToPos(change.from);
+    const toPos = editor.offsetToPos(change.to);
+    editor.replaceRange(change.insert, fromPos, toPos);
+  }
+  return true;
+}
+function executeDeleteArrow(editor, targetId) {
+  const changes = buildDeleteArrowChanges(editor.getValue(), targetId);
+  if (changes.length === 0) {
+    new import_obsidian4.Notice(`No tags found for arrow: ${targetId}`);
+    return false;
+  }
+  applyAtomicTextChanges(editor, changes);
+  new import_obsidian4.Notice(`Deleted arrow: ${targetId}`);
+  return true;
+}
 var QuickInsertArrowModal = class extends import_obsidian4.Modal {
-  constructor(app, editor, plugin, presetMode = "auto") {
+  constructor(app, editor, plugin, presetMode = "auto", editTargetId) {
     super(app);
+    this.editTargetId = null;
+    this.editEndCount = 0;
+    this.editNotFound = false;
     this.labelOrientationTouched = false;
+    this.lineStyle = "solid";
+    this.activePresetId = null;
     this.editor = editor;
     this.plugin = plugin;
-    this.scanned = scanNoteArrowIds(editor.getValue());
+    const docText = editor.getValue();
+    this.scanned = scanNoteArrowIds(docText);
+    this.isEditMode = presetMode === "edit" || Boolean(editTargetId);
+    this.editTargetId = editTargetId ?? null;
     const hasSelection = editor.getSelection().length > 0;
     this.role = "start";
     this.arrowId = this.scanned.nextAutoId;
@@ -3026,8 +4213,29 @@ var QuickInsertArrowModal = class extends import_obsidian4.Modal {
     this.labelOrientation = this.getDefaultLabelOrientationForType(this.arrowType);
     this.labelOrientationTouched = false;
     this.track = "";
+    this.lineStyle = "solid";
     this.arrowhead = "default";
     this.endIsBox = presetMode === "box" || hasSelection;
+    if (this.isEditMode) {
+      const initial = this.editTargetId ? getArrowEditInitialState(docText, this.editTargetId) : null;
+      if (initial) {
+        this.role = "start";
+        this.arrowId = initial.identifier;
+        this.arrowType = initial.arrowType;
+        this.color = initial.color || this.plugin.settings.defaultArrowColor || "#1e90ff";
+        this.boxColor = initial.boxColor;
+        this.track = initial.track;
+        this.lineStyle = initial.lineStyle;
+        this.arrowhead = initial.arrowhead;
+        this.label = initial.label;
+        this.labelOrientation = initial.labelOrientation ?? this.getDefaultLabelOrientationForType(initial.arrowType);
+        this.labelOrientationTouched = Boolean(initial.labelOrientation);
+        this.endIsBox = initial.isBox;
+        this.editEndCount = initial.endCount;
+      } else {
+        this.editNotFound = true;
+      }
+    }
   }
   getDefaultLabelOrientationForType(arrowType) {
     if (arrowType === "margin" || arrowType === "box") {
@@ -3035,7 +4243,28 @@ var QuickInsertArrowModal = class extends import_obsidian4.Modal {
     }
     return "horizontal";
   }
+  applyPreset(preset) {
+    this.activePresetId = preset.id;
+    this.arrowType = preset.arrowType;
+    this.color = preset.color;
+    this.boxColor = preset.boxColor ?? "";
+    this.lineStyle = preset.lineStyle ?? "solid";
+    this.arrowhead = preset.arrowhead === "double" ? "double" : "default";
+    if (preset.labelOrientation) {
+      this.labelOrientation = preset.labelOrientation;
+      this.labelOrientationTouched = true;
+    } else {
+      this.labelOrientation = this.getDefaultLabelOrientationForType(this.arrowType);
+      this.labelOrientationTouched = false;
+    }
+    this.renderForm();
+  }
   onOpen() {
+    if (this.isEditMode && this.editNotFound) {
+      new import_obsidian4.Notice(`Arrow start tag not found for "${this.editTargetId ?? ""}".`);
+      this.close();
+      return;
+    }
     this.renderForm();
   }
   onClose() {
@@ -3045,49 +4274,125 @@ var QuickInsertArrowModal = class extends import_obsidian4.Modal {
     const { contentEl } = this;
     contentEl.empty();
     contentEl.addClass("more-arrows-quick-modal");
-    contentEl.createEl("h3", { text: "MoreArrows \u2014 Quick Insert" });
-    new import_obsidian4.Setting(contentEl).setName("Role").setDesc("Insert an arrow start tag or a matching end tag.").addDropdown((dd) => dd.addOption("start", "Start (\u0E15\u0E49\u0E19\u0E17\u0E32\u0E07)").addOption("end", "End (\u0E1B\u0E25\u0E32\u0E22\u0E17\u0E32\u0E07)").setValue(this.role).onChange((val) => {
-      this.role = val === "end" ? "end" : "start";
-      if (this.role === "end") {
-        const preferred = this.scanned.pendingStartIds[this.scanned.pendingStartIds.length - 1] || this.plugin.lastInsertedArrow?.id || this.scanned.allStartIds[this.scanned.allStartIds.length - 1];
-        if (preferred) {
-          this.arrowId = preferred;
-          this.endIsBox = this.scanned.starts.get(preferred)?.isBox ?? this.endIsBox;
-        }
-      } else if (this.scanned.starts.has(this.arrowId)) {
-        this.arrowId = this.scanned.nextAutoId;
-      }
-      this.renderForm();
-    }));
-    if (this.role === "end" && this.scanned.allStartIds.length > 0) {
-      new import_obsidian4.Setting(contentEl).setName("Existing Arrow ID").setDesc("Quickly pick a start ID already in this note.").addDropdown((dd) => {
-        for (const id of this.scanned.allStartIds) {
-          const isPending = this.scanned.pendingStartIds.includes(id);
-          const isBox = this.scanned.starts.get(id)?.isBox;
-          const suffix = [isPending ? "pending" : "", isBox ? "box" : ""].filter(Boolean).join(", ");
-          dd.addOption(id, suffix ? `${id} (${suffix})` : id);
-        }
-        if (this.scanned.allStartIds.includes(this.arrowId)) {
-          dd.setValue(this.arrowId);
-        }
-        dd.onChange((val) => {
-          this.arrowId = val;
-          this.endIsBox = this.scanned.starts.get(val)?.isBox ?? false;
-          this.renderForm();
+    contentEl.createEl("h3", {
+      text: this.isEditMode ? "MoreArrows \u2014 Edit Arrow" : "MoreArrows \u2014 Quick Insert"
+    });
+    const showStartFields = this.isEditMode || this.role === "start";
+    if (showStartFields) {
+      const presets = this.plugin.settings.presets ?? [];
+      if (presets.length > 0) {
+        const chipsBar = contentEl.createDiv({
+          cls: "more-arrows-preset-chips",
+          attr: {
+            role: "group",
+            "aria-label": "Arrow Presets"
+          }
         });
-      });
+        for (const preset of presets) {
+          const chip = chipsBar.createEl("button", {
+            cls: "more-arrows-preset-chip",
+            attr: {
+              type: "button",
+              title: `${preset.name} (${preset.arrowType}, ${preset.lineStyle})`
+            }
+          });
+          if (this.activePresetId === preset.id) {
+            chip.addClass("is-active");
+          }
+          const dot = chip.createSpan({ cls: "more-arrows-preset-chip-dot" });
+          dot.style.backgroundColor = preset.color;
+          chip.createSpan({ text: preset.name });
+          chip.onclick = () => {
+            this.applyPreset(preset);
+          };
+        }
+      }
     }
-    new import_obsidian4.Setting(contentEl).setName("Arrow ID").setDesc("Unique name linking start and end (e.g. a1, flow1).").addText((text) => text.setPlaceholder("a1").setValue(this.arrowId).onChange((val) => {
+    if (!this.isEditMode) {
+      new import_obsidian4.Setting(contentEl).setName("Role").setDesc("Insert an arrow start tag or a matching end tag.").addDropdown((dd) => dd.addOption("start", "Start (\u0E15\u0E49\u0E19\u0E17\u0E32\u0E07)").addOption("end", "End (\u0E1B\u0E25\u0E32\u0E22\u0E17\u0E32\u0E07)").setValue(this.role).onChange((val) => {
+        this.role = val === "end" ? "end" : "start";
+        if (this.role === "end") {
+          const preferred = this.scanned.pendingStartIds[this.scanned.pendingStartIds.length - 1] || this.plugin.lastInsertedArrow?.id || this.scanned.allStartIds[this.scanned.allStartIds.length - 1];
+          if (preferred) {
+            this.arrowId = preferred;
+            this.endIsBox = this.scanned.starts.get(preferred)?.isBox ?? this.endIsBox;
+          }
+        } else if (this.scanned.starts.has(this.arrowId)) {
+          this.arrowId = this.scanned.nextAutoId;
+        }
+        this.renderForm();
+      }));
+      if (this.role === "end" && this.scanned.allStartIds.length > 0) {
+        new import_obsidian4.Setting(contentEl).setName("Existing Arrow ID").setDesc("Quickly pick a start ID already in this note.").addDropdown((dd) => {
+          for (const id of this.scanned.allStartIds) {
+            const isPending = this.scanned.pendingStartIds.includes(id);
+            const isBox = this.scanned.starts.get(id)?.isBox;
+            const suffix = [isPending ? "pending" : "", isBox ? "box" : ""].filter(Boolean).join(", ");
+            dd.addOption(id, suffix ? `${id} (${suffix})` : id);
+          }
+          if (this.scanned.allStartIds.includes(this.arrowId)) {
+            dd.setValue(this.arrowId);
+          }
+          dd.onChange((val) => {
+            this.arrowId = val;
+            this.endIsBox = this.scanned.starts.get(val)?.isBox ?? false;
+            this.renderForm();
+          });
+        });
+      }
+    }
+    new import_obsidian4.Setting(contentEl).setName("Arrow ID").setDesc(this.isEditMode ? `Rename ID to update start and ${this.editEndCount} matching end(s).` : "Unique name linking start and end (e.g. a1, flow1).").addText((text) => text.setPlaceholder("a1").setValue(this.arrowId).onChange((val) => {
       this.arrowId = val.replace(/[{}|]/g, "").trim();
     }));
-    if (this.role === "start") {
+    if (showStartFields) {
       new import_obsidian4.Setting(contentEl).setName("Arrow Type").addDropdown((dd) => dd.addOption("margin", "margin (\u0E02\u0E2D\u0E1A\u0E0B\u0E49\u0E32\u0E22)").addOption("diagonal", "diagonal (\u0E40\u0E2A\u0E49\u0E19\u0E42\u0E04\u0E49\u0E07\u0E17\u0E41\u0E22\u0E07)").addOption("straight", "straight (\u0E40\u0E2A\u0E49\u0E19\u0E15\u0E23\u0E07)").addOption("straight,box", "straight,box (\u0E01\u0E25\u0E48\u0E2D\u0E07 + \u0E40\u0E2A\u0E49\u0E19\u0E15\u0E23\u0E07)").addOption("diagonal,box", "diagonal,box (\u0E01\u0E25\u0E48\u0E2D\u0E07 + \u0E40\u0E2A\u0E49\u0E19\u0E42\u0E04\u0E49\u0E07)").addOption("box", "margin,box (\u0E01\u0E25\u0E48\u0E2D\u0E07 + \u0E02\u0E2D\u0E1A\u0E0B\u0E49\u0E32\u0E22)").setValue(this.arrowType).onChange((val) => {
         this.arrowType = val;
+        this.activePresetId = null;
         if (!this.labelOrientationTouched) {
           this.labelOrientation = this.getDefaultLabelOrientationForType(val);
         }
         this.renderForm();
       }));
+      const lineStyleSetting = new import_obsidian4.Setting(contentEl).setName("Line Style").setDesc("Stroke pattern of the arrow line.");
+      const lineStyleGroup = lineStyleSetting.controlEl.createDiv({
+        cls: "more-arrows-segmented",
+        attr: {
+          role: "group",
+          "aria-label": "Line Style"
+        }
+      });
+      const lineStyleOptions = [
+        { value: "solid", label: "Solid" },
+        { value: "dashed", label: "Dashed" },
+        { value: "dotted", label: "Dotted" }
+      ];
+      const lineStyleButtons = [];
+      for (const opt of lineStyleOptions) {
+        const btn = lineStyleGroup.createEl("button", {
+          text: opt.label,
+          cls: "more-arrows-segmented-btn",
+          attr: { type: "button" }
+        });
+        lineStyleButtons.push({ value: opt.value, el: btn });
+      }
+      const syncLineStyleActive = () => {
+        for (const item of lineStyleButtons) {
+          const isActive = this.lineStyle === item.value;
+          item.el.toggleClass("is-active", isActive);
+          item.el.setAttribute("aria-pressed", String(isActive));
+        }
+      };
+      syncLineStyleActive();
+      for (const item of lineStyleButtons) {
+        item.el.onclick = () => {
+          this.lineStyle = item.value;
+          this.activePresetId = null;
+          contentEl.querySelectorAll(".more-arrows-preset-chip.is-active").forEach((el) => {
+            el.removeClass("is-active");
+          });
+          syncLineStyleActive();
+        };
+      }
       const colorSetting = new import_obsidian4.Setting(contentEl).setName("Color").setDesc("Pick a preset swatch or type any CSS color.");
       const swatchBar = colorSetting.controlEl.createDiv({
         cls: "more-arrows-color-swatches"
@@ -3107,6 +4412,7 @@ var QuickInsertArrowModal = class extends import_obsidian4.Modal {
         }
         btn.onclick = () => {
           this.color = preset.value;
+          this.activePresetId = null;
           this.renderForm();
         };
       }
@@ -3164,7 +4470,7 @@ var QuickInsertArrowModal = class extends import_obsidian4.Modal {
         syncSegmentedActive();
       };
       if (this.arrowType === "margin" || this.arrowType === "box") {
-        new import_obsidian4.Setting(contentEl).setName("Margin Track (0\u201330, Optional)").setDesc("Horizontal lane offset for parallel margin arrows.").addText((text) => text.setPlaceholder("0").setValue(this.track).onChange((val) => {
+        new import_obsidian4.Setting(contentEl).setName("Margin Track (0\u201330, Optional)").setDesc("Horizontal lane offset for parallel margin arrows (leave empty for Auto-Track).").addText((text) => text.setPlaceholder("Auto").setValue(this.track).onChange((val) => {
           this.track = val.replace(/[^0-9]/g, "");
         }));
       }
@@ -3179,33 +4485,61 @@ var QuickInsertArrowModal = class extends import_obsidian4.Modal {
         this.arrowhead = val === "no-arrow" ? "no-arrow" : "default";
       }));
     }
-    new import_obsidian4.Setting(contentEl).addButton((btn) => btn.setButtonText("Insert").setCta().onClick(() => this.submit())).addButton((btn) => btn.setButtonText("Cancel").onClick(() => this.close()));
+    new import_obsidian4.Setting(contentEl).addButton((btn) => btn.setButtonText(this.isEditMode ? "Save Changes" : "Insert").setCta().onClick(() => this.submit())).addButton((btn) => btn.setButtonText("Cancel").onClick(() => this.close()));
+  }
+  buildStartTagInput(id) {
+    const effectiveColor = this.color.trim() || this.plugin.settings.defaultArrowColor || "#1e90ff";
+    const isBox = this.arrowType.includes("box");
+    let parsedTrack;
+    if ((this.arrowType === "margin" || this.arrowType === "box") && this.track.trim()) {
+      const candidate = parseInt(this.track.trim(), 10);
+      if (!isNaN(candidate) && candidate >= 0 && candidate <= 30) {
+        parsedTrack = candidate;
+      }
+    }
+    const trimmedLabel = this.label.trim();
+    const input = {
+      identifier: id,
+      color: effectiveColor,
+      boxColor: isBox ? this.boxColor.trim() || void 0 : void 0,
+      type: this.arrowType,
+      isBox,
+      track: parsedTrack,
+      lineStyle: this.lineStyle,
+      arrowArrowhead: this.arrowhead === "double" ? "arrow" : void 0,
+      label: trimmedLabel || void 0,
+      labelOrientation: trimmedLabel ? this.labelOrientation : void 0
+    };
+    return { input, isBox };
   }
   submit() {
+    if (this.isEditMode && this.editTargetId) {
+      const newId = this.arrowId.trim() || this.editTargetId;
+      if (newId !== this.editTargetId && this.scanned.allIds.has(newId)) {
+        new import_obsidian4.Notice(`Arrow ID "${newId}" already exists in this note. Please choose a different ID.`);
+        return;
+      }
+      const { input, isBox } = this.buildStartTagInput(newId);
+      const changes = buildEditArrowChanges(this.editor.getValue(), this.editTargetId, input, newId, this.getDefaultLabelOrientationForType(this.arrowType));
+      if (changes.length === 0) {
+        new import_obsidian4.Notice(`No changes made to arrow: ${this.editTargetId}`);
+      } else {
+        applyAtomicTextChanges(this.editor, changes);
+        this.plugin.lastInsertedArrow = { id: newId, isBox };
+        if (newId !== this.editTargetId) {
+          new import_obsidian4.Notice(`Updated arrow: ${this.editTargetId} \u2192 ${newId}`);
+        } else {
+          new import_obsidian4.Notice(`Updated arrow: ${newId}`);
+        }
+      }
+      this.close();
+      return;
+    }
     const id = this.arrowId.trim() || this.scanned.nextAutoId;
     const selection = this.editor.getSelection();
     if (this.role === "start") {
-      const effectiveColor = this.color.trim() || this.plugin.settings.defaultArrowColor || "#1e90ff";
-      const isBox = this.arrowType.includes("box");
-      let parsedTrack;
-      if ((this.arrowType === "margin" || this.arrowType === "box") && this.track.trim()) {
-        const candidate = parseInt(this.track.trim(), 10);
-        if (!isNaN(candidate) && candidate >= 0 && candidate <= 30) {
-          parsedTrack = candidate;
-        }
-      }
-      const trimmedLabel = this.label.trim();
-      const openTag = serializeArrowStartTag({
-        identifier: id,
-        color: effectiveColor,
-        boxColor: isBox ? this.boxColor.trim() || void 0 : void 0,
-        type: this.arrowType,
-        isBox,
-        track: parsedTrack,
-        arrowArrowhead: this.arrowhead === "double" ? "arrow" : void 0,
-        label: trimmedLabel || void 0,
-        labelOrientation: trimmedLabel ? this.labelOrientation : void 0
-      }, this.getDefaultLabelOrientationForType(this.arrowType));
+      const { input, isBox } = this.buildStartTagInput(id);
+      const openTag = serializeArrowStartTag(input, this.getDefaultLabelOrientationForType(this.arrowType));
       if (isBox) {
         const closeTag = `{/${id}}`;
         if (selection) {
@@ -3243,6 +4577,108 @@ var QuickInsertArrowModal = class extends import_obsidian4.Modal {
       new import_obsidian4.Notice(`Inserted arrow end: ${id}`);
     }
     this.close();
+  }
+};
+var ArrowPickerModal = class extends import_obsidian4.Modal {
+  constructor(app, editor, plugin, action, onSelect) {
+    super(app);
+    this.editor = editor;
+    this.plugin = plugin;
+    this.action = action;
+    this.onSelect = onSelect;
+  }
+  collectArrows() {
+    const tokens = scanDocumentArrowTokens(this.editor.getValue());
+    const map = /* @__PURE__ */ new Map();
+    for (const token of tokens) {
+      const id = token.data.identifier;
+      let entry = map.get(id);
+      if (!entry) {
+        entry = { startData: null, endCount: 0 };
+        map.set(id, entry);
+      }
+      if (token.data.isBoxClosing)
+        continue;
+      if (token.data.isStart) {
+        if (entry.startData && token.data.isBox) {
+          entry.endCount += 1;
+        } else if (!entry.startData) {
+          entry.startData = token.data;
+        } else {
+          entry.endCount += 1;
+        }
+      } else {
+        entry.endCount += 1;
+      }
+    }
+    const entries = [];
+    for (const [id, info] of map.entries()) {
+      const hasStart = Boolean(info.startData);
+      if (this.action === "edit" && !hasStart) {
+        continue;
+      }
+      const data = info.startData;
+      let arrowType = "end-only";
+      if (data) {
+        const baseType = data.type || "margin";
+        arrowType = data.isBox ? baseType === "margin" ? "box" : `${baseType},box` : baseType;
+      }
+      entries.push({
+        id,
+        arrowType,
+        color: colorToEffectiveColor(data?.color, this.plugin.settings),
+        lineStyle: data?.lineStyle ?? "solid",
+        label: data?.label,
+        hasStart,
+        endCount: info.endCount
+      });
+    }
+    return entries;
+  }
+  onOpen() {
+    const entries = this.collectArrows();
+    if (entries.length === 0) {
+      new import_obsidian4.Notice(this.action === "edit" ? "No editable arrows found in this note." : "No arrows found in this note.");
+      this.close();
+      return;
+    }
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.addClass("more-arrows-quick-modal");
+    contentEl.createEl("h3", {
+      text: this.action === "edit" ? "MoreArrows \u2014 Select Arrow to Edit" : "MoreArrows \u2014 Select Arrow to Delete"
+    });
+    for (const item of entries) {
+      const descParts = [item.arrowType];
+      if (item.lineStyle !== "solid") {
+        descParts.push(item.lineStyle);
+      }
+      if (item.label) {
+        descParts.push(`"${item.label}"`);
+      }
+      descParts.push(`${item.endCount} end${item.endCount === 1 ? "" : "s"}`);
+      const rowSetting = new import_obsidian4.Setting(contentEl).setDesc(descParts.join(" \xB7 ")).addButton((btn) => {
+        btn.setButtonText(this.action === "edit" ? "Edit" : "Delete");
+        if (this.action === "edit") {
+          btn.setCta();
+        } else {
+          btn.setWarning();
+        }
+        btn.onClick(() => {
+          this.close();
+          this.onSelect(item.id);
+        });
+      });
+      rowSetting.nameEl.empty();
+      const titleRow = rowSetting.nameEl.createDiv({ cls: "more-arrows-preset-row" });
+      const dot = titleRow.createSpan({ cls: "more-arrows-preset-chip-dot" });
+      dot.style.backgroundColor = item.color;
+      titleRow.createSpan({ text: item.id });
+    }
+    new import_obsidian4.Setting(contentEl).addButton((btn) => btn.setButtonText("Cancel").onClick(() => this.close()));
+  }
+  onClose() {
+    this.contentEl.empty();
   }
 };
 
@@ -3307,14 +4743,67 @@ var ArrowsPlugin = class extends import_obsidian5.Plugin {
         new QuickInsertArrowModal(this.app, editor, this, "box").open();
       }
     });
+    this.addCommand({
+      id: "edit-arrow",
+      name: "Edit arrow (Update start & ends)",
+      editorCallback: (editor) => {
+        const docText = editor.getValue();
+        const offset = editor.posToOffset(editor.getCursor());
+        const targetId = findArrowIdAtOffset(docText, offset);
+        if (targetId && getArrowEditInitialState(docText, targetId)) {
+          new QuickInsertArrowModal(this.app, editor, this, "edit", targetId).open();
+        } else {
+          new ArrowPickerModal(this.app, editor, this, "edit", (pickedId) => {
+            new QuickInsertArrowModal(this.app, editor, this, "edit", pickedId).open();
+          }).open();
+        }
+      }
+    });
+    this.addCommand({
+      id: "delete-arrow",
+      name: "Delete arrow (Remove start & ends)",
+      editorCallback: (editor) => {
+        const docText = editor.getValue();
+        const offset = editor.posToOffset(editor.getCursor());
+        const targetId = findArrowIdAtOffset(docText, offset);
+        if (targetId) {
+          executeDeleteArrow(editor, targetId);
+        } else {
+          new ArrowPickerModal(this.app, editor, this, "delete", (pickedId) => {
+            executeDeleteArrow(editor, pickedId);
+          }).open();
+        }
+      }
+    });
+    window.__moreArrowsDebug = () => {
+      const livePreview = [];
+      iterateCM6(this.app.workspace, (view) => {
+        const snapshot = view.plugin(arrowsViewPlugin)?.arrowsManager.getDebugSnapshot();
+        if (snapshot) {
+          livePreview.push(snapshot);
+        }
+      });
+      return {
+        readingView: this.readingViewManager.getDebugSnapshots(),
+        livePreview,
+        settings: { ...this.settings }
+      };
+    };
   }
   onunload() {
+    delete window.__moreArrowsDebug;
     if (this.readingViewManager) {
       this.readingViewManager.destroyAll();
     }
   }
   async loadSettings() {
-    this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+    const loadedData = await this.loadData();
+    this.settings = Object.assign({}, DEFAULT_SETTINGS, loadedData);
+    if (!Array.isArray(this.settings.presets) || this.settings.presets.length === 0) {
+      this.settings.presets = DEFAULT_PRESETS.map((p) => ({ ...p }));
+    } else {
+      this.settings.presets = this.settings.presets.map((p) => ({ ...p }));
+    }
   }
   async saveSettings() {
     await this.saveData(this.settings);

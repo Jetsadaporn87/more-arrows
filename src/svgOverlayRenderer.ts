@@ -1,13 +1,15 @@
 import * as constants from "./consts";
 import { LabelOrientation } from "./settings";
 import { Point } from "./svgPathGenerator";
-import { MarkerKind } from "./utils";
+import { ArrowLineStyle, MarkerKind } from "./utils";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 let nextSvgInstanceId = 1;
 
 export interface SvgArrowEntry {
+	arrowId: string;
 	pathEl: SVGPathElement;
+	hitboxEl: SVGPathElement;
 	labelEl?: SVGGElement;
 	signature: string;
 }
@@ -26,9 +28,11 @@ export interface LabelLayoutHint {
 
 export interface ArrowRenderSpec {
 	key: string;
+	arrowId: string;
 	pathD: string;
 	color: string;
 	opacity: string;
+	lineStyle?: ArrowLineStyle;
 	startMarker: MarkerKind | null;
 	endMarker: MarkerKind | null;
 	label?: string;
@@ -43,18 +47,92 @@ export interface OverlayHorizontalBounds {
 
 /**
  * Shared container-scoped SVG overlay renderer used by both Live Preview and Reading View.
- * Manages per-instance SVG <marker> definitions, arrow <path> elements, and pill labels.
+ * Manages per-instance SVG <marker> definitions, arrow <path> elements, hitboxes, pill labels,
+ * and Hover/Tap-to-Focus interaction state.
  */
 export class SvgOverlayRenderer {
+	private svg: SVGSVGElement;
 	private defs: SVGDefsElement;
 	private pathsLayer: SVGGElement;
+	private hitboxesLayer: SVGGElement;
 	private labelsLayer: SVGGElement;
 	private arrows: Map<string, SvgArrowEntry>;
 	private markerCache: Map<string, string>;
 	private instanceId: number;
 	private markerCounter: number;
 
+	private interactionRoot: HTMLElement | null = null;
+	private svgHasSeparateListeners = false;
+	private focusedArrowId: string | null = null;
+	private pinnedArrowId: string | null = null;
+
+	private readonly handlePointerOver = (event: PointerEvent) => {
+		if (event.pointerType === "touch") return;
+		const target = event.target instanceof Element ? event.target.closest("[data-arrow-id]") : null;
+		const arrowId = target?.getAttribute("data-arrow-id");
+		if (!arrowId || !this.hasRenderedArrow(arrowId)) return;
+		this.setFocusedArrow(arrowId);
+	};
+
+	private readonly handlePointerOut = (event: PointerEvent) => {
+		if (event.pointerType === "touch") return;
+		const fromEl = event.target instanceof Element ? event.target.closest("[data-arrow-id]") : null;
+		if (!fromEl) return;
+
+		const fromId = fromEl.getAttribute("data-arrow-id");
+		const toEl = event.relatedTarget instanceof Element ? event.relatedTarget.closest("[data-arrow-id]") : null;
+		const toId = toEl?.getAttribute("data-arrow-id") ?? null;
+
+		if (toId && toId === fromId) {
+			return;
+		}
+		if (toId && this.hasRenderedArrow(toId)) {
+			this.setFocusedArrow(toId);
+			return;
+		}
+		if (this.pinnedArrowId && this.hasRenderedArrow(this.pinnedArrowId)) {
+			this.setFocusedArrow(this.pinnedArrowId);
+		} else {
+			this.setFocusedArrow(null);
+		}
+	};
+
+	private readonly handlePointerLeaveRoot = (event: PointerEvent) => {
+		if (event.pointerType === "touch") return;
+		if (this.pinnedArrowId && this.hasRenderedArrow(this.pinnedArrowId)) {
+			this.setFocusedArrow(this.pinnedArrowId);
+		} else {
+			this.setFocusedArrow(null);
+		}
+	};
+
+	private readonly handleClick = (event: MouseEvent) => {
+		const target = event.target instanceof Element ? event.target : null;
+		const svgInteractive = target?.closest(".more-arrows-hitbox, .more-arrows-label");
+		if (svgInteractive) {
+			const arrowId = svgInteractive.getAttribute("data-arrow-id");
+			if (arrowId && this.hasRenderedArrow(arrowId)) {
+				// On desktop, pointerover may already have focused arrowId without pinning it:
+				// first click pins it; clicking again toggles focus off.
+				if (this.focusedArrowId === arrowId && this.pinnedArrowId !== arrowId) {
+					this.pinnedArrowId = arrowId;
+					this.applyFocusClasses();
+				} else {
+					this.toggleFocusedArrow(arrowId);
+				}
+			}
+			return;
+		}
+
+		// Tapping/clicking empty space (not on any arrow element) clears active focus
+		if (this.focusedArrowId !== null && !target?.closest("[data-arrow-id]")) {
+			this.pinnedArrowId = null;
+			this.setFocusedArrow(null);
+		}
+	};
+
 	constructor(svg: SVGSVGElement) {
+		this.svg = svg;
 		this.arrows = new Map();
 		this.markerCache = new Map();
 		this.instanceId = nextSvgInstanceId++;
@@ -64,12 +142,141 @@ export class SvgOverlayRenderer {
 		this.pathsLayer = document.createElementNS(SVG_NS, "g");
 		this.pathsLayer.classList.add("more-arrows-layer");
 
+		this.hitboxesLayer = document.createElementNS(SVG_NS, "g");
+		this.hitboxesLayer.classList.add("more-arrows-hitboxes-layer");
+
 		this.labelsLayer = document.createElementNS(SVG_NS, "g");
 		this.labelsLayer.classList.add("more-arrows-labels-layer");
 
 		svg.appendChild(this.defs);
 		svg.appendChild(this.pathsLayer);
+		svg.appendChild(this.hitboxesLayer);
 		svg.appendChild(this.labelsLayer);
+	}
+
+	attachInteractionRoot(rootEl: HTMLElement) {
+		if (this.interactionRoot === rootEl) return;
+		this.detachInteractionRoot();
+
+		this.interactionRoot = rootEl;
+		rootEl.addEventListener("pointerover", this.handlePointerOver);
+		rootEl.addEventListener("pointerout", this.handlePointerOut);
+		rootEl.addEventListener("pointerleave", this.handlePointerLeaveRoot);
+		rootEl.addEventListener("click", this.handleClick);
+
+		if (!rootEl.contains(this.svg)) {
+			this.svgHasSeparateListeners = true;
+			this.svg.addEventListener("pointerover", this.handlePointerOver);
+			this.svg.addEventListener("pointerout", this.handlePointerOut);
+			this.svg.addEventListener("click", this.handleClick);
+		}
+
+		if (this.focusedArrowId !== null) {
+			this.applyFocusClasses();
+		}
+	}
+
+	private detachInteractionRoot() {
+		if (this.interactionRoot) {
+			this.interactionRoot.removeEventListener("pointerover", this.handlePointerOver);
+			this.interactionRoot.removeEventListener("pointerout", this.handlePointerOut);
+			this.interactionRoot.removeEventListener("pointerleave", this.handlePointerLeaveRoot);
+			this.interactionRoot.removeEventListener("click", this.handleClick);
+			this.clearFocusClassesIn(this.interactionRoot);
+			this.interactionRoot = null;
+		}
+		if (this.svgHasSeparateListeners) {
+			this.svg.removeEventListener("pointerover", this.handlePointerOver);
+			this.svg.removeEventListener("pointerout", this.handlePointerOut);
+			this.svg.removeEventListener("click", this.handleClick);
+			this.svgHasSeparateListeners = false;
+		}
+	}
+
+	setFocusedArrow(arrowId: string | null) {
+		if (arrowId === null) {
+			this.pinnedArrowId = null;
+		}
+		if (this.focusedArrowId === arrowId) {
+			if (arrowId !== null) {
+				this.applyFocusClasses();
+			}
+			return;
+		}
+		this.focusedArrowId = arrowId;
+		this.applyFocusClasses();
+	}
+
+	toggleFocusedArrow(arrowId: string) {
+		if (this.focusedArrowId === arrowId) {
+			this.pinnedArrowId = null;
+			this.setFocusedArrow(null);
+		} else {
+			this.pinnedArrowId = arrowId;
+			this.setFocusedArrow(arrowId);
+		}
+	}
+
+	getFocusedArrow(): string | null {
+		return this.focusedArrowId;
+	}
+
+	destroy() {
+		this.detachInteractionRoot();
+		this.focusedArrowId = null;
+		this.pinnedArrowId = null;
+		this.clearFocusClassesIn(this.svg);
+		this.removeAllArrows();
+	}
+
+	private hasRenderedArrow(arrowId: string): boolean {
+		for (const entry of this.arrows.values()) {
+			if (entry.arrowId === arrowId) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private clearFocusClassesIn(container: Element) {
+		container.classList.remove("has-active-focus");
+		const focused = container.querySelectorAll(".is-focused");
+		for (const el of Array.from(focused)) {
+			el.classList.remove("is-focused");
+		}
+	}
+
+	private applyFocusClassesIn(container: Element, arrowId: string) {
+		container.classList.add("has-active-focus");
+		const candidates = container.querySelectorAll("[data-arrow-id]");
+		for (const el of Array.from(candidates)) {
+			if (el.getAttribute("data-arrow-id") === arrowId) {
+				el.classList.add("is-focused");
+			} else {
+				el.classList.remove("is-focused");
+			}
+		}
+	}
+
+	private applyFocusClasses() {
+		if (this.focusedArrowId === null) {
+			this.clearFocusClassesIn(this.svg);
+			if (this.interactionRoot) {
+				this.clearFocusClassesIn(this.interactionRoot);
+			}
+			return;
+		}
+
+		const arrowId = this.focusedArrowId;
+		if (this.interactionRoot) {
+			this.applyFocusClassesIn(this.interactionRoot, arrowId);
+			this.svg.classList.add("has-active-focus");
+			if (!this.interactionRoot.contains(this.svg)) {
+				this.applyFocusClassesIn(this.svg, arrowId);
+			}
+		} else {
+			this.applyFocusClassesIn(this.svg, arrowId);
+		}
 	}
 
 	syncArrows(specs: ArrowRenderSpec[], bounds: OverlayHorizontalBounds) {
@@ -97,9 +304,11 @@ export class SvgOverlayRenderer {
 				? `${spec.label}@${spec.labelPoint.x.toFixed(1)},${spec.labelPoint.y.toFixed(1)}@${bounds.minSafeX.toFixed(0)},${bounds.maxSafeX.toFixed(0)}@${hintKey}`
 				: "";
 			const signature = [
+				spec.arrowId,
 				spec.pathD,
 				spec.color,
 				spec.opacity,
+				spec.lineStyle ?? "solid",
 				startMarkerId,
 				endMarkerId,
 				labelKey
@@ -109,20 +318,25 @@ export class SvgOverlayRenderer {
 			if (existing) {
 				oldArrows.delete(spec.key);
 				if (existing.signature !== signature) {
+					existing.arrowId = spec.arrowId;
 					this.applyPathAttributes(
 						existing.pathEl,
+						spec.arrowId,
 						spec.pathD,
 						spec.color,
 						spec.opacity,
+						spec.lineStyle,
 						startMarkerId,
 						endMarkerId
 					);
+					this.applyHitboxAttributes(existing.hitboxEl, spec.arrowId, spec.pathD);
 					if (existing.labelEl) {
 						existing.labelEl.remove();
 						existing.labelEl = undefined;
 					}
 					if (spec.label && spec.labelPoint) {
 						existing.labelEl = this.createLabelGroup(
+							spec.arrowId,
 							spec.label,
 							spec.labelPoint,
 							spec.color,
@@ -139,17 +353,30 @@ export class SvgOverlayRenderer {
 				pathEl.classList.add("more-arrows-path");
 				this.applyPathAttributes(
 					pathEl,
+					spec.arrowId,
 					spec.pathD,
 					spec.color,
 					spec.opacity,
+					spec.lineStyle,
 					startMarkerId,
 					endMarkerId
 				);
 				this.pathsLayer.appendChild(pathEl);
 
-				const entry: SvgArrowEntry = { pathEl, signature };
+				const hitboxEl = document.createElementNS(SVG_NS, "path");
+				hitboxEl.classList.add("more-arrows-hitbox");
+				this.applyHitboxAttributes(hitboxEl, spec.arrowId, spec.pathD);
+				this.hitboxesLayer.appendChild(hitboxEl);
+
+				const entry: SvgArrowEntry = {
+					arrowId: spec.arrowId,
+					pathEl,
+					hitboxEl,
+					signature
+				};
 				if (spec.label && spec.labelPoint) {
 					entry.labelEl = this.createLabelGroup(
+						spec.arrowId,
 						spec.label,
 						spec.labelPoint,
 						spec.color,
@@ -164,12 +391,21 @@ export class SvgOverlayRenderer {
 
 		this.removeAllArrows(oldArrows);
 		this.arrows = newArrows;
+
+		if (this.focusedArrowId !== null) {
+			if (this.hasRenderedArrow(this.focusedArrowId)) {
+				this.applyFocusClasses();
+			} else {
+				this.setFocusedArrow(null);
+			}
+		}
 	}
 
 	removeAllArrows(arrows?: Map<string, SvgArrowEntry>) {
 		const target = arrows ?? this.arrows;
 		target.forEach((entry, key) => {
 			entry.pathEl.remove();
+			entry.hitboxEl.remove();
 			if (entry.labelEl) {
 				entry.labelEl.remove();
 			}
@@ -179,17 +415,23 @@ export class SvgOverlayRenderer {
 		if (!arrows) {
 			this.defs.replaceChildren();
 			this.markerCache.clear();
+			if (this.focusedArrowId !== null) {
+				this.setFocusedArrow(null);
+			}
 		}
 	}
 
 	private applyPathAttributes(
 		pathEl: SVGPathElement,
+		arrowId: string,
 		pathD: string,
 		color: string,
 		opacity: string,
+		lineStyle: ArrowLineStyle | undefined,
 		startMarkerId: string,
 		endMarkerId: string
 	) {
+		pathEl.setAttribute("data-arrow-id", arrowId);
 		pathEl.setAttribute("d", pathD);
 		pathEl.setAttribute("fill", "none");
 		pathEl.setAttribute("stroke", color);
@@ -197,6 +439,14 @@ export class SvgOverlayRenderer {
 		pathEl.setAttribute("stroke-linecap", "round");
 		pathEl.setAttribute("stroke-linejoin", "round");
 		pathEl.style.opacity = opacity;
+
+		if (lineStyle === "dashed") {
+			pathEl.setAttribute("stroke-dasharray", "7 5");
+		} else if (lineStyle === "dotted") {
+			pathEl.setAttribute("stroke-dasharray", "2 5");
+		} else {
+			pathEl.removeAttribute("stroke-dasharray");
+		}
 
 		if (startMarkerId) {
 			pathEl.setAttribute("marker-start", `url(#${startMarkerId})`);
@@ -211,7 +461,19 @@ export class SvgOverlayRenderer {
 		}
 	}
 
+	private applyHitboxAttributes(hitboxEl: SVGPathElement, arrowId: string, pathD: string) {
+		hitboxEl.setAttribute("data-arrow-id", arrowId);
+		hitboxEl.setAttribute("d", pathD);
+		hitboxEl.setAttribute("fill", "none");
+		hitboxEl.setAttribute("stroke", "transparent");
+		hitboxEl.setAttribute("stroke-width", "14");
+		hitboxEl.setAttribute("stroke-linecap", "round");
+		hitboxEl.setAttribute("stroke-linejoin", "round");
+		hitboxEl.setAttribute("pointer-events", "stroke");
+	}
+
 	private createLabelGroup(
+		arrowId: string,
 		label: string,
 		point: Point,
 		color: string,
@@ -221,6 +483,7 @@ export class SvgOverlayRenderer {
 	): SVGGElement {
 		const group = document.createElementNS(SVG_NS, "g");
 		group.classList.add(constants.ARROW_LABEL_CLASS);
+		group.setAttribute("data-arrow-id", arrowId);
 		group.style.opacity = opacity;
 
 		const rect = document.createElementNS(SVG_NS, "rect");

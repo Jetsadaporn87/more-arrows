@@ -1,17 +1,21 @@
 import { MarkdownPostProcessorContext, MarkdownRenderChild, MarkdownView, Workspace } from "obsidian";
 import * as constants from "./consts";
-import { ArrowsPluginSettings } from "./settings";
+import { ArrowsPluginSettings, LabelOrientation } from "./settings";
 import { ArrowRenderSpec, LabelLayoutHint, SvgOverlayRenderer } from "./svgOverlayRenderer";
 import {
 	GeneratedArrowPath,
+	MarginTrackItem,
 	Point,
 	Rect,
+	assignMarginTracks,
 	buildDiagonalArrowPath,
 	buildMarginArrowPath,
 	buildStraightArrowPath
 } from "./svgPathGenerator";
 import {
 	ArrowIdentifierData,
+	ArrowLineStyle,
+	MarkerKind,
 	OffscreenPosition,
 	arrowSourceToArrowIdentifierData,
 	colorToEffectiveColor,
@@ -61,13 +65,24 @@ interface RvArrowCollection {
 	closings: RvAnchorItem[];
 }
 
-interface RvHostOrigin {
+export interface RvHostOrigin {
 	left: number;
 	top: number;
 	minSafeX: number;
 	maxSafeX: number;
 	contentLeft: number;
 	contentRight: number;
+}
+
+export interface ReadingViewDebugSnapshot {
+	connected: boolean;
+	hostClass: string;
+	origin: RvHostOrigin | null;
+	domAnchors: number;
+	cachedArrows: number;
+	docMetaArrows: number;
+	specs: number;
+	focusedArrow: string | null;
 }
 
 interface CachedEndAnchor {
@@ -88,6 +103,25 @@ interface DocArrowMeta {
 	start: ArrowIdentifierData;
 	ends: ArrowIdentifierData[];
 	startBeforeEnd: boolean;
+}
+
+interface PendingRvMarginDraw {
+	key: string;
+	arrowId: string;
+	groupKey: string;
+	startPoint: Point;
+	endPoint: Point;
+	textLeft: number;
+	explicitTrack?: number;
+	startOffscreen: OffscreenPosition;
+	endOffscreen: OffscreenPosition;
+	color: string;
+	opacity: string;
+	lineStyle?: ArrowLineStyle;
+	startMarker: MarkerKind | null;
+	endMarker: MarkerKind | null;
+	label?: string;
+	labelOrientation: LabelOrientation;
 }
 
 function parseDocArrowMeta(docText: string): Map<string, DocArrowMeta> {
@@ -160,6 +194,30 @@ class ReadingViewInstance {
 	private docMetaDirty = true;
 	private lastPreviewWidth = 0;
 	private lastHostWidth = 0;
+	private lastOrigin: RvHostOrigin | null = null;
+	private lastSpecsCount = 0;
+	private lastDomAnchorCount = 0;
+	private collapseTimerId: number | null = null;
+	private handleCollapseClick = (ev: MouseEvent) => {
+		const target = ev.target instanceof Element ? ev.target : null;
+		if (
+			!target?.closest(
+				".collapse-indicator, .heading-collapse-indicator, .list-collapse-indicator"
+			)
+		) {
+			return;
+		}
+		this.clearCache();
+		this.scheduleRender();
+		if (this.collapseTimerId !== null) {
+			window.clearTimeout(this.collapseTimerId);
+		}
+		this.collapseTimerId = window.setTimeout(() => {
+			this.collapseTimerId = null;
+			this.clearCache();
+			this.scheduleRender();
+		}, 60);
+	};
 
 	constructor(
 		previewView: HTMLElement,
@@ -181,6 +239,7 @@ class ReadingViewInstance {
 		this.svgHost.appendChild(svg);
 		this.svg = svg;
 		this.renderer = new SvgOverlayRenderer(svg);
+		this.renderer.attachInteractionRoot(this.svgHost);
 
 		this.setupObservers();
 	}
@@ -201,6 +260,19 @@ class ReadingViewInstance {
 		return this.previewView.isConnected;
 	}
 
+	getDebugSnapshot(): ReadingViewDebugSnapshot {
+		return {
+			connected: this.isConnected(),
+			hostClass: this.svgHost.className,
+			origin: this.lastOrigin,
+			domAnchors: this.lastDomAnchorCount,
+			cachedArrows: this.anchorCache.size,
+			docMetaArrows: this.docArrowMeta.size,
+			specs: this.lastSpecsCount,
+			focusedArrow: this.renderer.getFocusedArrow()
+		};
+	}
+
 	scheduleRender() {
 		if (this.rafId !== null) {
 			cancelAnimationFrame(this.rafId);
@@ -216,6 +288,11 @@ class ReadingViewInstance {
 			cancelAnimationFrame(this.rafId);
 			this.rafId = null;
 		}
+		if (this.collapseTimerId !== null) {
+			window.clearTimeout(this.collapseTimerId);
+			this.collapseTimerId = null;
+		}
+		this.previewView.removeEventListener("click", this.handleCollapseClick, true);
 		if (this.resizeObserver) {
 			this.resizeObserver.disconnect();
 			this.resizeObserver = null;
@@ -226,7 +303,7 @@ class ReadingViewInstance {
 		}
 		this.anchorCache.clear();
 		this.docArrowMeta.clear();
-		this.renderer.removeAllArrows();
+		this.renderer.destroy();
 		this.svg.remove();
 	}
 
@@ -241,7 +318,13 @@ class ReadingViewInstance {
 
 		if (this.mutationObserver) {
 			this.mutationObserver.disconnect();
-			this.mutationObserver.observe(this.svgHost, { childList: true, subtree: true });
+			this.mutationObserver.observe(this.svgHost, {
+				childList: true,
+				subtree: true,
+				attributes: true,
+				attributeFilter: ["class"],
+				attributeOldValue: true
+			});
 		}
 	}
 
@@ -260,6 +343,7 @@ class ReadingViewInstance {
 
 		if (hostChanged) {
 			this.observeHost();
+			this.renderer.attachInteractionRoot(this.svgHost);
 		}
 
 		this.mutationObserver?.takeRecords();
@@ -286,11 +370,14 @@ class ReadingViewInstance {
 			});
 		}
 
+		this.previewView.addEventListener("click", this.handleCollapseClick, true);
+
 		if (typeof MutationObserver !== "undefined") {
 			this.mutationObserver = new MutationObserver((mutations) => {
 				if (this.isRendering) return;
 
 				let relevant = false;
+				let collapseChanged = false;
 				const toScan = new Set<HTMLElement>();
 
 				for (const m of mutations) {
@@ -300,6 +387,25 @@ class ReadingViewInstance {
 						this.svg.contains(m.target) ||
 						targetEl?.closest(`.${constants.RV_TOKEN_CLASS}, .${constants.RV_BOX_CLASS}`)
 					) {
+						continue;
+					}
+
+					if (m.type === "attributes") {
+						if (
+							!(m.target instanceof HTMLElement) ||
+							m.target === this.svgHost ||
+							m.target.hasAttribute("data-arrow-id") ||
+							m.target.classList.contains(constants.ARROW_BOX_CLASS) ||
+							m.target.classList.contains(constants.ARROW_IDENTIFIER_PRETTIFIED_CIRCLE_CLASS)
+						) {
+							continue;
+						}
+						const hadCollapsed = Boolean(m.oldValue && /\bis-collapsed\b/.test(m.oldValue));
+						const hasCollapsed = m.target.classList.contains("is-collapsed");
+						if (hadCollapsed !== hasCollapsed) {
+							collapseChanged = true;
+							relevant = true;
+						}
 						continue;
 					}
 
@@ -327,6 +433,10 @@ class ReadingViewInstance {
 
 				if (this.onNodesAdded && toScan.size > 0) {
 					toScan.forEach((node) => this.onNodesAdded?.(node));
+				}
+
+				if (collapseChanged) {
+					this.anchorCache.clear();
 				}
 
 				if (relevant) {
@@ -373,7 +483,11 @@ class ReadingViewInstance {
 			const origin = this.getHostOrigin();
 			const visibleTop = previewRect.top - origin.top;
 			const visibleBottom = previewRect.bottom - origin.top;
+			const hostHeight = this.svgHost.scrollHeight;
 			const specs: ArrowRenderSpec[] = [];
+			const pendingMargins: PendingRvMarginDraw[] = [];
+			const marginTrackGroups = new Map<string, MarginTrackItem>();
+			let minAnchorX = Infinity;
 
 			const domMap = new Map<string, RvArrowCollection>();
 			for (const col of collections) {
@@ -407,6 +521,26 @@ class ReadingViewInstance {
 								blockLeft: this.getBlockLeft(endItem.el, origin)
 							});
 						}
+					}
+				}
+
+				const startInDomButHidden = Boolean(domCol?.start && !liveStartRect);
+				const hasAnyDomEnd = Boolean(domCol && domCol.ends.length > 0);
+				const allDomEndsHidden = hasAnyDomEnd && liveEnds.length === 0;
+
+				if (startInDomButHidden || allDomEndsHidden) {
+					this.anchorCache.delete(id);
+					continue;
+				}
+
+				// Prune stale cached-only arrows whose cached coordinates now fall below collapsed host height
+				if (!domCol?.start && !hasAnyDomEnd && cached) {
+					const staleStart = Boolean(cached.startRect && cached.startRect.top > hostHeight + 20);
+					const staleEnds =
+						cached.ends.length > 0 && cached.ends.every((e) => e.rect.top > hostHeight + 20);
+					if (staleStart || staleEnds) {
+						this.anchorCache.delete(id);
+						continue;
 					}
 				}
 
@@ -479,12 +613,14 @@ class ReadingViewInstance {
 						...domCol.ends
 					];
 					cycleItems.forEach((item, index) => {
+						item.el.setAttribute("data-arrow-id", id);
 						if (item.isBoxElement) {
 							const itemBoxColor = item.arrowData.boxColor
 								? colorToEffectiveColor(item.arrowData.boxColor, settings)
 								: startBoxColor;
 							item.el.classList.add(constants.ARROW_BOX_CLASS);
 							item.el.style.borderColor = itemBoxColor;
+							item.el.style.setProperty("--ma-box-color", itemBoxColor);
 						} else {
 							item.el.classList.add(constants.ARROW_IDENTIFIER_PRETTIFIED_CIRCLE_CLASS);
 							item.el.style.color = effectiveColor;
@@ -523,31 +659,6 @@ class ReadingViewInstance {
 				);
 				if (multiCount === 0) continue;
 
-				let startRect: Rect;
-				let startOffscreen: OffscreenPosition = 0;
-				let startEl: HTMLElement | null = null;
-				let startBlockLeft: number | null = null;
-
-				if (domCol?.start && liveStartRect) {
-					startRect = liveStartRect;
-					startEl = domCol.start.el;
-					startBlockLeft = liveStartBlockLeft;
-				} else if (cached?.startRect) {
-					startRect = cached.startRect;
-					startBlockLeft = cached.startBlockLeft ?? null;
-				} else {
-					startOffscreen = docMeta?.startBeforeEnd === false ? 1 : -1;
-					const y = startOffscreen === -1 ? visibleTop - 40 : visibleBottom + 40;
-					startRect = {
-						left: origin.contentLeft,
-						top: y - 4,
-						right: origin.contentLeft + 8,
-						bottom: y + 4,
-						width: 8,
-						height: 8
-					};
-				}
-
 				// Map each live end onto its matching cached index when partially virtualized
 				const matchedLiveByIdx = new Map<number, (typeof liveEnds)[number]>();
 				if (liveEnds.length > 0) {
@@ -572,6 +683,7 @@ class ReadingViewInstance {
 
 				const arrowType = effectiveStartData.type || constants.MARGIN;
 				const labelOrientation = getEffectiveLabelOrientation(effectiveStartData, settings);
+				const startIsLive = Boolean(domCol?.start && liveStartRect);
 
 				for (let endIndex = 0; endIndex < multiCount; endIndex++) {
 					const liveEnd = matchedLiveByIdx.get(endIndex);
@@ -580,36 +692,117 @@ class ReadingViewInstance {
 						liveEnd?.item.arrowData ?? cachedEnd?.arrowData ?? docMeta?.ends[endIndex];
 					if (!endArrowData) continue;
 
-					let endRect: Rect;
-					let endOffscreen: OffscreenPosition = 0;
-					let endEl: HTMLElement | null = null;
-					let endBlockLeft: number | null = null;
+					const endIsLive = Boolean(liveEnd);
+					let edgeStartRect: Rect | null = null;
+					let edgeStartOffscreen: OffscreenPosition = 0;
+					let edgeStartEl: HTMLElement | null = null;
+					let edgeStartBlockLeft: number | null = null;
 
-					if (liveEnd) {
-						endRect = liveEnd.rect;
-						endEl = liveEnd.item.el;
-						endBlockLeft = liveEnd.blockLeft;
-					} else if (cachedEnd) {
-						endRect = cachedEnd.rect;
-						endBlockLeft = cachedEnd.blockLeft;
+					if (startIsLive && domCol?.start && liveStartRect) {
+						edgeStartRect = liveStartRect;
+						edgeStartEl = domCol.start.el;
+						edgeStartBlockLeft = liveStartBlockLeft;
+					} else if (cached?.startRect) {
+						const invertedWithLiveEnd =
+							endIsLive &&
+							liveEnd &&
+							docMeta &&
+							((docMeta.startBeforeEnd && cached.startRect.top >= liveEnd.rect.top) ||
+								(!docMeta.startBeforeEnd && cached.startRect.top <= liveEnd.rect.top));
+						if (invertedWithLiveEnd) {
+							delete cached.startRect;
+							edgeStartOffscreen = docMeta.startBeforeEnd ? -1 : 1;
+						} else {
+							edgeStartRect = cached.startRect;
+							edgeStartBlockLeft = cached.startBlockLeft ?? null;
+						}
 					} else {
-						endOffscreen = docMeta?.startBeforeEnd === false ? -1 : 1;
-						const y = endOffscreen === -1 ? visibleTop - 40 : visibleBottom + 40;
-						endRect = {
+						edgeStartOffscreen = docMeta?.startBeforeEnd === false ? 1 : -1;
+					}
+
+					let edgeEndRect: Rect | null = null;
+					let edgeEndOffscreen: OffscreenPosition = 0;
+					let edgeEndEl: HTMLElement | null = null;
+					let edgeEndBlockLeft: number | null = null;
+
+					if (endIsLive && liveEnd) {
+						edgeEndRect = liveEnd.rect;
+						edgeEndEl = liveEnd.item.el;
+						edgeEndBlockLeft = liveEnd.blockLeft;
+					} else if (cachedEnd) {
+						const invertedWithLiveStart =
+							startIsLive &&
+							liveStartRect &&
+							docMeta &&
+							((docMeta.startBeforeEnd && cachedEnd.rect.top <= liveStartRect.top) ||
+								(!docMeta.startBeforeEnd && cachedEnd.rect.top >= liveStartRect.top));
+						if (invertedWithLiveStart) {
+							edgeEndOffscreen = docMeta.startBeforeEnd ? 1 : -1;
+						} else {
+							edgeEndRect = cachedEnd.rect;
+							edgeEndBlockLeft = cachedEnd.blockLeft;
+						}
+					} else {
+						edgeEndOffscreen = docMeta?.startBeforeEnd === false ? -1 : 1;
+					}
+
+					// Never synthesize offscreen points for straight/diagonal arrows
+					if (arrowType !== constants.MARGIN) {
+						if (
+							edgeStartOffscreen !== 0 ||
+							edgeEndOffscreen !== 0 ||
+							!edgeStartRect ||
+							!edgeEndRect
+						) {
+							continue;
+						}
+						if ((!startIsLive || !endIsLive) && docMeta) {
+							const wrongOrder = docMeta.startBeforeEnd
+								? edgeStartRect.top > edgeEndRect.top + 8
+								: edgeStartRect.top < edgeEndRect.top - 8;
+							if (wrongOrder) {
+								continue;
+							}
+						}
+					} else {
+						if (edgeStartOffscreen !== 0 && edgeStartOffscreen === edgeEndOffscreen) {
+							continue;
+						}
+
+						const makeSyntheticRect = (y: number): Rect => ({
 							left: origin.contentLeft,
 							top: y - 4,
 							right: origin.contentLeft + 8,
 							bottom: y + 4,
 							width: 8,
 							height: 8
-						};
-					}
+						});
 
-					if (startOffscreen !== 0 && startOffscreen === endOffscreen) {
-						continue;
-					}
-					if (arrowType !== constants.MARGIN && startOffscreen !== 0 && endOffscreen !== 0) {
-						continue;
+						if (edgeStartOffscreen !== 0) {
+							const y =
+								edgeEndRect !== null
+									? edgeStartOffscreen === -1
+										? Math.min(visibleTop - 240, edgeEndRect.top - 120)
+										: Math.max(visibleBottom + 240, edgeEndRect.bottom + 120)
+									: edgeStartOffscreen === -1
+										? visibleTop - 240
+										: visibleBottom + 240;
+							edgeStartRect = makeSyntheticRect(y);
+						}
+
+						if (edgeEndOffscreen !== 0) {
+							const y =
+								edgeStartRect !== null
+									? edgeEndOffscreen === -1
+										? Math.min(visibleTop - 240, edgeStartRect.top - 120)
+										: Math.max(visibleBottom + 240, edgeStartRect.bottom + 120)
+									: edgeEndOffscreen === -1
+										? visibleTop - 240
+										: visibleBottom + 240;
+							edgeEndRect = makeSyntheticRect(y);
+						}
+
+						if (!edgeStartRect || !edgeEndRect) continue;
 					}
 
 					const { startMarker, endMarker } = getStartEndMarkers(
@@ -622,25 +815,27 @@ class ReadingViewInstance {
 
 					if (arrowType === constants.STRAIGHT) {
 						generated = buildStraightArrowPath(
-							startRect,
-							endRect,
+							edgeStartRect,
+							edgeEndRect,
 							Boolean(effectiveStartData.isBox),
 							Boolean(endArrowData.isBox)
 						);
 					} else if (arrowType === constants.DIAGONAL) {
-						const startLineRect = startEl ? this.getBlockRect(startEl, origin) : null;
-						const endLineRect = endEl ? this.getBlockRect(endEl, origin) : null;
+						const startLineRect = edgeStartEl ? this.getBlockRect(edgeStartEl, origin) : null;
+						const endLineRect = edgeEndEl ? this.getBlockRect(edgeEndEl, origin) : null;
 						const hasInterveningLine =
-							startEl && endEl ? this.hasInterveningContentBlock(startEl, endEl) : undefined;
-						const startHasTextToRight = startEl
-							? this.hasTextToRightOnSameVisualLine(startEl)
+							edgeStartEl && edgeEndEl
+								? this.hasInterveningContentBlock(edgeStartEl, edgeEndEl)
+								: undefined;
+						const startHasTextToRight = edgeStartEl
+							? this.hasTextToRightOnSameVisualLine(edgeStartEl)
 							: undefined;
-						const endHasTextToRight = endEl
-							? this.hasTextToRightOnSameVisualLine(endEl)
+						const endHasTextToRight = edgeEndEl
+							? this.hasTextToRightOnSameVisualLine(edgeEndEl)
 							: undefined;
 						generated = buildDiagonalArrowPath({
-							startRect,
-							endRect,
+							startRect: edgeStartRect,
+							endRect: edgeEndRect,
 							startLineRect,
 							endLineRect,
 							contentRight: origin.contentRight,
@@ -657,8 +852,8 @@ class ReadingViewInstance {
 					} else {
 						let textLeft = cached?.textLeft ?? origin.contentLeft;
 						textLeft = Math.min(textLeft, origin.contentLeft);
-						if (startBlockLeft !== null) textLeft = Math.min(textLeft, startBlockLeft);
-						if (endBlockLeft !== null) textLeft = Math.min(textLeft, endBlockLeft);
+						if (edgeStartBlockLeft !== null) textLeft = Math.min(textLeft, edgeStartBlockLeft);
+						if (edgeEndBlockLeft !== null) textLeft = Math.min(textLeft, edgeEndBlockLeft);
 						if (cached) {
 							cached.textLeft = textLeft;
 						}
@@ -670,26 +865,48 @@ class ReadingViewInstance {
 
 						const startPoint: Point = {
 							x: marginX,
-							y: startRect.top + startRect.height / 2
+							y: edgeStartRect.top + edgeStartRect.height / 2
 						};
 						const endPoint: Point = {
 							x: marginX,
-							y: endRect.top + endRect.height / 2
+							y: edgeEndRect.top + edgeEndRect.height / 2
 						};
 
-						generated = buildMarginArrowPath(startPoint, endPoint, {
-							minSafeX: origin.minSafeX,
-							track: effectiveStartData.track ?? 0,
-							startOffscreen,
-							endOffscreen
-						});
-						if (generated) {
-							labelHint = {
-								preferRight: generated.labelPoint.x - 6,
-								maxRight: textLeft - 8,
-								orientation: labelOrientation
-							};
+						const lo = Math.min(startPoint.y, endPoint.y);
+						const hi = Math.max(startPoint.y, endPoint.y);
+						const existingGroup = marginTrackGroups.get(id);
+						if (existingGroup) {
+							existingGroup.minY = Math.min(existingGroup.minY, lo);
+							existingGroup.maxY = Math.max(existingGroup.maxY, hi);
+						} else {
+							marginTrackGroups.set(id, {
+								key: id,
+								minY: lo,
+								maxY: hi,
+								explicitTrack: effectiveStartData.track
+							});
 						}
+						minAnchorX = Math.min(minAnchorX, startPoint.x, endPoint.x);
+
+						pendingMargins.push({
+							key: `rv::${id}::${endIndex}`,
+							arrowId: id,
+							groupKey: id,
+							startPoint,
+							endPoint,
+							textLeft,
+							explicitTrack: effectiveStartData.track,
+							startOffscreen: edgeStartOffscreen,
+							endOffscreen: edgeEndOffscreen,
+							color: effectiveColor,
+							opacity: effectiveStartData.opacity.toString(),
+							lineStyle: effectiveStartData.lineStyle,
+							startMarker: edgeStartOffscreen === 0 ? startMarker : null,
+							endMarker: edgeEndOffscreen === 0 ? endMarker : null,
+							label: effectiveStartData.label,
+							labelOrientation
+						});
+						continue;
 					}
 
 					if (!generated) continue;
@@ -708,14 +925,53 @@ class ReadingViewInstance {
 
 					specs.push({
 						key: `rv::${id}::${endIndex}`,
+						arrowId: id,
 						pathD: generated.d,
 						color: effectiveColor,
 						opacity: effectiveStartData.opacity.toString(),
-						startMarker: startOffscreen === 0 ? startMarker : null,
-						endMarker: endOffscreen === 0 ? endMarker : null,
+						lineStyle: effectiveStartData.lineStyle,
+						startMarker: edgeStartOffscreen === 0 ? startMarker : null,
+						endMarker: edgeEndOffscreen === 0 ? endMarker : null,
 						label: effectiveStartData.label,
 						labelPoint: generated.labelPoint,
 						labelHint
+					});
+				}
+			}
+
+			// Pass 2: assign non-overlapping margin lanes and generate margin SVG paths
+			if (pendingMargins.length > 0) {
+				const availableGutter = Number.isFinite(minAnchorX)
+					? Math.max(0, minAnchorX - origin.minSafeX)
+					: 0;
+				const trackMap = assignMarginTracks(Array.from(marginTrackGroups.values()), availableGutter);
+
+				for (const item of pendingMargins) {
+					const resolvedTrack = trackMap.get(item.groupKey) ?? item.explicitTrack ?? 0;
+					const generated = buildMarginArrowPath(item.startPoint, item.endPoint, {
+						minSafeX: origin.minSafeX,
+						track: resolvedTrack,
+						startOffscreen: item.startOffscreen,
+						endOffscreen: item.endOffscreen
+					});
+					if (!generated) continue;
+
+					specs.push({
+						key: item.key,
+						arrowId: item.arrowId,
+						pathD: generated.d,
+						color: item.color,
+						opacity: item.opacity,
+						lineStyle: item.lineStyle,
+						startMarker: item.startMarker,
+						endMarker: item.endMarker,
+						label: item.label,
+						labelPoint: generated.labelPoint,
+						labelHint: {
+							preferRight: generated.labelPoint.x - 6,
+							maxRight: item.textLeft - 8,
+							orientation: item.labelOrientation
+						}
 					});
 				}
 			}
@@ -724,6 +980,12 @@ class ReadingViewInstance {
 				minSafeX: origin.minSafeX,
 				maxSafeX: origin.maxSafeX
 			});
+			this.lastOrigin = origin;
+			this.lastSpecsCount = specs.length;
+			this.lastDomAnchorCount = collections.reduce(
+				(count, col) => count + (col.start ? 1 : 0) + col.ends.length,
+				0
+			);
 		} finally {
 			this.mutationObserver?.takeRecords();
 			this.isRendering = false;
@@ -738,9 +1000,12 @@ class ReadingViewInstance {
 		];
 
 		for (const item of items) {
+			item.el.removeAttribute("data-arrow-id");
+			item.el.classList.remove("is-focused");
 			if (item.isBoxElement) {
 				item.el.classList.remove(constants.ARROW_BOX_CLASS);
 				item.el.style.borderColor = "";
+				item.el.style.removeProperty("--ma-box-color");
 			} else {
 				item.el.classList.remove(constants.ARROW_IDENTIFIER_PRETTIFIED_CIRCLE_CLASS);
 				item.el.style.color = "";
@@ -1019,6 +1284,11 @@ export class ReadingViewArrowsManager {
 
 	invalidateCaches() {
 		this.instances.forEach((instance) => instance.clearCache());
+	}
+
+	getDebugSnapshots(): ReadingViewDebugSnapshot[] {
+		this.pruneDisconnected();
+		return Array.from(this.instances.values()).map((instance) => instance.getDebugSnapshot());
 	}
 
 	postProcess(el: HTMLElement, ctx: MarkdownPostProcessorContext) {

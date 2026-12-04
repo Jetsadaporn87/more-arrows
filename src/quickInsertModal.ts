@@ -1,11 +1,21 @@
 import { App, Editor, Modal, Notice, Setting } from "obsidian";
 import ArrowsPlugin from "./main";
-import { LabelOrientation } from "./settings";
+import { ArrowPreset, LabelOrientation } from "./settings";
 import {
+	ArrowLineStyle,
+	ArrowStartTagInput,
 	arrowSourceToArrowIdentifierData,
+	colorToEffectiveColor,
 	serializeArrowEndTag,
 	serializeArrowStartTag
 } from "./utils";
+import {
+	TextChangeSpec,
+	buildDeleteArrowChanges,
+	buildEditArrowChanges,
+	getArrowEditInitialState,
+	scanDocumentArrowTokens
+} from "./arrowDocumentOps";
 
 export interface LastInsertedArrowInfo {
 	id: string;
@@ -31,24 +41,14 @@ const COLOR_PRESETS: Array<{ label: string; value: string; swatch: string }> = [
 	{ label: "Theme", value: "var(--text-normal)", swatch: "var(--text-normal)" }
 ];
 
-const ARROW_SCAN_REGEX = /{([^{}]+)}/g;
-
-function stripCodeFromMarkdown(docText: string): string {
-	return docText
-		.replace(/```[\s\S]*?```/g, "")
-		.replace(/`[^`\n]*`/g, "");
-}
-
 export function scanNoteArrowIds(docText: string): ScannedArrowIds {
-	const cleaned = stripCodeFromMarkdown(docText);
+	const tokens = scanDocumentArrowTokens(docText);
 	const allIds = new Set<string>();
 	const starts = new Map<string, { isBox: boolean }>();
 	const endedIds = new Set<string>();
 
-	ARROW_SCAN_REGEX.lastIndex = 0;
-	let match: RegExpExecArray | null;
-	while ((match = ARROW_SCAN_REGEX.exec(cleaned)) !== null) {
-		const data = arrowSourceToArrowIdentifierData(match[1]);
+	for (const token of tokens) {
+		const { data } = token;
 		if (!data.identifier) continue;
 		allIds.add(data.identifier);
 
@@ -128,10 +128,45 @@ export function insertMatchingArrowEnd(editor: Editor, plugin: ArrowsPlugin) {
 	new Notice(`Inserted arrow end: ${targetId}`);
 }
 
+function applyAtomicTextChanges(editor: Editor, changes: TextChangeSpec[]): boolean {
+	if (changes.length === 0) return false;
+
+	const cm = (editor as any).cm;
+	if (cm && typeof cm.dispatch === "function") {
+		cm.dispatch({ changes });
+		return true;
+	}
+
+	const sortedDesc = [...changes].sort((a, b) => b.from - a.from);
+	for (const change of sortedDesc) {
+		const fromPos = editor.offsetToPos(change.from);
+		const toPos = editor.offsetToPos(change.to);
+		editor.replaceRange(change.insert, fromPos, toPos);
+	}
+	return true;
+}
+
+export function executeDeleteArrow(editor: Editor, targetId: string): boolean {
+	const changes = buildDeleteArrowChanges(editor.getValue(), targetId);
+	if (changes.length === 0) {
+		new Notice(`No tags found for arrow: ${targetId}`);
+		return false;
+	}
+
+	applyAtomicTextChanges(editor, changes);
+	new Notice(`Deleted arrow: ${targetId}`);
+	return true;
+}
+
 export class QuickInsertArrowModal extends Modal {
 	private editor: Editor;
 	private plugin: ArrowsPlugin;
 	private scanned: ScannedArrowIds;
+
+	private isEditMode: boolean;
+	private editTargetId: string | null = null;
+	private editEndCount = 0;
+	private editNotFound = false;
 
 	private role: "start" | "end";
 	private arrowId: string;
@@ -142,6 +177,8 @@ export class QuickInsertArrowModal extends Modal {
 	private labelOrientation: LabelOrientation;
 	private labelOrientationTouched = false;
 	private track: string;
+	private lineStyle: ArrowLineStyle = "solid";
+	private activePresetId: string | null = null;
 	private arrowhead: "default" | "double" | "no-arrow";
 	private endIsBox: boolean;
 
@@ -149,12 +186,17 @@ export class QuickInsertArrowModal extends Modal {
 		app: App,
 		editor: Editor,
 		plugin: ArrowsPlugin,
-		presetMode: "auto" | "box" = "auto"
+		presetMode: "auto" | "box" | "edit" = "auto",
+		editTargetId?: string
 	) {
 		super(app);
 		this.editor = editor;
 		this.plugin = plugin;
-		this.scanned = scanNoteArrowIds(editor.getValue());
+		const docText = editor.getValue();
+		this.scanned = scanNoteArrowIds(docText);
+
+		this.isEditMode = presetMode === "edit" || Boolean(editTargetId);
+		this.editTargetId = editTargetId ?? null;
 
 		const hasSelection = editor.getSelection().length > 0;
 		this.role = "start";
@@ -166,8 +208,33 @@ export class QuickInsertArrowModal extends Modal {
 		this.labelOrientation = this.getDefaultLabelOrientationForType(this.arrowType);
 		this.labelOrientationTouched = false;
 		this.track = "";
+		this.lineStyle = "solid";
 		this.arrowhead = "default";
 		this.endIsBox = presetMode === "box" || hasSelection;
+
+		if (this.isEditMode) {
+			const initial = this.editTargetId
+				? getArrowEditInitialState(docText, this.editTargetId)
+				: null;
+			if (initial) {
+				this.role = "start";
+				this.arrowId = initial.identifier;
+				this.arrowType = initial.arrowType;
+				this.color = initial.color || this.plugin.settings.defaultArrowColor || "#1e90ff";
+				this.boxColor = initial.boxColor;
+				this.track = initial.track;
+				this.lineStyle = initial.lineStyle;
+				this.arrowhead = initial.arrowhead;
+				this.label = initial.label;
+				this.labelOrientation =
+					initial.labelOrientation ?? this.getDefaultLabelOrientationForType(initial.arrowType);
+				this.labelOrientationTouched = Boolean(initial.labelOrientation);
+				this.endIsBox = initial.isBox;
+				this.editEndCount = initial.endCount;
+			} else {
+				this.editNotFound = true;
+			}
+		}
 	}
 
 	private getDefaultLabelOrientationForType(arrowType: string): LabelOrientation {
@@ -177,7 +244,29 @@ export class QuickInsertArrowModal extends Modal {
 		return "horizontal";
 	}
 
+	private applyPreset(preset: ArrowPreset) {
+		this.activePresetId = preset.id;
+		this.arrowType = preset.arrowType;
+		this.color = preset.color;
+		this.boxColor = preset.boxColor ?? "";
+		this.lineStyle = preset.lineStyle ?? "solid";
+		this.arrowhead = preset.arrowhead === "double" ? "double" : "default";
+		if (preset.labelOrientation) {
+			this.labelOrientation = preset.labelOrientation;
+			this.labelOrientationTouched = true;
+		} else {
+			this.labelOrientation = this.getDefaultLabelOrientationForType(this.arrowType);
+			this.labelOrientationTouched = false;
+		}
+		this.renderForm();
+	}
+
 	onOpen() {
+		if (this.isEditMode && this.editNotFound) {
+			new Notice(`Arrow start tag not found for "${this.editTargetId ?? ""}".`);
+			this.close();
+			return;
+		}
 		this.renderForm();
 	}
 
@@ -190,61 +279,103 @@ export class QuickInsertArrowModal extends Modal {
 		contentEl.empty();
 		contentEl.addClass("more-arrows-quick-modal");
 
-		contentEl.createEl("h3", { text: "MoreArrows — Quick Insert" });
+		contentEl.createEl("h3", {
+			text: this.isEditMode ? "MoreArrows — Edit Arrow" : "MoreArrows — Quick Insert"
+		});
 
-		new Setting(contentEl)
-			.setName("Role")
-			.setDesc("Insert an arrow start tag or a matching end tag.")
-			.addDropdown((dd) =>
-				dd
-					.addOption("start", "Start (ต้นทาง)")
-					.addOption("end", "End (ปลายทาง)")
-					.setValue(this.role)
-					.onChange((val) => {
-						this.role = val === "end" ? "end" : "start";
-						if (this.role === "end") {
-							const preferred =
-								this.scanned.pendingStartIds[this.scanned.pendingStartIds.length - 1] ||
-								this.plugin.lastInsertedArrow?.id ||
-								this.scanned.allStartIds[this.scanned.allStartIds.length - 1];
-							if (preferred) {
-								this.arrowId = preferred;
-								this.endIsBox = this.scanned.starts.get(preferred)?.isBox ?? this.endIsBox;
-							}
-						} else if (this.scanned.starts.has(this.arrowId)) {
-							this.arrowId = this.scanned.nextAutoId;
-						}
-						this.renderForm();
-					})
-			);
+		const showStartFields = this.isEditMode || this.role === "start";
 
-		if (this.role === "end" && this.scanned.allStartIds.length > 0) {
-			new Setting(contentEl)
-				.setName("Existing Arrow ID")
-				.setDesc("Quickly pick a start ID already in this note.")
-				.addDropdown((dd) => {
-					for (const id of this.scanned.allStartIds) {
-						const isPending = this.scanned.pendingStartIds.includes(id);
-						const isBox = this.scanned.starts.get(id)?.isBox;
-						const suffix = [isPending ? "pending" : "", isBox ? "box" : ""]
-							.filter(Boolean)
-							.join(", ");
-						dd.addOption(id, suffix ? `${id} (${suffix})` : id);
+		if (showStartFields) {
+			const presets = this.plugin.settings.presets ?? [];
+			if (presets.length > 0) {
+				const chipsBar = contentEl.createDiv({
+					cls: "more-arrows-preset-chips",
+					attr: {
+						role: "group",
+						"aria-label": "Arrow Presets"
 					}
-					if (this.scanned.allStartIds.includes(this.arrowId)) {
-						dd.setValue(this.arrowId);
-					}
-					dd.onChange((val) => {
-						this.arrowId = val;
-						this.endIsBox = this.scanned.starts.get(val)?.isBox ?? false;
-						this.renderForm();
-					});
 				});
+
+				for (const preset of presets) {
+					const chip = chipsBar.createEl("button", {
+						cls: "more-arrows-preset-chip",
+						attr: {
+							type: "button",
+							title: `${preset.name} (${preset.arrowType}, ${preset.lineStyle})`
+						}
+					});
+					if (this.activePresetId === preset.id) {
+						chip.addClass("is-active");
+					}
+					const dot = chip.createSpan({ cls: "more-arrows-preset-chip-dot" });
+					dot.style.backgroundColor = preset.color;
+					chip.createSpan({ text: preset.name });
+					chip.onclick = () => {
+						this.applyPreset(preset);
+					};
+				}
+			}
+		}
+
+		if (!this.isEditMode) {
+			new Setting(contentEl)
+				.setName("Role")
+				.setDesc("Insert an arrow start tag or a matching end tag.")
+				.addDropdown((dd) =>
+					dd
+						.addOption("start", "Start (ต้นทาง)")
+						.addOption("end", "End (ปลายทาง)")
+						.setValue(this.role)
+						.onChange((val) => {
+							this.role = val === "end" ? "end" : "start";
+							if (this.role === "end") {
+								const preferred =
+									this.scanned.pendingStartIds[this.scanned.pendingStartIds.length - 1] ||
+									this.plugin.lastInsertedArrow?.id ||
+									this.scanned.allStartIds[this.scanned.allStartIds.length - 1];
+								if (preferred) {
+									this.arrowId = preferred;
+									this.endIsBox = this.scanned.starts.get(preferred)?.isBox ?? this.endIsBox;
+								}
+							} else if (this.scanned.starts.has(this.arrowId)) {
+								this.arrowId = this.scanned.nextAutoId;
+							}
+							this.renderForm();
+						})
+				);
+
+			if (this.role === "end" && this.scanned.allStartIds.length > 0) {
+				new Setting(contentEl)
+					.setName("Existing Arrow ID")
+					.setDesc("Quickly pick a start ID already in this note.")
+					.addDropdown((dd) => {
+						for (const id of this.scanned.allStartIds) {
+							const isPending = this.scanned.pendingStartIds.includes(id);
+							const isBox = this.scanned.starts.get(id)?.isBox;
+							const suffix = [isPending ? "pending" : "", isBox ? "box" : ""]
+								.filter(Boolean)
+								.join(", ");
+							dd.addOption(id, suffix ? `${id} (${suffix})` : id);
+						}
+						if (this.scanned.allStartIds.includes(this.arrowId)) {
+							dd.setValue(this.arrowId);
+						}
+						dd.onChange((val) => {
+							this.arrowId = val;
+							this.endIsBox = this.scanned.starts.get(val)?.isBox ?? false;
+							this.renderForm();
+						});
+					});
+			}
 		}
 
 		new Setting(contentEl)
 			.setName("Arrow ID")
-			.setDesc("Unique name linking start and end (e.g. a1, flow1).")
+			.setDesc(
+				this.isEditMode
+					? `Rename ID to update start and ${this.editEndCount} matching end(s).`
+					: "Unique name linking start and end (e.g. a1, flow1)."
+			)
 			.addText((text) =>
 				text
 					.setPlaceholder("a1")
@@ -254,7 +385,7 @@ export class QuickInsertArrowModal extends Modal {
 					})
 			);
 
-		if (this.role === "start") {
+		if (showStartFields) {
 			new Setting(contentEl)
 				.setName("Arrow Type")
 				.addDropdown((dd) =>
@@ -268,12 +399,62 @@ export class QuickInsertArrowModal extends Modal {
 						.setValue(this.arrowType)
 						.onChange((val) => {
 							this.arrowType = val;
+							this.activePresetId = null;
 							if (!this.labelOrientationTouched) {
 								this.labelOrientation = this.getDefaultLabelOrientationForType(val);
 							}
 							this.renderForm();
 						})
 				);
+
+			// Line Style segmented control
+			const lineStyleSetting = new Setting(contentEl)
+				.setName("Line Style")
+				.setDesc("Stroke pattern of the arrow line.");
+
+			const lineStyleGroup = lineStyleSetting.controlEl.createDiv({
+				cls: "more-arrows-segmented",
+				attr: {
+					role: "group",
+					"aria-label": "Line Style"
+				}
+			});
+
+			const lineStyleOptions: Array<{ value: ArrowLineStyle; label: string }> = [
+				{ value: "solid", label: "Solid" },
+				{ value: "dashed", label: "Dashed" },
+				{ value: "dotted", label: "Dotted" }
+			];
+
+			const lineStyleButtons: Array<{ value: ArrowLineStyle; el: HTMLButtonElement }> = [];
+			for (const opt of lineStyleOptions) {
+				const btn = lineStyleGroup.createEl("button", {
+					text: opt.label,
+					cls: "more-arrows-segmented-btn",
+					attr: { type: "button" }
+				});
+				lineStyleButtons.push({ value: opt.value, el: btn });
+			}
+
+			const syncLineStyleActive = () => {
+				for (const item of lineStyleButtons) {
+					const isActive = this.lineStyle === item.value;
+					item.el.toggleClass("is-active", isActive);
+					item.el.setAttribute("aria-pressed", String(isActive));
+				}
+			};
+			syncLineStyleActive();
+
+			for (const item of lineStyleButtons) {
+				item.el.onclick = () => {
+					this.lineStyle = item.value;
+					this.activePresetId = null;
+					contentEl.querySelectorAll(".more-arrows-preset-chip.is-active").forEach((el) => {
+						el.removeClass("is-active");
+					});
+					syncLineStyleActive();
+				};
+			}
 
 			// Touch-friendly color swatches
 			const colorSetting = new Setting(contentEl)
@@ -299,6 +480,7 @@ export class QuickInsertArrowModal extends Modal {
 				}
 				btn.onclick = () => {
 					this.color = preset.value;
+					this.activePresetId = null;
 					this.renderForm();
 				};
 			}
@@ -393,10 +575,10 @@ export class QuickInsertArrowModal extends Modal {
 			if (this.arrowType === "margin" || this.arrowType === "box") {
 				new Setting(contentEl)
 					.setName("Margin Track (0–30, Optional)")
-					.setDesc("Horizontal lane offset for parallel margin arrows.")
+					.setDesc("Horizontal lane offset for parallel margin arrows (leave empty for Auto-Track).")
 					.addText((text) =>
 						text
-							.setPlaceholder("0")
+							.setPlaceholder("Auto")
 							.setValue(this.track)
 							.onChange((val) => {
 								this.track = val.replace(/[^0-9]/g, "");
@@ -441,7 +623,7 @@ export class QuickInsertArrowModal extends Modal {
 		new Setting(contentEl)
 			.addButton((btn) =>
 				btn
-					.setButtonText("Insert")
+					.setButtonText(this.isEditMode ? "Save Changes" : "Insert")
 					.setCta()
 					.onClick(() => this.submit())
 			)
@@ -450,35 +632,74 @@ export class QuickInsertArrowModal extends Modal {
 			);
 	}
 
+	private buildStartTagInput(id: string): { input: ArrowStartTagInput; isBox: boolean } {
+		const effectiveColor = this.color.trim() || this.plugin.settings.defaultArrowColor || "#1e90ff";
+		const isBox = this.arrowType.includes("box");
+		let parsedTrack: number | undefined;
+
+		if ((this.arrowType === "margin" || this.arrowType === "box") && this.track.trim()) {
+			const candidate = parseInt(this.track.trim(), 10);
+			if (!isNaN(candidate) && candidate >= 0 && candidate <= 30) {
+				parsedTrack = candidate;
+			}
+		}
+
+		const trimmedLabel = this.label.trim();
+		const input: ArrowStartTagInput = {
+			identifier: id,
+			color: effectiveColor,
+			boxColor: isBox ? this.boxColor.trim() || undefined : undefined,
+			type: this.arrowType,
+			isBox,
+			track: parsedTrack,
+			lineStyle: this.lineStyle,
+			arrowArrowhead: this.arrowhead === "double" ? "arrow" : undefined,
+			label: trimmedLabel || undefined,
+			labelOrientation: trimmedLabel ? this.labelOrientation : undefined
+		};
+
+		return { input, isBox };
+	}
+
 	private submit() {
+		if (this.isEditMode && this.editTargetId) {
+			const newId = this.arrowId.trim() || this.editTargetId;
+			if (newId !== this.editTargetId && this.scanned.allIds.has(newId)) {
+				new Notice(`Arrow ID "${newId}" already exists in this note. Please choose a different ID.`);
+				return;
+			}
+			const { input, isBox } = this.buildStartTagInput(newId);
+			const changes = buildEditArrowChanges(
+				this.editor.getValue(),
+				this.editTargetId,
+				input,
+				newId,
+				this.getDefaultLabelOrientationForType(this.arrowType)
+			);
+
+			if (changes.length === 0) {
+				new Notice(`No changes made to arrow: ${this.editTargetId}`);
+			} else {
+				applyAtomicTextChanges(this.editor, changes);
+				this.plugin.lastInsertedArrow = { id: newId, isBox };
+				if (newId !== this.editTargetId) {
+					new Notice(`Updated arrow: ${this.editTargetId} → ${newId}`);
+				} else {
+					new Notice(`Updated arrow: ${newId}`);
+				}
+			}
+
+			this.close();
+			return;
+		}
+
 		const id = this.arrowId.trim() || this.scanned.nextAutoId;
 		const selection = this.editor.getSelection();
 
 		if (this.role === "start") {
-			const effectiveColor = this.color.trim() || this.plugin.settings.defaultArrowColor || "#1e90ff";
-			const isBox = this.arrowType.includes("box");
-			let parsedTrack: number | undefined;
-
-			if ((this.arrowType === "margin" || this.arrowType === "box") && this.track.trim()) {
-				const candidate = parseInt(this.track.trim(), 10);
-				if (!isNaN(candidate) && candidate >= 0 && candidate <= 30) {
-					parsedTrack = candidate;
-				}
-			}
-
-			const trimmedLabel = this.label.trim();
+			const { input, isBox } = this.buildStartTagInput(id);
 			const openTag = serializeArrowStartTag(
-				{
-					identifier: id,
-					color: effectiveColor,
-					boxColor: isBox ? this.boxColor.trim() || undefined : undefined,
-					type: this.arrowType,
-					isBox,
-					track: parsedTrack,
-					arrowArrowhead: this.arrowhead === "double" ? "arrow" : undefined,
-					label: trimmedLabel || undefined,
-					labelOrientation: trimmedLabel ? this.labelOrientation : undefined
-				},
+				input,
 				this.getDefaultLabelOrientationForType(this.arrowType)
 			);
 			if (isBox) {
@@ -522,5 +743,165 @@ export class QuickInsertArrowModal extends Modal {
 		}
 
 		this.close();
+	}
+}
+
+interface ArrowPickerEntry {
+	id: string;
+	arrowType: string;
+	color: string;
+	lineStyle: ArrowLineStyle;
+	label?: string;
+	hasStart: boolean;
+	endCount: number;
+}
+
+export class ArrowPickerModal extends Modal {
+	private editor: Editor;
+	private plugin: ArrowsPlugin;
+	private action: "edit" | "delete";
+	private onSelect: (arrowId: string) => void;
+
+	constructor(
+		app: App,
+		editor: Editor,
+		plugin: ArrowsPlugin,
+		action: "edit" | "delete",
+		onSelect: (arrowId: string) => void
+	) {
+		super(app);
+		this.editor = editor;
+		this.plugin = plugin;
+		this.action = action;
+		this.onSelect = onSelect;
+	}
+
+	private collectArrows(): ArrowPickerEntry[] {
+		const tokens = scanDocumentArrowTokens(this.editor.getValue());
+		const map = new Map<
+			string,
+			{
+				startData: ReturnType<typeof arrowSourceToArrowIdentifierData> | null;
+				endCount: number;
+			}
+		>();
+
+		for (const token of tokens) {
+			const id = token.data.identifier;
+			let entry = map.get(id);
+			if (!entry) {
+				entry = { startData: null, endCount: 0 };
+				map.set(id, entry);
+			}
+
+			if (token.data.isBoxClosing) continue;
+
+			if (token.data.isStart) {
+				if (entry.startData && token.data.isBox) {
+					entry.endCount += 1;
+				} else if (!entry.startData) {
+					entry.startData = token.data;
+				} else {
+					entry.endCount += 1;
+				}
+			} else {
+				entry.endCount += 1;
+			}
+		}
+
+		const entries: ArrowPickerEntry[] = [];
+		for (const [id, info] of map.entries()) {
+			const hasStart = Boolean(info.startData);
+			if (this.action === "edit" && !hasStart) {
+				continue;
+			}
+
+			const data = info.startData;
+			let arrowType = "end-only";
+			if (data) {
+				const baseType = data.type || "margin";
+				arrowType = data.isBox
+					? baseType === "margin"
+						? "box"
+						: `${baseType},box`
+					: baseType;
+			}
+
+			entries.push({
+				id,
+				arrowType,
+				color: colorToEffectiveColor(data?.color, this.plugin.settings),
+				lineStyle: data?.lineStyle ?? "solid",
+				label: data?.label,
+				hasStart,
+				endCount: info.endCount
+			});
+		}
+
+		return entries;
+	}
+
+	onOpen() {
+		const entries = this.collectArrows();
+		if (entries.length === 0) {
+			new Notice(
+				this.action === "edit"
+					? "No editable arrows found in this note."
+					: "No arrows found in this note."
+			);
+			this.close();
+			return;
+		}
+
+		const { contentEl } = this;
+		contentEl.empty();
+		contentEl.addClass("more-arrows-quick-modal");
+
+		contentEl.createEl("h3", {
+			text:
+				this.action === "edit"
+					? "MoreArrows — Select Arrow to Edit"
+					: "MoreArrows — Select Arrow to Delete"
+		});
+
+		for (const item of entries) {
+			const descParts = [item.arrowType];
+			if (item.lineStyle !== "solid") {
+				descParts.push(item.lineStyle);
+			}
+			if (item.label) {
+				descParts.push(`"${item.label}"`);
+			}
+			descParts.push(`${item.endCount} end${item.endCount === 1 ? "" : "s"}`);
+
+			const rowSetting = new Setting(contentEl)
+				.setDesc(descParts.join(" · "))
+				.addButton((btn) => {
+					btn.setButtonText(this.action === "edit" ? "Edit" : "Delete");
+					if (this.action === "edit") {
+						btn.setCta();
+					} else {
+						btn.setWarning();
+					}
+					btn.onClick(() => {
+						this.close();
+						this.onSelect(item.id);
+					});
+				});
+
+			rowSetting.nameEl.empty();
+			const titleRow = rowSetting.nameEl.createDiv({ cls: "more-arrows-preset-row" });
+			const dot = titleRow.createSpan({ cls: "more-arrows-preset-chip-dot" });
+			dot.style.backgroundColor = item.color;
+			titleRow.createSpan({ text: item.id });
+		}
+
+		new Setting(contentEl).addButton((btn) =>
+			btn.setButtonText("Cancel").onClick(() => this.close())
+		);
+	}
+
+	onClose() {
+		this.contentEl.empty();
 	}
 }

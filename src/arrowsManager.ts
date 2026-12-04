@@ -1,7 +1,10 @@
 import { EditorView } from "@codemirror/view";
+import { foldedRanges } from "@codemirror/language";
 import {
 	ArrowIdentifierCollection,
 	ArrowIdentifierPosData,
+	ArrowLineStyle,
+	MarkerKind,
 	OffscreenPosition,
 	colorToEffectiveColor,
 	getEffectiveLabelOrientation,
@@ -10,17 +13,39 @@ import {
 } from "./utils";
 import * as constants from "./consts";
 import { getArrowConfigFromView } from "./arrowsConfig";
+import { LabelOrientation } from "./settings";
 import {
 	GeneratedArrowPath,
+	MarginTrackItem,
 	Point,
 	Rect,
+	assignMarginTracks,
 	buildDiagonalArrowPath,
 	buildMarginArrowPath,
 	buildStraightArrowPath
 } from "./svgPathGenerator";
 import { ArrowRenderSpec, LabelLayoutHint, SvgArrowEntry, SvgOverlayRenderer } from "./svgOverlayRenderer";
 
-interface HostOrigin {
+interface PendingMarginDraw {
+	key: string;
+	arrowId: string;
+	groupKey: string;
+	startPoint: Point;
+	endPoint: Point;
+	textLeft: number;
+	explicitTrack?: number;
+	startOffscreen: OffscreenPosition;
+	endOffscreen: OffscreenPosition;
+	color: string;
+	opacity: string;
+	lineStyle?: ArrowLineStyle;
+	startMarker: MarkerKind | null;
+	endMarker: MarkerKind | null;
+	label?: string;
+	labelOrientation: LabelOrientation;
+}
+
+export interface HostOrigin {
 	left: number;
 	top: number;
 	minSafeX: number;
@@ -29,25 +54,41 @@ interface HostOrigin {
 	contentRight: number;
 }
 
+export interface ArrowsDebugSnapshot {
+	hostClass: string;
+	origin: HostOrigin | null;
+	anchors: number;
+	specs: number;
+	focusedArrow: string | null;
+}
+
 export class ArrowsManager {
 	private view: EditorView;
 	private svgHost: HTMLElement;
 	private renderer: SvgOverlayRenderer;
+	private lastOrigin: HostOrigin | null = null;
+	private lastSpecsCount = 0;
+	private lastAnchorCount = 0;
 
 	constructor(view: EditorView, svg: SVGSVGElement, svgHost: HTMLElement) {
 		this.view = view;
 		this.svgHost = svgHost;
 		this.renderer = new SvgOverlayRenderer(svg);
+		this.renderer.attachInteractionRoot(svgHost);
 	}
 
 	drawArrows(arrowIdentifierCollections: ArrowIdentifierCollection[]) {
 		const origin = this.getHostOrigin();
 		const config = getArrowConfigFromView(this.view);
 		const specs: ArrowRenderSpec[] = [];
+		const pendingMargins: PendingMarginDraw[] = [];
+		const marginTrackGroups = new Map<string, MarginTrackItem>();
+		let minAnchorX = Infinity;
 
 		for (const collection of arrowIdentifierCollections) {
 			const start = collection.start;
 			if (!start) continue;
+			if (this.isPosFolded(start.from)) continue;
 
 			const startOffscreen = posToOffscreenPosition(this.view, start.from);
 			const startEl = startOffscreen === 0 ? this.resolveOnscreenElement(start) : null;
@@ -56,6 +97,7 @@ export class ArrowsManager {
 			const multiCount = collection.ends.length;
 			for (let endIndex = 0; endIndex < multiCount; endIndex++) {
 				const end = collection.ends[endIndex];
+				if (this.isPosFolded(end.from)) continue;
 				const endOffscreen = posToOffscreenPosition(this.view, end.to);
 
 				// Both identifiers offscreen in the same direction -> not visible in viewport
@@ -147,20 +189,42 @@ export class ArrowsManager {
 					);
 					if (!anchors) continue;
 
-					const track = start.arrowData.track ?? 0;
-					generated = buildMarginArrowPath(anchors.startPoint, anchors.endPoint, {
-						minSafeX: origin.minSafeX,
-						track: track,
-						startOffscreen: startOffscreen,
-						endOffscreen: endOffscreen
-					});
-					if (generated) {
-						labelHint = {
-							preferRight: generated.labelPoint.x - 6,
-							maxRight: anchors.textLeft - 8,
-							orientation: labelOrientation
-						};
+					const groupKey = collection.identifier;
+					const lo = Math.min(anchors.startPoint.y, anchors.endPoint.y);
+					const hi = Math.max(anchors.startPoint.y, anchors.endPoint.y);
+					const existingGroup = marginTrackGroups.get(groupKey);
+					if (existingGroup) {
+						existingGroup.minY = Math.min(existingGroup.minY, lo);
+						existingGroup.maxY = Math.max(existingGroup.maxY, hi);
+					} else {
+						marginTrackGroups.set(groupKey, {
+							key: groupKey,
+							minY: lo,
+							maxY: hi,
+							explicitTrack: start.arrowData.track
+						});
 					}
+					minAnchorX = Math.min(minAnchorX, anchors.startPoint.x, anchors.endPoint.x);
+
+					pendingMargins.push({
+						key: `${collection.identifier}::${endIndex}`,
+						arrowId: collection.identifier,
+						groupKey,
+						startPoint: anchors.startPoint,
+						endPoint: anchors.endPoint,
+						textLeft: anchors.textLeft,
+						explicitTrack: start.arrowData.track,
+						startOffscreen,
+						endOffscreen,
+						color,
+						opacity: start.arrowData.opacity.toString(),
+						lineStyle: start.arrowData.lineStyle,
+						startMarker: showStartMarker ? startMarker : null,
+						endMarker: showEndMarker ? endMarker : null,
+						label: start.arrowData.label,
+						labelOrientation
+					});
+					continue;
 				}
 
 				if (!generated) continue;
@@ -179,9 +243,11 @@ export class ArrowsManager {
 
 				specs.push({
 					key: `${collection.identifier}::${endIndex}`,
+					arrowId: collection.identifier,
 					pathD: generated.d,
 					color,
 					opacity: start.arrowData.opacity.toString(),
+					lineStyle: start.arrowData.lineStyle,
 					startMarker: showStartMarker ? startMarker : null,
 					endMarker: showEndMarker ? endMarker : null,
 					label: start.arrowData.label,
@@ -191,14 +257,85 @@ export class ArrowsManager {
 			}
 		}
 
+		// Pass 2: assign non-overlapping margin lanes and generate margin SVG paths
+		if (pendingMargins.length > 0) {
+			const availableGutter = Number.isFinite(minAnchorX)
+				? Math.max(0, minAnchorX - origin.minSafeX)
+				: 0;
+			const trackMap = assignMarginTracks(Array.from(marginTrackGroups.values()), availableGutter);
+
+			for (const item of pendingMargins) {
+				const resolvedTrack = trackMap.get(item.groupKey) ?? item.explicitTrack ?? 0;
+				const generated = buildMarginArrowPath(item.startPoint, item.endPoint, {
+					minSafeX: origin.minSafeX,
+					track: resolvedTrack,
+					startOffscreen: item.startOffscreen,
+					endOffscreen: item.endOffscreen
+				});
+				if (!generated) continue;
+
+				specs.push({
+					key: item.key,
+					arrowId: item.arrowId,
+					pathD: generated.d,
+					color: item.color,
+					opacity: item.opacity,
+					lineStyle: item.lineStyle,
+					startMarker: item.startMarker,
+					endMarker: item.endMarker,
+					label: item.label,
+					labelPoint: generated.labelPoint,
+					labelHint: {
+						preferRight: generated.labelPoint.x - 6,
+						maxRight: item.textLeft - 8,
+						orientation: item.labelOrientation
+					}
+				});
+			}
+		}
+
 		this.renderer.syncArrows(specs, {
 			minSafeX: origin.minSafeX,
 			maxSafeX: origin.maxSafeX
 		});
+		this.lastOrigin = origin;
+		this.lastSpecsCount = specs.length;
+		this.lastAnchorCount = arrowIdentifierCollections.reduce(
+			(count, col) => count + (col.start ? 1 : 0) + col.ends.length,
+			0
+		);
+	}
+
+	getDebugSnapshot(): ArrowsDebugSnapshot {
+		return {
+			hostClass: this.svgHost.className,
+			origin: this.lastOrigin,
+			anchors: this.lastAnchorCount,
+			specs: this.lastSpecsCount,
+			focusedArrow: this.renderer.getFocusedArrow()
+		};
 	}
 
 	removeAllArrows(arrows?: Map<string, SvgArrowEntry>) {
 		this.renderer.removeAllArrows(arrows);
+		if (!arrows) {
+			this.lastSpecsCount = 0;
+		}
+	}
+
+	destroy() {
+		this.renderer.destroy();
+	}
+
+	private isPosFolded(pos: number): boolean {
+		let folded = false;
+		foldedRanges(this.view.state).between(pos, pos, (from, to) => {
+			if (pos > from && pos <= to) {
+				folded = true;
+				return false;
+			}
+		});
+		return folded;
 	}
 
 	private getHostOrigin(): HostOrigin {

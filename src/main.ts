@@ -1,15 +1,19 @@
 import { Editor, Plugin } from 'obsidian';
 import { Extension } from '@codemirror/state';
-import { ArrowsSettingTab, ArrowsPluginSettings, DEFAULT_SETTINGS } from "./settings";
+import { ArrowsSettingTab, ArrowsPluginSettings, DEFAULT_PRESETS, DEFAULT_SETTINGS } from "./settings";
 import { arrowsViewPlugin, refreshAllArrows } from "./arrowsViewPlugin";
+import { ArrowsDebugSnapshot } from "./arrowsManager";
 import { getArrowsConfigExtension, reconfigureArrowsConfig } from './arrowsConfig';
 import { iterateCM6 } from './utils';
 import { ReadingViewArrowsManager } from "./readingViewArrows";
 import {
+	ArrowPickerModal,
 	LastInsertedArrowInfo,
 	QuickInsertArrowModal,
+	executeDeleteArrow,
 	insertMatchingArrowEnd
 } from "./quickInsertModal";
+import { findArrowIdAtOffset, getArrowEditInitialState } from "./arrowDocumentOps";
 
 export default class ArrowsPlugin extends Plugin {
 	settings: ArrowsPluginSettings;
@@ -98,16 +102,72 @@ export default class ArrowsPlugin extends Plugin {
 				new QuickInsertArrowModal(this.app, editor, this, "box").open();
 			}
 		});
+
+		this.addCommand({
+			id: "edit-arrow",
+			name: "Edit arrow (Update start & ends)",
+			editorCallback: (editor: Editor) => {
+				const docText = editor.getValue();
+				const offset = editor.posToOffset(editor.getCursor());
+				const targetId = findArrowIdAtOffset(docText, offset);
+				if (targetId && getArrowEditInitialState(docText, targetId)) {
+					new QuickInsertArrowModal(this.app, editor, this, "edit", targetId).open();
+				} else {
+					new ArrowPickerModal(this.app, editor, this, "edit", (pickedId) => {
+						new QuickInsertArrowModal(this.app, editor, this, "edit", pickedId).open();
+					}).open();
+				}
+			}
+		});
+
+		this.addCommand({
+			id: "delete-arrow",
+			name: "Delete arrow (Remove start & ends)",
+			editorCallback: (editor: Editor) => {
+				const docText = editor.getValue();
+				const offset = editor.posToOffset(editor.getCursor());
+				const targetId = findArrowIdAtOffset(docText, offset);
+				if (targetId) {
+					executeDeleteArrow(editor, targetId);
+				} else {
+					new ArrowPickerModal(this.app, editor, this, "delete", (pickedId) => {
+						executeDeleteArrow(editor, pickedId);
+					}).open();
+				}
+			}
+		});
+
+		(window as any).__moreArrowsDebug = () => {
+			const livePreview: ArrowsDebugSnapshot[] = [];
+			iterateCM6(this.app.workspace, (view) => {
+				const snapshot = view.plugin(arrowsViewPlugin)?.arrowsManager.getDebugSnapshot();
+				if (snapshot) {
+					livePreview.push(snapshot);
+				}
+			});
+			return {
+				readingView: this.readingViewManager.getDebugSnapshots(),
+				livePreview,
+				settings: { ...this.settings }
+			};
+		};
 	}
 
 	onunload() {
+		delete (window as any).__moreArrowsDebug;
 		if (this.readingViewManager) {
 			this.readingViewManager.destroyAll();
 		}
 	}
 
 	async loadSettings() {
-		this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+		const loadedData = await this.loadData();
+		this.settings = Object.assign({}, DEFAULT_SETTINGS, loadedData);
+		if (!Array.isArray(this.settings.presets) || this.settings.presets.length === 0) {
+			this.settings.presets = DEFAULT_PRESETS.map((p) => ({ ...p }));
+		} else {
+			this.settings.presets = this.settings.presets.map((p) => ({ ...p }));
+		}
 	}
 
 	async saveSettings() {

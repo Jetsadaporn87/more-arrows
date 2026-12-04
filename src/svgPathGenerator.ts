@@ -29,6 +29,13 @@ export interface MarginPathOptions {
 	endOffscreen: OffscreenPosition;
 }
 
+export interface MarginTrackItem {
+	key: string;
+	minY: number;
+	maxY: number;
+	explicitTrack?: number;
+}
+
 export interface DiagonalRouteInput {
 	startRect: Rect;
 	endRect: Rect;
@@ -128,6 +135,101 @@ export function buildRoundedPolylinePath(points: Point[], maxRadius: number): st
 	const last = filtered[filtered.length - 1];
 	cmds.push(`L ${fmt(last.x)} ${fmt(last.y)}`);
 	return cmds.join(" ");
+}
+
+/**
+ * Assign non-overlapping tracks (0..30) to visible margin arrows using interval graph coloring.
+ * Explicit tracks are reserved first; auto items (explicitTrack === undefined) are sorted
+ * top-to-bottom (shorter span first on ties) so inner lanes stay closer to text.
+ */
+export function assignMarginTracks(
+	items: MarginTrackItem[],
+	availableGutter: number
+): Map<string, number> {
+	const result = new Map<string, number>();
+	if (items.length === 0) return result;
+
+	const PAD = 8;
+	const MAX_TRACK = 30;
+	const step = availableGutter >= 60 ? 3 : 5;
+	const placed: Array<{ track: number; minY: number; maxY: number }> = [];
+
+	const intervalsOverlap = (aMin: number, aMax: number, bMin: number, bMax: number): boolean =>
+		aMin <= bMax && bMin <= aMax;
+
+	const overlapAmount = (aMin: number, aMax: number, bMin: number, bMax: number): number =>
+		Math.max(0, Math.min(aMax, bMax) - Math.max(aMin, bMin));
+
+	const autoItems: MarginTrackItem[] = [];
+	for (const item of items) {
+		if (item.explicitTrack !== undefined) {
+			const track = clamp(Math.round(item.explicitTrack), 0, MAX_TRACK);
+			const lo = Math.min(item.minY, item.maxY) - PAD;
+			const hi = Math.max(item.minY, item.maxY) + PAD;
+			result.set(item.key, track);
+			placed.push({ track, minY: lo, maxY: hi });
+		} else {
+			autoItems.push(item);
+		}
+	}
+
+	autoItems.sort((a, b) => {
+		const aMin = Math.min(a.minY, a.maxY);
+		const bMin = Math.min(b.minY, b.maxY);
+		if (Math.abs(aMin - bMin) > 0.5) {
+			return aMin - bMin;
+		}
+		const aSpan = Math.abs(a.maxY - a.minY);
+		const bSpan = Math.abs(b.maxY - b.minY);
+		if (Math.abs(aSpan - bSpan) > 0.5) {
+			return aSpan - bSpan;
+		}
+		return a.key.localeCompare(b.key);
+	});
+
+	const candidates: number[] = [];
+	for (let t = 0; t <= MAX_TRACK; t += step) {
+		candidates.push(t);
+	}
+
+	for (const item of autoItems) {
+		const lo = Math.min(item.minY, item.maxY) - PAD;
+		const hi = Math.max(item.minY, item.maxY) + PAD;
+
+		let chosenTrack: number | null = null;
+		for (const candidate of candidates) {
+			const conflicts = placed.some(
+				(p) => Math.abs(candidate - p.track) < step && intervalsOverlap(lo, hi, p.minY, p.maxY)
+			);
+			if (!conflicts) {
+				chosenTrack = candidate;
+				break;
+			}
+		}
+
+		if (chosenTrack === null) {
+			let bestTrack = candidates[0];
+			let bestScore = Infinity;
+			for (const candidate of candidates) {
+				let score = 0;
+				for (const p of placed) {
+					if (Math.abs(candidate - p.track) < step) {
+						score += overlapAmount(lo, hi, p.minY, p.maxY);
+					}
+				}
+				if (score < bestScore) {
+					bestScore = score;
+					bestTrack = candidate;
+				}
+			}
+			chosenTrack = bestTrack;
+		}
+
+		result.set(item.key, chosenTrack);
+		placed.push({ track: chosenTrack, minY: lo, maxY: hi });
+	}
+
+	return result;
 }
 
 /**
@@ -397,16 +499,21 @@ export function buildDiagonalArrowPath(input: DiagonalRouteInput): GeneratedArro
 
 	// Case 2: Adjacent lines/paragraphs with open whitespace gap -> confine curve strictly inside gap
 	if (!hasInterveningText) {
-		const startPad = input.startIsBox ? 3.5 : 3;
-		const endPad = input.endIsBox ? 3.5 : 3;
-		const startPt: Point = {
-			x: startCx,
-			y: isTargetBelow ? input.startRect.bottom + startPad : input.startRect.top - startPad
-		};
-		const endPt: Point = {
-			x: endCx,
-			y: isTargetBelow ? input.endRect.top - endPad : input.endRect.bottom + endPad
-		};
+		const startRimY = input.startIsBox
+			? (isTargetBelow ? input.startRect.bottom + 3.5 : input.startRect.top - 3.5)
+			: (() => {
+				const r = Math.min(input.startRect.width / 2, 5.5);
+				return isTargetBelow ? startCy + r + 3.5 : startCy - r - 3.5;
+			})();
+		const endRimY = input.endIsBox
+			? (isTargetBelow ? input.endRect.top - 3.5 : input.endRect.bottom + 3.5)
+			: (() => {
+				const r = Math.min(input.endRect.width / 2, 5.5);
+				return isTargetBelow ? endCy - r - 3.5 : endCy + r + 3.5;
+			})();
+
+		const startPt: Point = { x: startCx, y: startRimY };
+		const endPt: Point = { x: endCx, y: endRimY };
 
 		const minY = Math.min(startPt.y, endPt.y);
 		const maxY = Math.max(startPt.y, endPt.y);
@@ -424,8 +531,11 @@ export function buildDiagonalArrowPath(input: DiagonalRouteInput): GeneratedArro
 				labelPoint: quadMidpoint(startPt, ctrl, endPt)
 			};
 		}
-		const c1: Point = { x: startPt.x, y: midY };
-		const c2: Point = { x: endPt.x, y: midY };
+		const halfY = Math.max(1, Math.abs(endPt.y - startPt.y) / 2);
+		const spanDx = endPt.x - startPt.x;
+		const pullX = Math.sign(spanDx) * Math.min(Math.abs(spanDx) * 0.22, halfY * 1.6);
+		const c1: Point = { x: startPt.x + pullX, y: midY };
+		const c2: Point = { x: endPt.x - pullX, y: midY };
 		return {
 			d: `M ${fmt(startPt.x)} ${fmt(startPt.y)} C ${fmt(c1.x)} ${fmt(c1.y)}, ${fmt(c2.x)} ${fmt(c2.y)}, ${fmt(endPt.x)} ${fmt(endPt.y)}`,
 			labelPoint: cubicMidpoint(startPt, c1, c2, endPt)

@@ -122,7 +122,7 @@ export class ArrowsViewPlugin {
             this.decorations = decos;
         }
 
-        if (update.docChanged || update.selectionSet || update.viewportChanged || update.geometryChanged) {
+        if (update.docChanged || update.selectionSet || update.viewportChanged || update.geometryChanged || update.heightChanged) {
             // Wait until DOM updates have been committed to redraw arrows
             this.scheduleDraw();
         }
@@ -137,7 +137,7 @@ export class ArrowsViewPlugin {
             this.resizeObserver.disconnect();
             this.resizeObserver = null;
         }
-        this.arrowsManager.removeAllArrows();
+        this.arrowsManager.destroy();
         this.svg.remove();
     }
 
@@ -240,8 +240,9 @@ export class ArrowsViewPlugin {
                             tagName: "span",
                             class: constants.ARROW_BOX_CLASS,
                             attributes: {
-                                style: `border-color: ${effectiveBoxColor};`,
-                                "data-arrow-box-for": String(start.from)
+                                style: `border-color: ${effectiveBoxColor}; --ma-box-color: ${effectiveBoxColor};`,
+                                "data-arrow-box-for": String(start.from),
+                                "data-arrow-id": arrowIdentifierCollection.identifier
                             }
                         }).range(start.to, boxClosing.from);
                         
@@ -265,8 +266,9 @@ export class ArrowsViewPlugin {
                                 tagName: "span",
                                 class: constants.ARROW_BOX_CLASS,
                                 attributes: {
-                                    style: `border-color: ${effectiveBoxColor};`,
-                                    "data-arrow-box-for": String(end.from)
+                                    style: `border-color: ${effectiveBoxColor}; --ma-box-color: ${effectiveBoxColor};`,
+                                    "data-arrow-box-for": String(end.from),
+                                    "data-arrow-id": arrowIdentifierCollection.identifier
                                 }
                             }).range(end.to, boxClosing.from);
                             
@@ -293,6 +295,9 @@ export class ArrowsViewPlugin {
                         const deco = Decoration.mark({
                             tagName: "span",
                             class: constants.ARROW_IDENTIFIER_CLASS,
+                            attributes: {
+                                "data-arrow-id": arrowIdentifier.arrowData.identifier
+                            },
                             arrowIdentifierPosData: arrowIdentifier
                         }).range(arrowIdentifier.from, arrowIdentifier.to);
                         decos.push(deco);
@@ -338,7 +343,8 @@ export class ArrowsViewPlugin {
                         tagName: "span",
                         class: constants.ARROW_IDENTIFIER_CLASS,
                         attributes: {
-                            "data-arrow-pos": String(arrowIdentifier.from)
+                            "data-arrow-pos": String(arrowIdentifier.from),
+                            "data-arrow-id": arrowIdentifier.arrowData.identifier
                         },
                         arrowIdentifierPosData: arrowIdentifier
                     }).range(arrowIdentifier.from, arrowIdentifier.to);
@@ -405,7 +411,11 @@ class PrettifiedCircle extends WidgetType {
     }
 
     eq(other: PrettifiedCircle) {
-        return other.color === this.color && other.pos === this.pos;
+        return (
+            other.color === this.color &&
+            other.pos === this.pos &&
+            other.arrowIdentifierData.identifier === this.arrowIdentifierData.identifier
+        );
     }
 
     toDOM() {
@@ -413,6 +423,7 @@ class PrettifiedCircle extends WidgetType {
         span.style.color = this.color;
         span.className = constants.ARROW_IDENTIFIER_PRETTIFIED_CIRCLE_CLASS;
         span.setAttribute("data-arrow-pos", String(this.pos));
+        span.setAttribute("data-arrow-id", this.arrowIdentifierData.identifier);
 
         span.textContent = "●" // •
         return span;
@@ -454,13 +465,17 @@ class InvisibleCircle extends WidgetType {
     }
 
     eq(other: InvisibleCircle) {
-        return other.pos === this.pos;
+        return (
+            other.pos === this.pos &&
+            other.arrowIdentifierData.identifier === this.arrowIdentifierData.identifier
+        );
     }
 
     toDOM() {
         const span = document.createElement("span");
         span.className = constants.ARROW_IDENTIFIER_PRETTIFIED_CIRCLE_CLASS;
         span.setAttribute("data-arrow-pos", String(this.pos));
+        span.setAttribute("data-arrow-id", this.arrowIdentifierData.identifier);
         span.style.opacity = "0";
         span.style.width = "0";
         span.style.height = "0";
