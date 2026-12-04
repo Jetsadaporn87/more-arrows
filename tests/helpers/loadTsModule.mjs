@@ -31,17 +31,48 @@ if (typeof Array.prototype.contains !== "function") {
 }
 
 const STUB_EXTERNAL_CONTENTS = `
+class StubClass {}
+class StubCompartment {
+	of(ext) { return ext; }
+	reconfigure(ext) { return ext; }
+}
 const stubCallable = function Stub() {};
-module.exports = new Proxy({}, {
-	get(_target, prop) {
-		if (prop === "__esModule") return false;
+const stubFactory = {
+	define: () => ({ of: (v) => v }),
+	fromClass: () => ({ extension: [] })
+};
+const baseExports = {
+	__esModule: false,
+	Plugin: StubClass,
+	PluginSettingTab: StubClass,
+	Modal: StubClass,
+	Notice: StubClass,
+	Setting: StubClass,
+	MarkdownView: StubClass,
+	MarkdownRenderChild: StubClass,
+	Workspace: StubClass,
+	EditorView: StubClass,
+	EditorState: StubClass,
+	WidgetType: StubClass,
+	Decoration: {
+		mark: () => ({}),
+		replace: () => ({}),
+		widget: () => ({}),
+		none: {}
+	},
+	RangeSetBuilder: StubClass,
+	Compartment: StubCompartment,
+	Facet: stubFactory,
+	StateEffect: stubFactory,
+	ViewPlugin: stubFactory,
+	syntaxTree: () => ({ resolveInner: () => ({ name: "" }) }),
+	foldedRanges: () => ({ iter: () => ({ value: null, next() {} }) }),
+	debounce: (fn) => fn
+};
+module.exports = new Proxy(baseExports, {
+	get(target, prop) {
+		if (prop in target) return target[prop];
 		if (typeof prop === "symbol") return undefined;
-		if (prop === "syntaxTree") {
-			return () => ({ resolveInner: () => ({ name: "" }) });
-		}
-		if (prop === "debounce") {
-			return (fn) => fn;
-		}
 		return stubCallable;
 	}
 });

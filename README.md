@@ -6,7 +6,7 @@
 <td><img src="readme-media/logo_arrows.png" alt="MoreArrows" width="140" /></td>
 <td align="left">
 <h1 style="margin:0">MoreArrows</h1>
-<p style="margin:0.25em 0 0"><strong>Flèches dans les notes · Live Preview · Obsidian</strong><br/>Plugin · syntaxe Markdown · leader-line</p>
+<p style="margin:0.25em 0 0"><strong>Flèches dans les notes · Live Preview &amp; Reading View · Obsidian</strong><br/>Plugin · syntaxe Markdown · Native SVG Overlay</p>
 </td>
 </tr>
 </table>
@@ -36,7 +36,7 @@
 
 Plugin pour [Obsidian](https://obsidian.md/) qui permet de dessiner des flèches dans vos notes, comme si vous reliais à la main différentes parties du texte.
 
-**Fonctionne uniquement en mode Aperçu en direct (Live Preview).**
+**MoreArrows V2 fonctionne à la fois en mode Aperçu en direct (Live Preview) et en mode Lecture (Reading View)** (Desktop et Mobile) grâce à un **calque SVG natif scopé par conteneur** — avec routage automatique de marge (**Auto-Track**), **styles de ligne** (`solid`, `dashed`, `dotted`), **étiquettes (labels)**, **Quick Insert & Presets**, **survol/appui pour focaliser (Hover/Tap-to-Focus)** et commandes **Edit/Delete atomiques**.
 
 ---
 
@@ -128,9 +128,11 @@ Pellentesque posuere ex non facilisis bibendum. Integer iaculis dolor dignissim,
 
 ---
 
-### Flèches de marge : position horizontale
+### Flèches de marge : Auto-Track et position horizontale manuelle
 
-Pour les flèches **margin**, réglez la position horizontale avec `|x-pos` où `x-pos` est un entier entre **0** et **30**, par ex. `{ma-flèche|blue|10}`.
+Par défaut, si aucune piste n’est précisée, **Auto-Track** répartit automatiquement les flèches de marge qui se chevauchent dans des voies séparées (`0`–`30`), aussi bien en Live Preview qu’en Reading View.
+
+Pour fixer manuellement la position horizontale d’une flèche **margin**, indiquez un entier entre **0** et **30** avec `|track` ou `|track=<0..30>`, par ex. `{ma-flèche|blue|10}` ou `{ma-flèche|blue|track=0}`.
 
 ```
 Lorem ipsum dolor sit amet, {première|dodgerblue|20} consectetur adipiscing elit. {deuxième|limegreen|10}
@@ -142,6 +144,35 @@ Integer iaculis dolor dignissim, ultrices ligula eu, malesuada metus. {première
 ```
 
 <img width="450" src="./screenshots/adjusting-margin-arrows.png" alt="Position horizontale des flèches de marge" />
+
+---
+
+### Styles de ligne et étiquettes (V2)
+
+- **Styles de ligne** : ajoutez `|style=dashed` ou `|style=dotted` (`solid` par défaut).
+- **Étiquettes (labels)** : ajoutez `|label=Votre texte` (ou `|label:Votre texte`) sur n’importe quel type de flèche.
+- **Orientation de l’étiquette** : ajoutez `|vertical` / `|horizontal` (ou `|orient=vertical` / `|orient=horizontal`) pour surcharger l’orientation par défaut.
+
+```
+Flux principal {flow1|#1e90ff, #60a5fa|straight,box|style=solid|label=24V DC}Relais{/flow1}
+
+Alarme {alarm1|#ef4444|margin|style=dashed|label=Défaut|vertical} ... {alarm1}
+
+Référence {ref1|#a855f7|diagonal|style=dotted|label=Voir note} ... {ref1}
+```
+
+---
+
+### Quick Insert, Presets, Focus et Édition/Suppression atomiques (V2)
+
+Disponibles via la palette de commandes (`Cmd/Ctrl + P`) et épinglables dans la barre mobile d’Obsidian :
+
+- **Insert arrow (Quick Insert)** — fenêtre rapide avec IDs automatiques (`a1`, `a2`, …), palette de couleurs, styles de ligne, étiquettes et **Presets** en un clic (gérables dans les paramètres ; une liste de presets vidée volontairement reste vide après rechargement, et *Reset Default Presets* restaure les valeurs par défaut).
+- **Insert matching arrow end** — insère la balise de fin `{id}` (ou `{id|box}...{/id}`) correspondant au dernier début ouvert.
+- **Wrap selection as arrow box** — ouvre Quick Insert directement en mode `box`.
+- **Edit arrow (Update start & ends)** — modifie les options, le mode `box` ou renomme un identifiant sur le début, toutes les fins et les balises `{/id}` en **une seule transaction atomique** (`Cmd/Ctrl + Z` annule tout en une fois ; utilise `cm.dispatch` de CodeMirror 6 et échoue proprement avec un avis sans modification partielle si `cm.dispatch` n’est pas disponible).
+- **Delete arrow (Remove start & ends)** — supprime toutes les balises d’une flèche en **une seule étape Undo/Redo** tout en conservant intact le texte à l’intérieur des box (échoue proprement avec un avis si `cm.dispatch` de CodeMirror 6 n’est pas disponible).
+- **Hover / Tap-to-Focus** — le survol (bureau) ou l’appui (mobile) sur une flèche, son étiquette, son point ou sa box met cette paire en évidence et atténue les autres sans bloquer la sélection de texte.
 
 ---
 
@@ -196,32 +227,40 @@ Un clic sur un ● fait défiler l’éditeur vers l’**identifiant suivant** c
 
 ## 📘 Syntaxe complète
 
-**Début de flèche** — `{identifiant|couleur|opacité|type|position-x|pointe}` où :
+**Début de flèche** — prend en charge à la fois les options **clé=valeur** (`key=value`, recommandées en V2) et **positionnelles** (compatibles V1) dans `{identifiant|...}` :
 
-| Champ | Description |
-|--------|-------------|
-| `identifiant` | Chaîne unique pour lier début et fin(s). |
-| `couleur` | Couleur CSS (`red`, `#ff0000`, etc.). Pour les box : deux couleurs séparées par une virgule : **flèche**, puis **bordure** (ex. `#1e90ff, #ffffff`). |
-| `opacité` (optionnel) | Nombre entre 0 et 1 (ex. `0.6`). Défaut : 1. |
-| `type` (optionnel) | `diagonal`, `margin`, ou `straight`. Peut être combiné avec `box` : `straight,box`, `diagonal,box`, ou `box` seul pour une flèche de marge avec box. Défaut : `margin`. |
-| `position-x` (optionnel) | Entier 0–30 pour la position horizontale des flèches **margin**. Défaut : 0. |
-| `pointe` (optionnel) | `no-arrow` ou `arrow` au **début** pour ajouter une pointe au départ. Défaut : `no-arrow`. |
+| Champ / Clé | Formes positionnelles ou `clé=valeur` | Description |
+| :--- | :--- | :--- |
+| `identifiant` | Premier segment | Chaîne unique liant le début et la/les fin(s). |
+| `color` | `color=<css[,boxCss]>` ou couleur(s) positionnelle(s) | Couleur CSS (`red`, `#1e90ff`, couleur personnalisée). Pour les box : deux couleurs séparées par une virgule : **flèche**, puis **bordure** (ex. `#1e90ff, #60a5fa`). |
+| `type` | `type=<margin\|diagonal\|straight[,box]\|box>` ou mot-clé | Géométrie de la flèche et mode `box` optionnel. Défaut : `margin`. |
+| `track` | `track=<0..30>` ou entier `0`–`30` | Fixe manuellement la voie d’une flèche **margin**. Si omis, **Auto-Track** alloue une voie automatiquement. |
+| `opacity` | `opacity=<0..1>` ou décimal `(0, 1)` | Opacité entre 0 et 1 (ex. `0.6`). Défaut : `1`. |
+| `head` | `head=arrow\|no-arrow` ou `arrow` / `no-arrow` | Pointe au **début** de la flèche. Défaut : `no-arrow`. |
+| `style` | `style=solid\|dashed\|dotted` | Motif du trait SVG. Défaut : `solid`. |
+| `label` | `label=<texte>` ou `label:<texte>` | Étiquette affichée le long de la flèche. |
+| `orient` | `orient=vertical\|horizontal` ou `vertical` / `horizontal` | Orientation du texte de l’étiquette. |
+
+> Les options `clé=valeur` inconnues sont ignorées en toute sécurité au lieu d’être interprétées comme des couleurs CSS. Les balises situées dans les blocs de code (`` ``` `` / `~~~`), le code en ligne (`` ` ``) et les blocs/expressions mathématiques (`$...$`, `$$...$$`) sont automatiquement ignorées.
 
 **Fin de flèche** :
 
-- `{identifiant}` — fin classique.
+- `{identifiant}` — fin classique (avec pointe).
 - `{identifiant|no-arrow}` — sans pointe à l’arrivée.
 - `{identifiant|box}` — fin qui ouvre une **box** ; le texte jusqu’à `{/identifiant}` est encadré.
+- `{identifiant|box|#couleur}` / `{identifiant|box|no-arrow}` / `{identifiant|box|no-arrow|#couleur}` — fin en mode `box` avec couleur de bordure personnalisée et/ou `no-arrow`.
 
 **Fermeture de box** : `{/identifiant}` — ferme l’encadré ouvert par un début ou une fin en mode `box`.
 
-Une flèche est tracée du (ou des) début(s) vers **toutes** les fins portant le même identifiant.
+Une flèche est tracée du début vers **toutes** les fins portant le même identifiant.
 
 ---
 
 ## ⚠️ Limitations
 
-- Uniquement **Aperçu en direct** (pas en mode source seul de la même façon).
+- Le **mode Source** affiche la syntaxe Markdown brute `{...}` sans tracer de flèches SVG ; passez en **Live Preview** ou **Reading View** pour afficher le rendu.
+- Les commandes multi-balises **Edit arrow** et **Delete arrow** requièrent une transaction CodeMirror 6 unique (`cm.dispatch`) et refusent toute écriture partielle dans un éditeur non pris en charge.
+- Les flèches relient des ancres au sein d’une même note (les connexions inter-notes sont prévues en V3 Phase 5).
 
 ---
 
@@ -253,7 +292,7 @@ Ce dépôt est maintenu par [l'Atelier](https://atelier.atechnologie.fr/) et s�
 
 ## 🙏 Remerciements
 
-Le projet utilise la bibliothèque [leader-line](https://anseki.github.io/leader-line/) pour le rendu des flèches.
+MoreArrows V2 effectue le rendu des flèches via un **calque SVG natif scopé par conteneur** (remplaçant la bibliothèque `leader-line` utilisée à l’origine dans le plugin [Arrows](https://github.com/artisticat1/arrows)).
 
 ---
 
@@ -264,6 +303,10 @@ Le projet utilise la bibliothèque [leader-line](https://anseki.github.io/leader
 | 🌐 **l'Atelier** | [atelier.atechnologie.fr](https://atelier.atechnologie.fr/) |
 | 📦 **Dépôt** | [github.com/Atelier-Recherche/more-arrows](https://github.com/Atelier-Recherche/more-arrows) |
 | 🔌 **Obsidian** | [obsidian.md](https://obsidian.md/) |
+| 📐 **Conception technique V2** | [docs/technical-design-v2.md](docs/technical-design-v2.md) |
+| 🧭 **Conception technique V3** | [docs/technical-design-v3.md](docs/technical-design-v3.md) |
+| 🔗 **Contrat d’identité des ancres** | [docs/anchor-identity-contract.md](docs/anchor-identity-contract.md) |
+| 🛠️ **Guide Build & Deploy** | [docs/build-and-deploy.md](docs/build-and-deploy.md) |
 
 ---
 

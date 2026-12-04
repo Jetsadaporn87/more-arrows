@@ -12,6 +12,7 @@ import {
 	buildMarginArrowPath,
 	buildStraightArrowPath
 } from "./svgPathGenerator";
+import { scanDocumentArrowTokens, scanPlainTextArrowTokens } from "./arrowDocumentOps";
 import {
 	ArrowIdentifierData,
 	ArrowLineStyle,
@@ -24,7 +25,6 @@ import {
 } from "./utils";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
-const ARROW_SOURCE_REGEX = /{([^{}]+)}/g;
 const EXCLUDED_ANCESTOR_SELECTOR = [
 	"code",
 	"pre",
@@ -76,6 +76,9 @@ export interface RvHostOrigin {
 
 export interface ReadingViewDebugSnapshot {
 	connected: boolean;
+	documentId: string | null;
+	renderGeneration: number;
+	awaitingFreshDom: boolean;
 	hostClass: string;
 	origin: RvHostOrigin | null;
 	domAnchors: number;
@@ -83,6 +86,105 @@ export interface ReadingViewDebugSnapshot {
 	docMetaArrows: number;
 	specs: number;
 	focusedArrow: string | null;
+}
+
+export interface ReadingViewDocumentContext {
+	documentId: string | null;
+	docText: string | null;
+}
+
+export class ReadingViewDocumentState {
+	documentId: string | null = null;
+	generation = 0;
+	anchorCache: Map<string, CachedArrowAnchor> = new Map();
+	docArrowMeta: Map<string, DocArrowMeta> = new Map();
+	docMetaDirty = true;
+	docMetaResolved = false;
+	lastDocText: string | null = null;
+	awaitingFreshDom = false;
+
+	/**
+	 * Synchronizes document ownership. Returns `true` when the bound document identity
+	 * changed and cached/rendered state must be reset.
+	 */
+	syncDocument(nextDocumentId: string | null, hasFreshDom = false): boolean {
+		const hadPreviousDoc = this.documentId !== null;
+		if (nextDocumentId === this.documentId) {
+			if (hasFreshDom) {
+				this.awaitingFreshDom = false;
+			}
+			return false;
+		}
+
+		this.generation += 1;
+		this.documentId = nextDocumentId;
+		this.anchorCache.clear();
+		this.docArrowMeta.clear();
+		this.docMetaDirty = true;
+		this.docMetaResolved = false;
+		this.lastDocText = null;
+		this.awaitingFreshDom = hadPreviousDoc && !hasFreshDom;
+		return true;
+	}
+
+	markDomUpdated(): void {
+		this.awaitingFreshDom = false;
+	}
+
+	clearCacheForSameDocument(): void {
+		this.anchorCache.clear();
+		this.docMetaDirty = true;
+	}
+
+	isAsyncCallbackValid(expectedGeneration: number, expectedDocumentId: string | null): boolean {
+		return expectedGeneration === this.generation && expectedDocumentId === this.documentId;
+	}
+
+	updateDocMeta(docText: string | null | undefined): void {
+		if (typeof docText !== "string") return;
+		if (!this.docMetaDirty && this.docMetaResolved && docText === this.lastDocText) {
+			return;
+		}
+
+		this.docArrowMeta = parseDocArrowMeta(docText);
+		this.lastDocText = docText;
+		this.docMetaDirty = false;
+		this.docMetaResolved = true;
+
+		for (const cachedId of Array.from(this.anchorCache.keys())) {
+			if (!this.docArrowMeta.has(cachedId)) {
+				this.anchorCache.delete(cachedId);
+			}
+		}
+	}
+
+	getRenderableArrowIds(domIds: Iterable<string>): string[] {
+		if (this.awaitingFreshDom) {
+			return [];
+		}
+
+		const candidates = new Set<string>();
+		for (const id of domIds) {
+			candidates.add(id);
+		}
+		for (const id of this.anchorCache.keys()) {
+			candidates.add(id);
+		}
+
+		if (!this.docMetaResolved) {
+			return Array.from(candidates);
+		}
+
+		const validIds: string[] = [];
+		for (const id of candidates) {
+			if (this.docArrowMeta.has(id)) {
+				validIds.push(id);
+			} else {
+				this.anchorCache.delete(id);
+			}
+		}
+		return validIds;
+	}
 }
 
 interface CachedEndAnchor {
@@ -124,21 +226,15 @@ interface PendingRvMarginDraw {
 	labelOrientation: LabelOrientation;
 }
 
-function parseDocArrowMeta(docText: string): Map<string, DocArrowMeta> {
-	const cleaned = docText
-		.replace(/```[\s\S]*?```/g, "")
-		.replace(/`[^`\n]*`/g, "");
+export function parseDocArrowMeta(docText: string): Map<string, DocArrowMeta> {
+	const tokens = scanDocumentArrowTokens(docText);
 	const temp = new Map<
 		string,
 		{ start?: ArrowIdentifierData; startIdx?: number; ends: ArrowIdentifierData[]; firstEndIdx?: number }
 	>();
 
-	ARROW_SOURCE_REGEX.lastIndex = 0;
-	let match: RegExpExecArray | null;
-	while ((match = ARROW_SOURCE_REGEX.exec(cleaned)) !== null) {
-		const rawSource = match[1];
-		if (!rawSource.trim()) continue;
-		const data = arrowSourceToArrowIdentifierData(rawSource);
+	for (const token of tokens) {
+		const { data, from } = token;
 		if (!data.identifier || data.isBoxClosing) continue;
 
 		let entry = temp.get(data.identifier);
@@ -149,14 +245,17 @@ function parseDocArrowMeta(docText: string): Map<string, DocArrowMeta> {
 
 		if (data.isStart) {
 			if (entry.start && data.isBox) {
-				if (entry.firstEndIdx === undefined) entry.firstEndIdx = match.index;
+				if (entry.firstEndIdx === undefined) entry.firstEndIdx = from;
 				entry.ends.push(data);
-			} else {
+			} else if (!entry.start) {
 				entry.start = data;
-				entry.startIdx = match.index;
+				entry.startIdx = from;
+			} else {
+				if (entry.firstEndIdx === undefined) entry.firstEndIdx = from;
+				entry.ends.push(data);
 			}
 		} else {
-			if (entry.firstEndIdx === undefined) entry.firstEndIdx = match.index;
+			if (entry.firstEndIdx === undefined) entry.firstEndIdx = from;
 			entry.ends.push(data);
 		}
 	}
@@ -184,14 +283,12 @@ class ReadingViewInstance {
 	private renderer: SvgOverlayRenderer;
 	private getSettings: () => ArrowsPluginSettings;
 	private onNodesAdded?: (root: HTMLElement) => void;
-	private getDocText?: () => string | null;
+	private getDocumentContext?: () => ReadingViewDocumentContext;
 	private resizeObserver: ResizeObserver | null = null;
 	private mutationObserver: MutationObserver | null = null;
 	private rafId: number | null = null;
 	private isRendering = false;
-	private anchorCache: Map<string, CachedArrowAnchor> = new Map();
-	private docArrowMeta: Map<string, DocArrowMeta> = new Map();
-	private docMetaDirty = true;
+	private docState: ReadingViewDocumentState = new ReadingViewDocumentState();
 	private lastPreviewWidth = 0;
 	private lastHostWidth = 0;
 	private lastOrigin: RvHostOrigin | null = null;
@@ -207,6 +304,8 @@ class ReadingViewInstance {
 		) {
 			return;
 		}
+		const expectedGeneration = this.docState.generation;
+		const expectedDocId = this.docState.documentId;
 		this.clearCache();
 		this.scheduleRender();
 		if (this.collapseTimerId !== null) {
@@ -214,6 +313,9 @@ class ReadingViewInstance {
 		}
 		this.collapseTimerId = window.setTimeout(() => {
 			this.collapseTimerId = null;
+			if (!this.docState.isAsyncCallbackValid(expectedGeneration, expectedDocId)) {
+				return;
+			}
 			this.clearCache();
 			this.scheduleRender();
 		}, 60);
@@ -223,12 +325,17 @@ class ReadingViewInstance {
 		previewView: HTMLElement,
 		getSettings: () => ArrowsPluginSettings,
 		onNodesAdded?: (root: HTMLElement) => void,
-		getDocText?: () => string | null
+		getDocumentContext?: () => ReadingViewDocumentContext
 	) {
 		this.previewView = previewView;
 		this.getSettings = getSettings;
 		this.onNodesAdded = onNodesAdded;
-		this.getDocText = getDocText;
+		this.getDocumentContext = getDocumentContext;
+
+		const initialContext = getDocumentContext?.();
+		if (initialContext) {
+			this.docState.syncDocument(initialContext.documentId, true);
+		}
 
 		const sizer = previewView.querySelector(".markdown-preview-sizer");
 		this.svgHost = sizer instanceof HTMLElement ? sizer : previewView;
@@ -244,16 +351,49 @@ class ReadingViewInstance {
 		this.setupObservers();
 	}
 
-	setGetDocText(getDocText?: () => string | null) {
-		if (getDocText && !this.getDocText) {
-			this.getDocText = getDocText;
-			this.docMetaDirty = true;
-		}
+	setDocumentContextProvider(getDocumentContext?: () => ReadingViewDocumentContext) {
+		if (!getDocumentContext) return;
+		this.getDocumentContext = getDocumentContext;
+		const ctx = getDocumentContext();
+		this.syncDocumentIdentity(ctx.documentId);
+	}
+
+	getBoundDocumentId(): string | null {
+		return this.docState.documentId;
+	}
+
+	getRenderGeneration(): number {
+		return this.docState.generation;
+	}
+
+	syncDocumentIdentity(nextDocumentId: string | null, hasFreshDom = false): boolean {
+		const changed = this.docState.syncDocument(nextDocumentId, hasFreshDom);
+		if (!changed) return false;
+
+		this.cancelPendingRenderTimers();
+		this.renderer.removeAllArrows();
+		this.lastSpecsCount = 0;
+		this.lastDomAnchorCount = 0;
+		return true;
+	}
+
+	markDomUpdated() {
+		this.docState.markDomUpdated();
 	}
 
 	clearCache() {
-		this.anchorCache.clear();
-		this.docMetaDirty = true;
+		this.docState.clearCacheForSameDocument();
+	}
+
+	private cancelPendingRenderTimers() {
+		if (this.rafId !== null) {
+			cancelAnimationFrame(this.rafId);
+			this.rafId = null;
+		}
+		if (this.collapseTimerId !== null) {
+			window.clearTimeout(this.collapseTimerId);
+			this.collapseTimerId = null;
+		}
 	}
 
 	isConnected(): boolean {
@@ -263,35 +403,39 @@ class ReadingViewInstance {
 	getDebugSnapshot(): ReadingViewDebugSnapshot {
 		return {
 			connected: this.isConnected(),
+			documentId: this.docState.documentId,
+			renderGeneration: this.docState.generation,
+			awaitingFreshDom: this.docState.awaitingFreshDom,
 			hostClass: this.svgHost.className,
 			origin: this.lastOrigin,
 			domAnchors: this.lastDomAnchorCount,
-			cachedArrows: this.anchorCache.size,
-			docMetaArrows: this.docArrowMeta.size,
+			cachedArrows: this.docState.anchorCache.size,
+			docMetaArrows: this.docState.docArrowMeta.size,
 			specs: this.lastSpecsCount,
 			focusedArrow: this.renderer.getFocusedArrow()
 		};
 	}
 
-	scheduleRender() {
+	scheduleRender(expectedGeneration?: number, expectedDocId?: string | null) {
+		const targetGeneration = expectedGeneration ?? this.docState.generation;
+		const targetDocId = expectedDocId !== undefined ? expectedDocId : this.docState.documentId;
+		if (!this.docState.isAsyncCallbackValid(targetGeneration, targetDocId)) {
+			return;
+		}
 		if (this.rafId !== null) {
 			cancelAnimationFrame(this.rafId);
 		}
 		this.rafId = requestAnimationFrame(() => {
 			this.rafId = null;
-			this.render();
+			if (!this.docState.isAsyncCallbackValid(targetGeneration, targetDocId)) {
+				return;
+			}
+			this.render(targetGeneration, targetDocId);
 		});
 	}
 
 	destroy() {
-		if (this.rafId !== null) {
-			cancelAnimationFrame(this.rafId);
-			this.rafId = null;
-		}
-		if (this.collapseTimerId !== null) {
-			window.clearTimeout(this.collapseTimerId);
-			this.collapseTimerId = null;
-		}
+		this.cancelPendingRenderTimers();
 		this.previewView.removeEventListener("click", this.handleCollapseClick, true);
 		if (this.resizeObserver) {
 			this.resizeObserver.disconnect();
@@ -301,8 +445,8 @@ class ReadingViewInstance {
 			this.mutationObserver.disconnect();
 			this.mutationObserver = null;
 		}
-		this.anchorCache.clear();
-		this.docArrowMeta.clear();
+		this.docState.anchorCache.clear();
+		this.docState.docArrowMeta.clear();
 		this.renderer.destroy();
 		this.svg.remove();
 	}
@@ -362,7 +506,7 @@ class ReadingViewInstance {
 				if (!widthChanged) return;
 
 				if (this.lastPreviewWidth > 0) {
-					this.anchorCache.clear();
+					this.docState.anchorCache.clear();
 				}
 				this.lastPreviewWidth = previewWidth;
 				this.lastHostWidth = hostWidth;
@@ -436,10 +580,11 @@ class ReadingViewInstance {
 				}
 
 				if (collapseChanged) {
-					this.anchorCache.clear();
+					this.docState.anchorCache.clear();
 				}
 
 				if (relevant) {
+					this.docState.markDomUpdated();
 					this.mutationObserver?.takeRecords();
 					this.scheduleRender();
 				}
@@ -449,8 +594,22 @@ class ReadingViewInstance {
 		this.observeHost();
 	}
 
-	private render() {
+	private render(expectedGeneration?: number, expectedDocId?: string | null) {
 		if (this.isRendering || !this.isConnected()) return;
+		if (
+			expectedGeneration !== undefined &&
+			expectedDocId !== undefined &&
+			!this.docState.isAsyncCallbackValid(expectedGeneration, expectedDocId)
+		) {
+			return;
+		}
+
+		const liveContext = this.getDocumentContext?.();
+		if (liveContext && this.syncDocumentIdentity(liveContext.documentId)) {
+			// Document identity changed; state and SVG were just reset. Wait for fresh DOM/next render.
+			return;
+		}
+
 		this.isRendering = true;
 
 		try {
@@ -465,17 +624,24 @@ class ReadingViewInstance {
 				(Math.abs(previewWidth - this.lastPreviewWidth) > 1 ||
 					Math.abs(hostWidth - this.lastHostWidth) > 1)
 			) {
-				this.anchorCache.clear();
+				this.docState.anchorCache.clear();
 			}
 			this.lastPreviewWidth = previewWidth;
 			this.lastHostWidth = hostWidth;
 
-			if (this.docMetaDirty) {
-				const docText = this.getDocText?.();
-				if (typeof docText === "string") {
-					this.docArrowMeta = parseDocArrowMeta(docText);
-					this.docMetaDirty = false;
-				}
+			if (liveContext) {
+				this.docState.updateDocMeta(liveContext.docText);
+			}
+
+			if (
+				this.docState.awaitingFreshDom ||
+				(this.docState.docMetaResolved && this.docState.docArrowMeta.size === 0)
+			) {
+				this.docState.anchorCache.clear();
+				this.renderer.removeAllArrows();
+				this.lastSpecsCount = 0;
+				this.lastDomAnchorCount = 0;
+				return;
 			}
 
 			const settings = this.getSettings();
@@ -493,12 +659,12 @@ class ReadingViewInstance {
 			for (const col of collections) {
 				domMap.set(col.identifier, col);
 			}
-			const allIds = new Set<string>([...domMap.keys(), ...this.anchorCache.keys()]);
+			const allIds = this.docState.getRenderableArrowIds(domMap.keys());
 
 			for (const id of allIds) {
 				const domCol = domMap.get(id);
-				let cached = this.anchorCache.get(id);
-				const docMeta = this.docArrowMeta.get(id);
+				let cached = this.docState.anchorCache.get(id);
+				const docMeta = this.docState.docArrowMeta.get(id);
 
 				let liveStartRect: Rect | null = null;
 				let liveStartBlockLeft: number | null = null;
@@ -529,7 +695,7 @@ class ReadingViewInstance {
 				const allDomEndsHidden = hasAnyDomEnd && liveEnds.length === 0;
 
 				if (startInDomButHidden || allDomEndsHidden) {
-					this.anchorCache.delete(id);
+					this.docState.anchorCache.delete(id);
 					continue;
 				}
 
@@ -539,7 +705,7 @@ class ReadingViewInstance {
 					const staleEnds =
 						cached.ends.length > 0 && cached.ends.every((e) => e.rect.top > hostHeight + 20);
 					if (staleStart || staleEnds) {
-						this.anchorCache.delete(id);
+						this.docState.anchorCache.delete(id);
 						continue;
 					}
 				}
@@ -547,7 +713,7 @@ class ReadingViewInstance {
 				if (liveStartRect || liveEnds.length > 0) {
 					if (!cached) {
 						cached = { ends: [] };
-						this.anchorCache.set(id, cached);
+						this.docState.anchorCache.set(id, cached);
 					}
 					if (domCol?.start && liveStartRect) {
 						cached.startArrowData = domCol.start.arrowData;
@@ -598,7 +764,7 @@ class ReadingViewInstance {
 					if (domCol) {
 						this.applyUnresolvedState(domCol);
 					}
-					this.anchorCache.delete(id);
+					this.docState.anchorCache.delete(id);
 					continue;
 				}
 
@@ -1046,10 +1212,10 @@ class ReadingViewInstance {
 			if (arrowData.isBoxClosing) {
 				grouped[id].closings.push(item);
 			} else if (arrowData.isStart) {
-				if (grouped[id].start && arrowData.isBox) {
-					grouped[id].ends.push(item);
-				} else {
+				if (!grouped[id].start) {
 					grouped[id].start = item;
+				} else {
+					grouped[id].ends.push(item);
 				}
 			} else {
 				grouped[id].ends.push(item);
@@ -1270,7 +1436,7 @@ export class ReadingViewArrowsManager {
 		}
 		this.refreshRafId = requestAnimationFrame(() => {
 			this.refreshRafId = null;
-			this.refreshAll();
+			this.refreshAll(false);
 		});
 
 		if (this.refreshTimeoutId !== null) {
@@ -1278,43 +1444,11 @@ export class ReadingViewArrowsManager {
 		}
 		this.refreshTimeoutId = window.setTimeout(() => {
 			this.refreshTimeoutId = null;
-			this.refreshAll();
+			this.refreshAll(true);
 		}, 120);
 	}
 
-	invalidateCaches() {
-		this.instances.forEach((instance) => instance.clearCache());
-	}
-
-	getDebugSnapshots(): ReadingViewDebugSnapshot[] {
-		this.pruneDisconnected();
-		return Array.from(this.instances.values()).map((instance) => instance.getDebugSnapshot());
-	}
-
-	postProcess(el: HTMLElement, ctx: MarkdownPostProcessorContext) {
-		const hasTokens = this.tokenizeAndWrap(el);
-		if (!hasTokens) return;
-
-		const previewView = el.closest(".markdown-preview-view");
-		if (previewView instanceof HTMLElement) {
-			this.ensureInstance(previewView).scheduleRender();
-			return;
-		}
-
-		this.scheduleRefreshAll();
-		ctx.addChild(
-			new ArrowPreviewRenderChild(el, () => {
-				const pv = el.closest(".markdown-preview-view");
-				if (pv instanceof HTMLElement) {
-					this.ensureInstance(pv).scheduleRender();
-				} else {
-					this.scheduleRefreshAll();
-				}
-			})
-		);
-	}
-
-	refreshAll() {
+	handleFileOpen() {
 		this.pruneDisconnected();
 
 		this.workspace.iterateAllLeaves((leaf) => {
@@ -1323,14 +1457,115 @@ export class ReadingViewArrowsManager {
 			const previewView = view.containerEl.querySelector(".markdown-preview-view");
 			if (!(previewView instanceof HTMLElement)) return;
 
+			const existing = this.instances.get(previewView);
+			const nextDocId = view.file?.path ?? null;
+			const getDocCtx = (): ReadingViewDocumentContext => ({
+				documentId: view.file?.path ?? null,
+				docText: view.getViewData()
+			});
+
+			if (existing && existing.isConnected()) {
+				existing.setDocumentContextProvider(getDocCtx);
+				existing.syncDocumentIdentity(nextDocId, false);
+			}
+		});
+
+		this.scheduleRefreshAll();
+	}
+
+	invalidateCaches(filePath?: string) {
+		this.instances.forEach((instance) => {
+			if (filePath === undefined || instance.getBoundDocumentId() === null || instance.getBoundDocumentId() === filePath) {
+				instance.clearCache();
+			}
+		});
+	}
+
+	getDebugSnapshots(): ReadingViewDebugSnapshot[] {
+		this.pruneDisconnected();
+		return Array.from(this.instances.values()).map((instance) => instance.getDebugSnapshot());
+	}
+
+	postProcess(el: HTMLElement, ctx: MarkdownPostProcessorContext) {
+		const sourcePath = ctx?.sourcePath || null;
+		const previewView = el.closest(".markdown-preview-view");
+		if (previewView instanceof HTMLElement && sourcePath) {
+			const existing = this.instances.get(previewView);
+			if (existing && existing.isConnected()) {
+				existing.syncDocumentIdentity(sourcePath, true);
+			}
+		}
+
+		const hasTokens = this.tokenizeAndWrap(el);
+		if (!hasTokens) return;
+
+		if (previewView instanceof HTMLElement) {
+			const instance = this.ensureInstance(previewView);
+			if (sourcePath) {
+				instance.syncDocumentIdentity(sourcePath, true);
+			}
+			instance.scheduleRender();
+			return;
+		}
+
+		this.scheduleRefreshAll();
+		ctx.addChild(
+			new ArrowPreviewRenderChild(el, () => {
+				const pv = el.closest(".markdown-preview-view");
+				if (pv instanceof HTMLElement) {
+					const existing = this.instances.get(pv);
+					if (
+						existing &&
+						sourcePath &&
+						existing.getBoundDocumentId() !== null &&
+						existing.getBoundDocumentId() !== sourcePath
+					) {
+						// Stale render child from a previous document in a reused preview leaf
+						return;
+					}
+					const instance = this.ensureInstance(pv);
+					if (sourcePath) {
+						instance.syncDocumentIdentity(sourcePath, true);
+					}
+					instance.scheduleRender();
+				} else {
+					this.scheduleRefreshAll();
+				}
+			})
+		);
+	}
+
+	refreshAll(allowCachedDomRelease = false) {
+		this.pruneDisconnected();
+
+		this.workspace.iterateAllLeaves((leaf) => {
+			if (!(leaf.view instanceof MarkdownView)) return;
+			const view = leaf.view;
+			const previewView = view.containerEl.querySelector(".markdown-preview-view");
+			if (!(previewView instanceof HTMLElement)) return;
+
+			const getDocCtx = (): ReadingViewDocumentContext => ({
+				documentId: view.file?.path ?? null,
+				docText: view.getViewData()
+			});
+
+			const instance = this.ensureInstance(previewView, getDocCtx);
+			instance.syncDocumentIdentity(view.file?.path ?? null, allowCachedDomRelease);
+			if (allowCachedDomRelease) {
+				instance.markDomUpdated();
+			}
+
 			const scanRoot =
 				(previewView.querySelector(".markdown-preview-sizer") as HTMLElement | null) ?? previewView;
 			this.tokenizeAndWrap(scanRoot);
 
-			this.ensureInstance(previewView, () => view.getViewData()).scheduleRender();
+			instance.scheduleRender();
 		});
 
 		this.instances.forEach((instance) => {
+			if (allowCachedDomRelease) {
+				instance.markDomUpdated();
+			}
 			instance.scheduleRender();
 		});
 	}
@@ -1350,12 +1585,12 @@ export class ReadingViewArrowsManager {
 
 	private ensureInstance(
 		previewView: HTMLElement,
-		getDocText?: () => string | null
+		getDocumentContext?: () => ReadingViewDocumentContext
 	): ReadingViewInstance {
 		this.pruneDisconnected();
 		const existing = this.instances.get(previewView);
 		if (existing && existing.isConnected()) {
-			existing.setGetDocText(getDocText);
+			existing.setDocumentContextProvider(getDocumentContext);
 			return existing;
 		}
 		if (existing) {
@@ -1366,7 +1601,7 @@ export class ReadingViewArrowsManager {
 			previewView,
 			this.getSettings,
 			(node) => this.tokenizeAndWrap(node),
-			getDocText
+			getDocumentContext
 		);
 		this.instances.set(previewView, created);
 		return created;
@@ -1429,40 +1664,32 @@ export class ReadingViewArrowsManager {
 		let foundAny = false;
 		for (const textNode of textNodes) {
 			const text = textNode.nodeValue || "";
-			ARROW_SOURCE_REGEX.lastIndex = 0;
-			let match: RegExpExecArray | null;
+			const tokens = scanPlainTextArrowTokens(text);
+			if (tokens.length === 0) continue;
+
 			let lastIndex = 0;
 			const fragment = document.createDocumentFragment();
-			let matchedThisNode = false;
+			foundAny = true;
 
-			while ((match = ARROW_SOURCE_REGEX.exec(text)) !== null) {
-				const raw = match[0];
-				const source = match[1];
-				if (!source.trim()) continue;
-
-				matchedThisNode = true;
-				foundAny = true;
-
-				if (match.index > lastIndex) {
-					fragment.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
+			for (const token of tokens) {
+				if (token.from > lastIndex) {
+					fragment.appendChild(document.createTextNode(text.slice(lastIndex, token.from)));
 				}
 
 				const span = document.createElement("span");
 				span.className = constants.RV_TOKEN_CLASS;
-				span.dataset.maSource = source;
-				span.dataset.maRaw = raw;
-				span.textContent = raw;
+				span.dataset.maSource = token.raw.slice(1, -1);
+				span.dataset.maRaw = token.raw;
+				span.textContent = token.raw;
 				fragment.appendChild(span);
 
-				lastIndex = match.index + raw.length;
+				lastIndex = token.to;
 			}
 
-			if (matchedThisNode) {
-				if (lastIndex < text.length) {
-					fragment.appendChild(document.createTextNode(text.slice(lastIndex)));
-				}
-				textNode.parentNode?.replaceChild(fragment, textNode);
+			if (lastIndex < text.length) {
+				fragment.appendChild(document.createTextNode(text.slice(lastIndex)));
 			}
+			textNode.parentNode?.replaceChild(fragment, textNode);
 		}
 
 		return foundAny;

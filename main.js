@@ -66,6 +66,75 @@ var DEFAULT_SETTINGS = {
   marginLabelOrientation: "vertical",
   presets: DEFAULT_PRESETS.map((p) => ({ ...p }))
 };
+var VALID_LINE_STYLES = /* @__PURE__ */ new Set(["solid", "dashed", "dotted"]);
+var VALID_ARROW_TYPES = /* @__PURE__ */ new Set([
+  "margin",
+  "diagonal",
+  "straight",
+  "box",
+  "margin,box",
+  "diagonal,box",
+  "straight,box"
+]);
+function isPlainRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function normalizePreset(raw) {
+  if (!isPlainRecord(raw))
+    return null;
+  if (typeof raw.id !== "string" || !raw.id.trim())
+    return null;
+  if (typeof raw.name !== "string" || !raw.name.trim())
+    return null;
+  if (typeof raw.color !== "string" || !raw.color.trim())
+    return null;
+  if (typeof raw.arrowType !== "string" || !raw.arrowType.trim())
+    return null;
+  const arrowType = raw.arrowType.split(",").map((part) => part.trim().toLowerCase()).filter(Boolean).join(",");
+  if (!VALID_ARROW_TYPES.has(arrowType))
+    return null;
+  const rawLineStyle = typeof raw.lineStyle === "string" ? raw.lineStyle.trim().toLowerCase() : "solid";
+  const lineStyle = VALID_LINE_STYLES.has(rawLineStyle) ? rawLineStyle : "solid";
+  const arrowhead = raw.arrowhead === "double" ? "double" : "default";
+  const normalized = {
+    id: raw.id.trim(),
+    name: raw.name.trim(),
+    color: raw.color.trim(),
+    arrowType,
+    lineStyle,
+    arrowhead
+  };
+  if (typeof raw.boxColor === "string" && raw.boxColor.trim()) {
+    normalized.boxColor = raw.boxColor.trim();
+  }
+  if (raw.labelOrientation === "horizontal" || raw.labelOrientation === "vertical") {
+    normalized.labelOrientation = raw.labelOrientation;
+  }
+  return normalized;
+}
+function migratePresets(rawPresets) {
+  if (!Array.isArray(rawPresets)) {
+    return DEFAULT_PRESETS.map((p) => ({ ...p }));
+  }
+  if (rawPresets.length === 0) {
+    return [];
+  }
+  const normalized = [];
+  for (const entry of rawPresets) {
+    const preset = normalizePreset(entry);
+    if (!preset) {
+      return DEFAULT_PRESETS.map((p) => ({ ...p }));
+    }
+    normalized.push(preset);
+  }
+  return normalized;
+}
+function normalizeLoadedSettings(loadedData) {
+  const raw = isPlainRecord(loadedData) ? loadedData : {};
+  return Object.assign({}, DEFAULT_SETTINGS, raw, {
+    presets: migratePresets(raw.presets)
+  });
+}
 var ArrowsSettingTab = class extends import_obsidian.PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
@@ -251,102 +320,8 @@ var ArrowsSettingTab = class extends import_obsidian.PluginSettingTab {
 };
 
 // src/arrowsViewPlugin.ts
-var import_state3 = require("@codemirror/state");
+var import_state2 = require("@codemirror/state");
 var import_view2 = require("@codemirror/view");
-
-// src/matchDecoratorAll.ts
-var import_state = require("@codemirror/state");
-function iterMatches(doc, re, from, to, f) {
-  re.lastIndex = 0;
-  for (let cursor = doc.iterRange(from, to), pos = from, m; !cursor.next().done; pos += cursor.value.length) {
-    if (!cursor.lineBreak)
-      while (m = re.exec(cursor.value))
-        f(pos + m.index, m);
-  }
-}
-function matchRanges(view, maxLength) {
-  let visible = [{ from: 0, to: view.state.doc.length }];
-  if (visible.length == 1 && visible[0].from == view.viewport.from && visible[0].to == view.viewport.to)
-    return visible;
-  let result = [];
-  for (let { from, to } of visible) {
-    from = Math.max(view.state.doc.lineAt(from).from, from - maxLength);
-    to = Math.min(view.state.doc.lineAt(to).to, to + maxLength);
-    if (result.length && result[result.length - 1].to >= from)
-      result[result.length - 1].to = to;
-    else
-      result.push({ from, to });
-  }
-  return result;
-}
-var MatchDecoratorAll = class {
-  constructor(config) {
-    const { regexp, decoration, decorate, boundary, maxLength = 1e3 } = config;
-    if (!regexp.global)
-      throw new RangeError("The regular expression given to MatchDecorator should have its 'g' flag set");
-    this.regexp = regexp;
-    if (decorate) {
-      this.addMatch = (match, view, from, add) => decorate(add, from, from + match[0].length, match, view);
-    } else if (decoration) {
-      let getDeco = typeof decoration == "function" ? decoration : () => decoration;
-      this.addMatch = (match, view, from, add) => add(from, from + match[0].length, getDeco(match, view, from));
-    } else {
-      throw new RangeError("Either 'decorate' or 'decoration' should be provided to MatchDecorator");
-    }
-    this.boundary = boundary;
-    this.maxLength = maxLength;
-  }
-  createDeco(view) {
-    let build = new import_state.RangeSetBuilder(), add = build.add.bind(build);
-    for (let { from, to } of matchRanges(view, this.maxLength))
-      iterMatches(view.state.doc, this.regexp, from, to, (from2, m) => this.addMatch(m, view, from2, add));
-    return build.finish();
-  }
-  updateDeco(update, deco) {
-    let changeFrom = 1e9, changeTo = -1;
-    if (update.docChanged)
-      update.changes.iterChanges((_f, _t, from, to) => {
-        changeFrom = Math.min(from, changeFrom);
-        changeTo = Math.max(to, changeTo);
-      });
-    if (update.viewportChanged || changeTo - changeFrom > 1e3)
-      return this.createDeco(update.view);
-    if (changeTo > -1)
-      return this.updateRange(update.view, deco.map(update.changes), changeFrom, changeTo);
-    return deco;
-  }
-  updateRange(view, deco, updateFrom, updateTo) {
-    const r = { from: 0, to: view.state.doc.length };
-    let from = Math.max(r.from, updateFrom), to = Math.min(r.to, updateTo);
-    if (to > from) {
-      let fromLine = view.state.doc.lineAt(from), toLine = fromLine.to < to ? view.state.doc.lineAt(to) : fromLine;
-      let start = Math.max(r.from, fromLine.from), end = Math.min(r.to, toLine.to);
-      if (this.boundary) {
-        for (; from > fromLine.from; from--)
-          if (this.boundary.test(fromLine.text[from - 1 - fromLine.from])) {
-            start = from;
-            break;
-          }
-        for (; to < toLine.to; to++)
-          if (this.boundary.test(toLine.text[to - toLine.from])) {
-            end = to;
-            break;
-          }
-      }
-      let ranges = [], m;
-      let add = (from2, to2, deco2) => ranges.push(deco2.range(from2, to2));
-      if (fromLine == toLine) {
-        this.regexp.lastIndex = start - fromLine.from;
-        while ((m = this.regexp.exec(fromLine.text)) && m.index < end - fromLine.from)
-          this.addMatch(m, view, m.index + fromLine.from, add);
-      } else {
-        iterMatches(view.state.doc, this.regexp, start, end, (from2, m2) => this.addMatch(m2, view, from2, add));
-      }
-      deco = deco.update({ filterFrom: start, filterTo: end, filter: (from2, to2) => from2 < start || to2 > end, add: ranges });
-    }
-    return deco;
-  }
-};
 
 // src/arrowsManager.ts
 var import_language2 = require("@codemirror/language");
@@ -606,6 +581,9 @@ function serializeArrowEndTag(data) {
   }
   return `{${parts.join("|")}}`;
 }
+function serializeArrowBoxClosingTag(identifier) {
+  return `{/${identifier.trim()}}`;
+}
 function arrowIdentifierCollectionIsResolved(arrowIdentifierCollection) {
   if (!arrowIdentifierCollection.start)
     return false;
@@ -666,8 +644,8 @@ function iterateCM6(workspace, callback) {
 }
 
 // src/arrowsConfig.ts
-var import_state2 = require("@codemirror/state");
-var arrowsConfig = import_state2.Facet.define({
+var import_state = require("@codemirror/state");
+var arrowsConfig = import_state.Facet.define({
   combine: (input) => {
     if (input.length > 0) {
       return input[0];
@@ -679,7 +657,7 @@ var arrowsConfig = import_state2.Facet.define({
 function getArrowConfigFromView(view) {
   return view.state.facet(arrowsConfig);
 }
-var arrowsConfigCompartment = new import_state2.Compartment();
+var arrowsConfigCompartment = new import_state.Compartment();
 function getArrowsConfigExtension(arrowPluginSettings) {
   return arrowsConfigCompartment.of(arrowsConfig.of(arrowPluginSettings));
 }
@@ -2125,23 +2103,705 @@ var ArrowsManager = class {
   }
 };
 
+// src/arrowDocumentOps.ts
+var ARROW_TOKEN_REGEX = /{([^{}\r\n]+)}/g;
+function isSpaceOrTab(ch) {
+  return ch === " " || ch === "	";
+}
+function isWhitespace(ch) {
+  return ch === " " || ch === "	" || ch === "\n" || ch === "\r";
+}
+function maskRangePreservingNewlines(text, start, end) {
+  let out = "";
+  for (let i = start; i < end; i++) {
+    const ch = text[i];
+    out += ch === "\n" || ch === "\r" ? ch : " ";
+  }
+  return out;
+}
+function advanceColumns(text, cursor, limit, maxCols) {
+  let pos = cursor.pos;
+  let virtualSpaces = cursor.virtualSpaces;
+  let cols = 0;
+  if (virtualSpaces > 0 && cols < maxCols) {
+    const take = Math.min(virtualSpaces, maxCols - cols);
+    virtualSpaces -= take;
+    cols += take;
+  }
+  while (pos < limit && cols < maxCols) {
+    const ch = text[pos];
+    if (ch === " ") {
+      pos += 1;
+      cols += 1;
+    } else if (ch === "	") {
+      const tabWidth = 4 - cols % 4;
+      pos += 1;
+      if (cols + tabWidth <= maxCols) {
+        cols += tabWidth;
+      } else {
+        const used = maxCols - cols;
+        virtualSpaces = tabWidth - used;
+        cols = maxCols;
+      }
+    } else {
+      break;
+    }
+  }
+  return { cursor: { pos, virtualSpaces }, cols };
+}
+function peekIndentColumns(text, cursor, limit) {
+  let pos = cursor.pos;
+  let cols = cursor.virtualSpaces;
+  while (pos < limit) {
+    const ch = text[pos];
+    if (ch === " ") {
+      cols += 1;
+      pos += 1;
+    } else if (ch === "	") {
+      cols += 4 - cols % 4;
+      pos += 1;
+    } else {
+      break;
+    }
+  }
+  return { pos, cols };
+}
+function isRestBlank(text, pos, limit) {
+  return pos >= limit || pos === limit - 1 && text[pos] === "\r";
+}
+function matchExistingContainers(docText, lineStart, lineEnd, containers) {
+  let cursor = { pos: lineStart, virtualSpaces: 0 };
+  let matchedCount = 0;
+  for (const container of containers) {
+    const indent = peekIndentColumns(docText, cursor, lineEnd);
+    const blank = isRestBlank(docText, indent.pos, lineEnd);
+    if (container.kind === "quote") {
+      if (!blank && indent.cols <= 3 && docText[indent.pos] === ">") {
+        const nextPos = indent.pos + 1;
+        if (nextPos < lineEnd && docText[nextPos] === " ") {
+          cursor = { pos: nextPos + 1, virtualSpaces: 0 };
+        } else if (nextPos < lineEnd && docText[nextPos] === "	") {
+          cursor = { pos: nextPos + 1, virtualSpaces: 3 };
+        } else {
+          cursor = { pos: nextPos, virtualSpaces: 0 };
+        }
+        matchedCount += 1;
+      } else {
+        break;
+      }
+    } else {
+      if (blank) {
+        cursor = { pos: indent.pos, virtualSpaces: 0 };
+        matchedCount += 1;
+      } else if (indent.cols >= container.minIndent) {
+        cursor = advanceColumns(docText, cursor, lineEnd, container.minIndent).cursor;
+        matchedCount += 1;
+      } else {
+        break;
+      }
+    }
+  }
+  const afterAll = peekIndentColumns(docText, cursor, lineEnd);
+  return {
+    matchedCount,
+    cursor,
+    isBlank: isRestBlank(docText, afterAll.pos, lineEnd)
+  };
+}
+function parseLineContainers(docText, lineStart, lineEnd, containers, inParagraph) {
+  const prevDepth = containers.length;
+  const matched = matchExistingContainers(docText, lineStart, lineEnd, containers);
+  containers.length = matched.matchedCount;
+  let containerChanged = matched.matchedCount !== prevDepth;
+  if (matched.isBlank) {
+    return { pos: matched.cursor.pos, relIndent: 0, isBlank: true, containerChanged };
+  }
+  let cursor = matched.cursor;
+  while (cursor.pos < lineEnd) {
+    const indent = peekIndentColumns(docText, cursor, lineEnd);
+    if (isRestBlank(docText, indent.pos, lineEnd)) {
+      return { pos: indent.pos, relIndent: 0, isBlank: true, containerChanged };
+    }
+    if (indent.cols > 3) {
+      return { pos: indent.pos, relIndent: indent.cols, isBlank: false, containerChanged };
+    }
+    const p = indent.pos;
+    const ch = docText[p];
+    const interruptingParagraph = inParagraph && !containerChanged;
+    if (ch === ">") {
+      containers.push({ kind: "quote" });
+      containerChanged = true;
+      const nextPos = p + 1;
+      if (nextPos < lineEnd && docText[nextPos] === " ") {
+        cursor = { pos: nextPos + 1, virtualSpaces: 0 };
+      } else if (nextPos < lineEnd && docText[nextPos] === "	") {
+        cursor = { pos: nextPos + 1, virtualSpaces: 3 };
+      } else {
+        cursor = { pos: nextPos, virtualSpaces: 0 };
+      }
+      continue;
+    }
+    if ((ch === "-" || ch === "*" || ch === "+") && p + 1 < lineEnd && isSpaceOrTab(docText[p + 1])) {
+      const markerIndent = peekIndentColumns(docText, { pos: p + 1, virtualSpaces: 0 }, lineEnd);
+      if (interruptingParagraph && isRestBlank(docText, markerIndent.pos, lineEnd)) {
+        return { pos: p, relIndent: indent.cols, isBlank: false, containerChanged };
+      }
+      const contentGap = markerIndent.cols >= 5 ? 1 : markerIndent.cols;
+      containers.push({ kind: "list", minIndent: indent.cols + 1 + contentGap });
+      containerChanged = true;
+      if (markerIndent.cols >= 5) {
+        return {
+          pos: markerIndent.pos,
+          relIndent: markerIndent.cols - 1,
+          isBlank: false,
+          containerChanged
+        };
+      }
+      cursor = { pos: markerIndent.pos, virtualSpaces: 0 };
+      continue;
+    }
+    if (ch >= "0" && ch <= "9") {
+      let d = p;
+      while (d < lineEnd && d - p < 9 && docText[d] >= "0" && docText[d] <= "9") {
+        d += 1;
+      }
+      if (d < lineEnd && (docText[d] === "." || docText[d] === ")") && d + 1 < lineEnd && isSpaceOrTab(docText[d + 1])) {
+        const markerDigits = docText.slice(p, d);
+        const markerIndent = peekIndentColumns(docText, { pos: d + 1, virtualSpaces: 0 }, lineEnd);
+        if (interruptingParagraph && (markerDigits !== "1" || isRestBlank(docText, markerIndent.pos, lineEnd))) {
+          return { pos: p, relIndent: indent.cols, isBlank: false, containerChanged };
+        }
+        const markerWidth = d - p + 1;
+        const contentGap = markerIndent.cols >= 5 ? 1 : markerIndent.cols;
+        containers.push({ kind: "list", minIndent: indent.cols + markerWidth + contentGap });
+        containerChanged = true;
+        if (markerIndent.cols >= 5) {
+          return {
+            pos: markerIndent.pos,
+            relIndent: markerIndent.cols - 1,
+            isBlank: false,
+            containerChanged
+          };
+        }
+        cursor = { pos: markerIndent.pos, virtualSpaces: 0 };
+        continue;
+      }
+    }
+    return { pos: p, relIndent: indent.cols, isBlank: false, containerChanged };
+  }
+  return { pos: cursor.pos, relIndent: 0, isBlank: true, containerChanged };
+}
+function isAtxHeadingLine(docText, pos, lineEnd) {
+  if (pos >= lineEnd || docText[pos] !== "#")
+    return false;
+  let p = pos;
+  while (p < lineEnd && docText[p] === "#" && p - pos < 6) {
+    p += 1;
+  }
+  return p === lineEnd || docText[p] === "\r" || isSpaceOrTab(docText[p]);
+}
+function isThematicBreakLine(docText, pos, lineEnd) {
+  if (pos >= lineEnd)
+    return false;
+  const marker = docText[pos];
+  if (marker !== "-" && marker !== "*" && marker !== "_")
+    return false;
+  let count = 0;
+  for (let p = pos; p < lineEnd; p++) {
+    const ch = docText[p];
+    if (ch === marker) {
+      count += 1;
+    } else if (!isSpaceOrTab(ch) && ch !== "\r") {
+      return false;
+    }
+  }
+  return count >= 3;
+}
+function isSetextHeadingUnderline(docText, pos, lineEnd) {
+  if (pos >= lineEnd)
+    return false;
+  const marker = docText[pos];
+  if (marker !== "=" && marker !== "-")
+    return false;
+  let p = pos;
+  while (p < lineEnd && docText[p] === marker) {
+    p += 1;
+  }
+  while (p < lineEnd && (isSpaceOrTab(docText[p]) || docText[p] === "\r")) {
+    p += 1;
+  }
+  return p === lineEnd;
+}
+function maskExcludedMarkdown(docText) {
+  const n = docText.length;
+  const chunks = [];
+  const containers = [];
+  let inParagraph = false;
+  let i = 0;
+  while (i < n) {
+    const atLineStart = i === 0 || docText[i - 1] === "\n";
+    if (atLineStart) {
+      let lineEnd = docText.indexOf("\n", i);
+      if (lineEnd === -1)
+        lineEnd = n;
+      const nextLineStart = lineEnd < n ? lineEnd + 1 : n;
+      const { pos: j, relIndent, isBlank, containerChanged } = parseLineContainers(docText, i, lineEnd, containers, inParagraph);
+      if (containerChanged) {
+        inParagraph = false;
+      }
+      if (isBlank) {
+        inParagraph = false;
+        chunks.push(docText.slice(i, nextLineStart));
+        i = nextLineStart;
+        continue;
+      }
+      if (!inParagraph && relIndent >= 4) {
+        chunks.push(maskRangePreservingNewlines(docText, i, nextLineStart));
+        i = nextLineStart;
+        continue;
+      }
+      const fenceChar = relIndent <= 3 && j < lineEnd ? docText[j] : "";
+      if (fenceChar === "`" || fenceChar === "~") {
+        let fenceEnd = j;
+        while (fenceEnd < lineEnd && docText[fenceEnd] === fenceChar) {
+          fenceEnd++;
+        }
+        const fenceLen = fenceEnd - j;
+        if (fenceLen >= 3) {
+          const infoString = docText.slice(fenceEnd, lineEnd);
+          const isValidFence = fenceChar === "~" || !infoString.includes("`");
+          if (isValidFence) {
+            const fenceContainers = [...containers];
+            let pos = nextLineStart;
+            let blockEnd = pos;
+            while (pos < n) {
+              let nextLineEnd = docText.indexOf("\n", pos);
+              if (nextLineEnd === -1)
+                nextLineEnd = n;
+              const lineMatch = matchExistingContainers(docText, pos, nextLineEnd, fenceContainers);
+              if (lineMatch.matchedCount < fenceContainers.length) {
+                break;
+              }
+              const afterContainers = peekIndentColumns(docText, lineMatch.cursor, nextLineEnd);
+              const k = afterContainers.pos;
+              let closeEnd = k;
+              while (closeEnd < nextLineEnd && docText[closeEnd] === fenceChar) {
+                closeEnd++;
+              }
+              const closeLen = closeEnd - k;
+              let tail = closeEnd;
+              while (tail < nextLineEnd && (isSpaceOrTab(docText[tail]) || docText[tail] === "\r")) {
+                tail++;
+              }
+              const isClosingFence = afterContainers.cols <= 3 && closeLen >= fenceLen && tail === nextLineEnd;
+              blockEnd = nextLineEnd < n ? nextLineEnd + 1 : n;
+              pos = blockEnd;
+              if (isClosingFence) {
+                break;
+              }
+            }
+            inParagraph = false;
+            chunks.push(maskRangePreservingNewlines(docText, i, blockEnd));
+            i = blockEnd;
+            continue;
+          }
+        }
+      }
+      const endsParagraph = relIndent <= 3 && (isAtxHeadingLine(docText, j, lineEnd) || isThematicBreakLine(docText, j, lineEnd) || inParagraph && isSetextHeadingUnderline(docText, j, lineEnd));
+      inParagraph = !endsParagraph;
+    }
+    const ch = docText[i];
+    if (ch === "\\" && i + 1 < n) {
+      const next = docText[i + 1];
+      if (next === "\\" || next === "$" || next === "`") {
+        chunks.push(ch, next);
+        i += 2;
+        continue;
+      }
+    }
+    if (ch === "`") {
+      let tickEnd = i;
+      while (tickEnd < n && docText[tickEnd] === "`") {
+        tickEnd++;
+      }
+      const tickCount = tickEnd - i;
+      let k = tickEnd;
+      let closeEnd = -1;
+      while (k < n) {
+        if (docText[k] === "\n") {
+          const nextCharIdx = docText[k + 1] === "\r" ? k + 2 : k + 1;
+          if (nextCharIdx < n && docText[nextCharIdx] === "\n") {
+            break;
+          }
+          k++;
+          continue;
+        }
+        if (docText[k] === "`") {
+          let runEnd = k;
+          while (runEnd < n && docText[runEnd] === "`") {
+            runEnd++;
+          }
+          if (runEnd - k === tickCount) {
+            closeEnd = runEnd;
+            break;
+          }
+          k = runEnd;
+          continue;
+        }
+        k++;
+      }
+      if (closeEnd !== -1) {
+        chunks.push(maskRangePreservingNewlines(docText, i, closeEnd));
+        i = closeEnd;
+      } else {
+        chunks.push(docText.slice(i, tickEnd));
+        i = tickEnd;
+      }
+      continue;
+    }
+    if (ch === "$" && i + 1 < n && docText[i + 1] === "$") {
+      let k = i + 2;
+      let closeEnd = -1;
+      while (k < n) {
+        if (docText[k] === "\\" && k + 1 < n) {
+          k += 2;
+          continue;
+        }
+        if (docText[k] === "$" && k + 1 < n && docText[k + 1] === "$") {
+          closeEnd = k + 2;
+          break;
+        }
+        k++;
+      }
+      if (closeEnd !== -1) {
+        chunks.push(maskRangePreservingNewlines(docText, i, closeEnd));
+        let tail = closeEnd;
+        while (tail < n && (isSpaceOrTab(docText[tail]) || docText[tail] === "\r")) {
+          tail += 1;
+        }
+        if (tail === n || docText[tail] === "\n") {
+          inParagraph = false;
+        }
+        i = closeEnd;
+      } else {
+        chunks.push("$$");
+        i += 2;
+      }
+      continue;
+    }
+    if (ch === "$" && i + 1 < n && !isWhitespace(docText[i + 1])) {
+      let k = i + 1;
+      let closeEnd = -1;
+      while (k < n && docText[k] !== "\n" && docText[k] !== "\r") {
+        if (docText[k] === "\\" && k + 1 < n) {
+          k += 2;
+          continue;
+        }
+        if (docText[k] === "$") {
+          if (k + 1 < n && docText[k + 1] === "$") {
+            break;
+          }
+          if (!isWhitespace(docText[k - 1])) {
+            closeEnd = k + 1;
+            break;
+          }
+        }
+        k++;
+      }
+      if (closeEnd !== -1) {
+        chunks.push(maskRangePreservingNewlines(docText, i, closeEnd));
+        i = closeEnd;
+      } else {
+        chunks.push("$");
+        i += 1;
+      }
+      continue;
+    }
+    chunks.push(ch);
+    i++;
+  }
+  return chunks.join("");
+}
+function scanPlainTextArrowTokens(plainText, rawSourceText = plainText) {
+  const tokens = [];
+  ARROW_TOKEN_REGEX.lastIndex = 0;
+  let match;
+  while ((match = ARROW_TOKEN_REGEX.exec(plainText)) !== null) {
+    const from = match.index;
+    const to = from + match[0].length;
+    const raw = rawSourceText.slice(from, to);
+    const data = arrowSourceToArrowIdentifierData(raw.slice(1, -1));
+    if (!data.identifier || !data.identifier.trim())
+      continue;
+    tokens.push({ from, to, raw, data });
+  }
+  return tokens;
+}
+function scanDocumentArrowTokens(docText) {
+  const masked = maskExcludedMarkdown(docText);
+  return scanPlainTextArrowTokens(masked, docText);
+}
+function classifyArrowTokensForId(tokens, targetId) {
+  let start = null;
+  const ends = [];
+  const boxClosings = [];
+  for (const token of tokens) {
+    if (token.data.identifier !== targetId)
+      continue;
+    if (token.data.isBoxClosing) {
+      boxClosings.push(token);
+    } else if (token.data.isStart) {
+      if (start && token.data.isBox) {
+        ends.push(token);
+      } else if (!start) {
+        start = token;
+      } else {
+        ends.push(token);
+      }
+    } else {
+      ends.push(token);
+    }
+  }
+  return { start, ends, boxClosings };
+}
+function findArrowIdAtOffset(docText, offset) {
+  if (offset < 0 || offset > docText.length) {
+    return null;
+  }
+  const tokens = scanDocumentArrowTokens(docText);
+  for (const token of tokens) {
+    if (offset >= token.from && offset <= token.to) {
+      return token.data.identifier;
+    }
+  }
+  const openBoxesById = /* @__PURE__ */ new Map();
+  let bestMatch = null;
+  for (const token of tokens) {
+    const id = token.data.identifier;
+    if (token.data.isBoxClosing) {
+      const stack = openBoxesById.get(id);
+      if (stack && stack.length > 0) {
+        const openToken = stack.pop();
+        if (offset >= openToken.from && offset <= token.to) {
+          const spanLen = token.to - openToken.from;
+          if (!bestMatch || spanLen < bestMatch.spanLen) {
+            bestMatch = { id, spanLen };
+          }
+        }
+      }
+    } else if (token.data.isBox) {
+      let stack = openBoxesById.get(id);
+      if (!stack) {
+        stack = [];
+        openBoxesById.set(id, stack);
+      }
+      stack.push(token);
+    }
+  }
+  return bestMatch ? bestMatch.id : null;
+}
+function getArrowEditInitialState(docText, targetId) {
+  if (!targetId)
+    return null;
+  const tokens = scanDocumentArrowTokens(docText);
+  const { start, ends } = classifyArrowTokensForId(tokens, targetId);
+  if (!start)
+    return null;
+  const data = start.data;
+  const isBox = Boolean(data.isBox);
+  const baseType = data.type || MARGIN;
+  const arrowType = isBox ? baseType === MARGIN ? BOX : `${baseType},${BOX}` : baseType;
+  return {
+    identifier: data.identifier,
+    color: data.color ?? "",
+    boxColor: data.boxColor ?? "",
+    arrowType,
+    isBox,
+    track: data.track !== void 0 ? String(data.track) : "",
+    arrowhead: data.arrowArrowhead === ARROW ? "double" : "default",
+    lineStyle: data.lineStyle ?? "solid",
+    label: data.label ?? "",
+    labelOrientation: data.labelOrientation,
+    endCount: ends.length
+  };
+}
+function buildEditArrowChanges(docText, oldId, updatedStart, newId, defaultOrientation) {
+  if (!oldId)
+    return [];
+  const sanitizedNewId = newId.trim() || oldId;
+  const tokens = scanDocumentArrowTokens(docText);
+  const { start, ends, boxClosings } = classifyArrowTokensForId(tokens, oldId);
+  if (!start && ends.length === 0 && boxClosings.length === 0) {
+    return [];
+  }
+  const newIsBox = Boolean(updatedStart.isBox || updatedStart.type && updatedStart.type.toLowerCase().includes(BOX));
+  const matchedClosingByOpen = /* @__PURE__ */ new Map();
+  const openStack = [];
+  for (const token of tokens) {
+    if (token.data.identifier !== oldId)
+      continue;
+    if (token.data.isBoxClosing) {
+      if (openStack.length > 0) {
+        const openToken = openStack.pop();
+        matchedClosingByOpen.set(openToken, token);
+      }
+    } else if (token.data.isBox) {
+      openStack.push(token);
+    }
+  }
+  const changes = [];
+  const closeTag = serializeArrowBoxClosingTag(sanitizedNewId);
+  if (start) {
+    const preservedOpacity = updatedStart.opacity !== void 0 ? updatedStart.opacity : start.data.opacity > 0 && start.data.opacity < 1 ? start.data.opacity : void 0;
+    let serializedStart = serializeArrowStartTag({
+      ...updatedStart,
+      identifier: sanitizedNewId,
+      opacity: preservedOpacity
+    }, defaultOrientation);
+    if (newIsBox && !matchedClosingByOpen.has(start)) {
+      serializedStart += closeTag;
+    }
+    if (serializedStart !== start.raw) {
+      changes.push({
+        from: start.from,
+        to: start.to,
+        insert: serializedStart
+      });
+    }
+  }
+  for (const end of ends) {
+    const endBoxColor = end.data.boxColor ?? (end.data.isStart ? end.data.color : void 0);
+    let serializedEnd = serializeArrowEndTag({
+      identifier: sanitizedNewId,
+      isBox: newIsBox,
+      arrowArrowhead: end.data.arrowArrowhead,
+      boxColor: endBoxColor
+    });
+    if (newIsBox && !matchedClosingByOpen.has(end)) {
+      serializedEnd += closeTag;
+    }
+    if (serializedEnd !== end.raw) {
+      changes.push({
+        from: end.from,
+        to: end.to,
+        insert: serializedEnd
+      });
+    }
+  }
+  for (const closing of boxClosings) {
+    const insert = newIsBox ? closeTag : "";
+    if (insert !== closing.raw) {
+      changes.push({
+        from: closing.from,
+        to: closing.to,
+        insert
+      });
+    }
+  }
+  changes.sort((a, b) => a.from - b.from);
+  return changes;
+}
+function buildDeleteArrowChanges(docText, targetId) {
+  if (!targetId)
+    return [];
+  const tokens = scanDocumentArrowTokens(docText);
+  const targetTokens = tokens.filter((t) => t.data.identifier === targetId);
+  if (targetTokens.length === 0)
+    return [];
+  const rawRanges = [];
+  for (const token of targetTokens) {
+    let from = token.from;
+    let to = token.to;
+    const isBoxTag = Boolean(token.data.isBox || token.data.isBoxClosing);
+    if (!isBoxTag) {
+      const prevChar = from > 0 ? docText[from - 1] : "";
+      const nextChar = to < docText.length ? docText[to] : "";
+      if (prevChar === " " && nextChar === " ") {
+        to += 1;
+      } else if (prevChar === " " && (to === docText.length || nextChar === "\n" || nextChar === "\r")) {
+        const charBeforeSpace = from >= 2 ? docText[from - 2] : "\n";
+        if (charBeforeSpace !== "\n" && charBeforeSpace !== "\r" && charBeforeSpace !== " " && charBeforeSpace !== "	") {
+          from -= 1;
+        }
+      } else if ((from === 0 || prevChar === "\n" || prevChar === "\r") && nextChar === " ") {
+        to += 1;
+      }
+    }
+    rawRanges.push({ from, to, cleanSpaces: !isBoxTag });
+  }
+  rawRanges.sort((a, b) => a.from - b.from || a.to - b.to);
+  const merged = [];
+  for (const range of rawRanges) {
+    const prev = merged[merged.length - 1];
+    if (prev && range.from <= prev.to) {
+      prev.to = Math.max(prev.to, range.to);
+      prev.cleanSpaces = prev.cleanSpaces || range.cleanSpaces;
+      prev.mergedCount += 1;
+    } else {
+      merged.push({ ...range, mergedCount: 1 });
+    }
+  }
+  for (let idx = 0; idx < merged.length; idx++) {
+    const range = merged[idx];
+    if (!range.cleanSpaces && range.mergedCount < 2)
+      continue;
+    const prevChar = range.from > 0 ? docText[range.from - 1] : "";
+    const nextChar = range.to < docText.length ? docText[range.to] : "";
+    const nextRangeFrom = idx + 1 < merged.length ? merged[idx + 1].from : docText.length;
+    if (prevChar === " " && nextChar === " " && range.to + 1 <= nextRangeFrom) {
+      range.to += 1;
+    } else if (prevChar === " " && (range.to === docText.length || nextChar === "\n" || nextChar === "\r")) {
+      const prevRangeTo = idx > 0 ? merged[idx - 1].to : 0;
+      const charBeforeSpace = range.from >= 2 ? docText[range.from - 2] : "\n";
+      if (range.from - 1 >= prevRangeTo && charBeforeSpace !== "\n" && charBeforeSpace !== "\r" && charBeforeSpace !== " " && charBeforeSpace !== "	") {
+        range.from -= 1;
+      }
+    }
+  }
+  return merged.map(({ from, to }) => ({ from, to, insert: "" }));
+}
+
 // src/arrowsViewPlugin.ts
-var arrowSourceRegex = /{([^{}]+)}/g;
-var arrowIdentifierHighlighter = new MatchDecoratorAll({
-  regexp: arrowSourceRegex,
-  decoration: (match) => {
-    const arrowSource = match[1];
-    const arrowData = arrowSourceToArrowIdentifierData(arrowSource);
-    const startOrEnd = "";
-    const className = ARROW_IDENTIFIER_CLASS + " " + startOrEnd;
-    return import_view2.Decoration.mark({
-      tagName: "span",
-      class: className,
-      arrowIdentifierData: arrowData
+var refreshAllArrows = import_state2.StateEffect.define();
+function scanLivePreviewArrowPosData(state) {
+  const tokens = scanDocumentArrowTokens(state.doc.toString());
+  const arrowIdentifierPosData = [];
+  for (const token of tokens) {
+    if (rangeWithinExcludedContext(token.from, token.to, state)) {
+      continue;
+    }
+    arrowIdentifierPosData.push({
+      from: token.from,
+      to: token.to,
+      arrowData: token.data
     });
   }
-});
-var refreshAllArrows = import_state3.StateEffect.define();
+  return arrowIdentifierPosData;
+}
+function collectArrowIdentifierPosData(arrowIdentifierPosData) {
+  const result = {};
+  for (const arrowIdentifierPos of arrowIdentifierPosData) {
+    const arrowData = arrowIdentifierPos.arrowData;
+    const identifier = arrowData.identifier;
+    const isStart = arrowData.isStart;
+    const isBoxClosing = arrowData.isBoxClosing;
+    if (!(identifier in result)) {
+      result[identifier] = { identifier, ends: [], boxClosings: [] };
+    }
+    if (isBoxClosing) {
+      result[identifier].boxClosings.push(arrowIdentifierPos);
+    } else if (isStart) {
+      if (!result[identifier].start) {
+        result[identifier].start = arrowIdentifierPos;
+      } else {
+        result[identifier].ends.push(arrowIdentifierPos);
+      }
+    } else {
+      result[identifier].ends.push(arrowIdentifierPos);
+    }
+  }
+  return Object.values(result);
+}
 var ArrowsViewPlugin = class {
   constructor(view) {
     this.resizeObserver = null;
@@ -2185,12 +2845,11 @@ var ArrowsViewPlugin = class {
     });
   }
   initialiseArrows(view) {
-    this.arrowIdentifierRanges = arrowIdentifierHighlighter.createDeco(view);
     this.decorations = import_view2.Decoration.none;
     queueMicrotask(() => {
       if (!this.svg.isConnected)
         return;
-      const posData = this.arrowIdentifierRangesToArrowIdentifierPosData(this.arrowIdentifierRanges, view.state);
+      const posData = scanLivePreviewArrowPosData(view.state);
       this.arrowIdentifierCollections = this.collectArrowIdentifierPosData(posData);
       const decos = this.arrowIdentifierCollectionsToDecos(this.arrowIdentifierCollections, view);
       this.decorations = decos;
@@ -2212,10 +2871,16 @@ var ArrowsViewPlugin = class {
       this.initialiseArrows(update.view);
       return;
     }
-    if (update.docChanged || update.selectionSet) {
-      this.arrowIdentifierRanges = arrowIdentifierHighlighter.updateDeco(update, this.arrowIdentifierRanges);
-      const posData = this.arrowIdentifierRangesToArrowIdentifierPosData(this.arrowIdentifierRanges, update.state);
+    if (update.docChanged) {
+      const posData = scanLivePreviewArrowPosData(update.state);
       this.arrowIdentifierCollections = this.collectArrowIdentifierPosData(posData);
+      const decos = this.arrowIdentifierCollectionsToDecos(this.arrowIdentifierCollections, update.view);
+      this.decorations = decos;
+    } else if (update.selectionSet) {
+      if (!this.arrowIdentifierCollections) {
+        const posData = scanLivePreviewArrowPosData(update.state);
+        this.arrowIdentifierCollections = this.collectArrowIdentifierPosData(posData);
+      }
       const decos = this.arrowIdentifierCollectionsToDecos(this.arrowIdentifierCollections, update.view);
       this.decorations = decos;
     }
@@ -2235,49 +2900,8 @@ var ArrowsViewPlugin = class {
     this.arrowsManager.destroy();
     this.svg.remove();
   }
-  arrowIdentifierRangesToArrowIdentifierPosData(arrowIdentifierRanges, state) {
-    const rangeCursor = arrowIdentifierRanges.iter();
-    const arrowIdentifierPosData = [];
-    while (rangeCursor.value != null) {
-      const from = rangeCursor.from;
-      const to = rangeCursor.to;
-      if (rangeWithinExcludedContext(from, to, state)) {
-        rangeCursor.next();
-        continue;
-      }
-      const arrowData = rangeCursor.value.spec.arrowIdentifierData;
-      if (!arrowData) {
-        rangeCursor.next();
-        continue;
-      }
-      arrowIdentifierPosData.push({ from, to, arrowData });
-      rangeCursor.next();
-    }
-    return arrowIdentifierPosData;
-  }
   collectArrowIdentifierPosData(arrowIdentifierPosData) {
-    const result = {};
-    for (const arrowIdentifierPos of arrowIdentifierPosData) {
-      const arrowData = arrowIdentifierPos.arrowData;
-      const identifier = arrowData.identifier;
-      const isStart = arrowData.isStart;
-      const isBoxClosing = arrowData.isBoxClosing;
-      if (!(identifier in result)) {
-        result[identifier] = { identifier, ends: [], boxClosings: [] };
-      }
-      if (isBoxClosing) {
-        result[identifier].boxClosings.push(arrowIdentifierPos);
-      } else if (isStart) {
-        if (result[identifier].start && arrowData.isBox) {
-          result[identifier].ends.push(arrowIdentifierPos);
-        } else {
-          result[identifier].start = arrowIdentifierPos;
-        }
-      } else {
-        result[identifier].ends.push(arrowIdentifierPos);
-      }
-    }
-    return Object.values(result);
+    return collectArrowIdentifierPosData(arrowIdentifierPosData);
   }
   arrowIdentifierCollectionsToDecos(arrowIdentifierCollections, view) {
     const decos = [];
@@ -2498,7 +3122,6 @@ var InvisibleCircle = class extends import_view2.WidgetType {
 // src/readingViewArrows.ts
 var import_obsidian3 = require("obsidian");
 var SVG_NS2 = "http://www.w3.org/2000/svg";
-var ARROW_SOURCE_REGEX = /{([^{}]+)}/g;
 var EXCLUDED_ANCESTOR_SELECTOR = [
   "code",
   "pre",
@@ -2521,16 +3144,91 @@ var ArrowPreviewRenderChild = class extends import_obsidian3.MarkdownRenderChild
     this.onMount();
   }
 };
+var ReadingViewDocumentState = class {
+  constructor() {
+    this.documentId = null;
+    this.generation = 0;
+    this.anchorCache = /* @__PURE__ */ new Map();
+    this.docArrowMeta = /* @__PURE__ */ new Map();
+    this.docMetaDirty = true;
+    this.docMetaResolved = false;
+    this.lastDocText = null;
+    this.awaitingFreshDom = false;
+  }
+  syncDocument(nextDocumentId, hasFreshDom = false) {
+    const hadPreviousDoc = this.documentId !== null;
+    if (nextDocumentId === this.documentId) {
+      if (hasFreshDom) {
+        this.awaitingFreshDom = false;
+      }
+      return false;
+    }
+    this.generation += 1;
+    this.documentId = nextDocumentId;
+    this.anchorCache.clear();
+    this.docArrowMeta.clear();
+    this.docMetaDirty = true;
+    this.docMetaResolved = false;
+    this.lastDocText = null;
+    this.awaitingFreshDom = hadPreviousDoc && !hasFreshDom;
+    return true;
+  }
+  markDomUpdated() {
+    this.awaitingFreshDom = false;
+  }
+  clearCacheForSameDocument() {
+    this.anchorCache.clear();
+    this.docMetaDirty = true;
+  }
+  isAsyncCallbackValid(expectedGeneration, expectedDocumentId) {
+    return expectedGeneration === this.generation && expectedDocumentId === this.documentId;
+  }
+  updateDocMeta(docText) {
+    if (typeof docText !== "string")
+      return;
+    if (!this.docMetaDirty && this.docMetaResolved && docText === this.lastDocText) {
+      return;
+    }
+    this.docArrowMeta = parseDocArrowMeta(docText);
+    this.lastDocText = docText;
+    this.docMetaDirty = false;
+    this.docMetaResolved = true;
+    for (const cachedId of Array.from(this.anchorCache.keys())) {
+      if (!this.docArrowMeta.has(cachedId)) {
+        this.anchorCache.delete(cachedId);
+      }
+    }
+  }
+  getRenderableArrowIds(domIds) {
+    if (this.awaitingFreshDom) {
+      return [];
+    }
+    const candidates = /* @__PURE__ */ new Set();
+    for (const id of domIds) {
+      candidates.add(id);
+    }
+    for (const id of this.anchorCache.keys()) {
+      candidates.add(id);
+    }
+    if (!this.docMetaResolved) {
+      return Array.from(candidates);
+    }
+    const validIds = [];
+    for (const id of candidates) {
+      if (this.docArrowMeta.has(id)) {
+        validIds.push(id);
+      } else {
+        this.anchorCache.delete(id);
+      }
+    }
+    return validIds;
+  }
+};
 function parseDocArrowMeta(docText) {
-  const cleaned = docText.replace(/```[\s\S]*?```/g, "").replace(/`[^`\n]*`/g, "");
+  const tokens = scanDocumentArrowTokens(docText);
   const temp = /* @__PURE__ */ new Map();
-  ARROW_SOURCE_REGEX.lastIndex = 0;
-  let match;
-  while ((match = ARROW_SOURCE_REGEX.exec(cleaned)) !== null) {
-    const rawSource = match[1];
-    if (!rawSource.trim())
-      continue;
-    const data = arrowSourceToArrowIdentifierData(rawSource);
+  for (const token of tokens) {
+    const { data, from } = token;
     if (!data.identifier || data.isBoxClosing)
       continue;
     let entry = temp.get(data.identifier);
@@ -2541,15 +3239,19 @@ function parseDocArrowMeta(docText) {
     if (data.isStart) {
       if (entry.start && data.isBox) {
         if (entry.firstEndIdx === void 0)
-          entry.firstEndIdx = match.index;
+          entry.firstEndIdx = from;
         entry.ends.push(data);
-      } else {
+      } else if (!entry.start) {
         entry.start = data;
-        entry.startIdx = match.index;
+        entry.startIdx = from;
+      } else {
+        if (entry.firstEndIdx === void 0)
+          entry.firstEndIdx = from;
+        entry.ends.push(data);
       }
     } else {
       if (entry.firstEndIdx === void 0)
-        entry.firstEndIdx = match.index;
+        entry.firstEndIdx = from;
       entry.ends.push(data);
     }
   }
@@ -2567,14 +3269,12 @@ function parseDocArrowMeta(docText) {
   return result;
 }
 var ReadingViewInstance = class {
-  constructor(previewView, getSettings, onNodesAdded, getDocText) {
+  constructor(previewView, getSettings, onNodesAdded, getDocumentContext) {
     this.resizeObserver = null;
     this.mutationObserver = null;
     this.rafId = null;
     this.isRendering = false;
-    this.anchorCache = /* @__PURE__ */ new Map();
-    this.docArrowMeta = /* @__PURE__ */ new Map();
-    this.docMetaDirty = true;
+    this.docState = new ReadingViewDocumentState();
     this.lastPreviewWidth = 0;
     this.lastHostWidth = 0;
     this.lastOrigin = null;
@@ -2586,6 +3286,8 @@ var ReadingViewInstance = class {
       if (!target?.closest(".collapse-indicator, .heading-collapse-indicator, .list-collapse-indicator")) {
         return;
       }
+      const expectedGeneration = this.docState.generation;
+      const expectedDocId = this.docState.documentId;
       this.clearCache();
       this.scheduleRender();
       if (this.collapseTimerId !== null) {
@@ -2593,6 +3295,9 @@ var ReadingViewInstance = class {
       }
       this.collapseTimerId = window.setTimeout(() => {
         this.collapseTimerId = null;
+        if (!this.docState.isAsyncCallbackValid(expectedGeneration, expectedDocId)) {
+          return;
+        }
         this.clearCache();
         this.scheduleRender();
       }, 60);
@@ -2600,7 +3305,11 @@ var ReadingViewInstance = class {
     this.previewView = previewView;
     this.getSettings = getSettings;
     this.onNodesAdded = onNodesAdded;
-    this.getDocText = getDocText;
+    this.getDocumentContext = getDocumentContext;
+    const initialContext = getDocumentContext?.();
+    if (initialContext) {
+      this.docState.syncDocument(initialContext.documentId, true);
+    }
     const sizer = previewView.querySelector(".markdown-preview-sizer");
     this.svgHost = sizer instanceof HTMLElement ? sizer : previewView;
     const svg = document.createElementNS(SVG_NS2, "svg");
@@ -2612,41 +3321,36 @@ var ReadingViewInstance = class {
     this.renderer.attachInteractionRoot(this.svgHost);
     this.setupObservers();
   }
-  setGetDocText(getDocText) {
-    if (getDocText && !this.getDocText) {
-      this.getDocText = getDocText;
-      this.docMetaDirty = true;
-    }
+  setDocumentContextProvider(getDocumentContext) {
+    if (!getDocumentContext)
+      return;
+    this.getDocumentContext = getDocumentContext;
+    const ctx = getDocumentContext();
+    this.syncDocumentIdentity(ctx.documentId);
+  }
+  getBoundDocumentId() {
+    return this.docState.documentId;
+  }
+  getRenderGeneration() {
+    return this.docState.generation;
+  }
+  syncDocumentIdentity(nextDocumentId, hasFreshDom = false) {
+    const changed = this.docState.syncDocument(nextDocumentId, hasFreshDom);
+    if (!changed)
+      return false;
+    this.cancelPendingRenderTimers();
+    this.renderer.removeAllArrows();
+    this.lastSpecsCount = 0;
+    this.lastDomAnchorCount = 0;
+    return true;
+  }
+  markDomUpdated() {
+    this.docState.markDomUpdated();
   }
   clearCache() {
-    this.anchorCache.clear();
-    this.docMetaDirty = true;
+    this.docState.clearCacheForSameDocument();
   }
-  isConnected() {
-    return this.previewView.isConnected;
-  }
-  getDebugSnapshot() {
-    return {
-      connected: this.isConnected(),
-      hostClass: this.svgHost.className,
-      origin: this.lastOrigin,
-      domAnchors: this.lastDomAnchorCount,
-      cachedArrows: this.anchorCache.size,
-      docMetaArrows: this.docArrowMeta.size,
-      specs: this.lastSpecsCount,
-      focusedArrow: this.renderer.getFocusedArrow()
-    };
-  }
-  scheduleRender() {
-    if (this.rafId !== null) {
-      cancelAnimationFrame(this.rafId);
-    }
-    this.rafId = requestAnimationFrame(() => {
-      this.rafId = null;
-      this.render();
-    });
-  }
-  destroy() {
+  cancelPendingRenderTimers() {
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
@@ -2655,6 +3359,44 @@ var ReadingViewInstance = class {
       window.clearTimeout(this.collapseTimerId);
       this.collapseTimerId = null;
     }
+  }
+  isConnected() {
+    return this.previewView.isConnected;
+  }
+  getDebugSnapshot() {
+    return {
+      connected: this.isConnected(),
+      documentId: this.docState.documentId,
+      renderGeneration: this.docState.generation,
+      awaitingFreshDom: this.docState.awaitingFreshDom,
+      hostClass: this.svgHost.className,
+      origin: this.lastOrigin,
+      domAnchors: this.lastDomAnchorCount,
+      cachedArrows: this.docState.anchorCache.size,
+      docMetaArrows: this.docState.docArrowMeta.size,
+      specs: this.lastSpecsCount,
+      focusedArrow: this.renderer.getFocusedArrow()
+    };
+  }
+  scheduleRender(expectedGeneration, expectedDocId) {
+    const targetGeneration = expectedGeneration ?? this.docState.generation;
+    const targetDocId = expectedDocId !== void 0 ? expectedDocId : this.docState.documentId;
+    if (!this.docState.isAsyncCallbackValid(targetGeneration, targetDocId)) {
+      return;
+    }
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+    }
+    this.rafId = requestAnimationFrame(() => {
+      this.rafId = null;
+      if (!this.docState.isAsyncCallbackValid(targetGeneration, targetDocId)) {
+        return;
+      }
+      this.render(targetGeneration, targetDocId);
+    });
+  }
+  destroy() {
+    this.cancelPendingRenderTimers();
     this.previewView.removeEventListener("click", this.handleCollapseClick, true);
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
@@ -2664,8 +3406,8 @@ var ReadingViewInstance = class {
       this.mutationObserver.disconnect();
       this.mutationObserver = null;
     }
-    this.anchorCache.clear();
-    this.docArrowMeta.clear();
+    this.docState.anchorCache.clear();
+    this.docState.docArrowMeta.clear();
     this.renderer.destroy();
     this.svg.remove();
   }
@@ -2715,7 +3457,7 @@ var ReadingViewInstance = class {
         if (!widthChanged)
           return;
         if (this.lastPreviewWidth > 0) {
-          this.anchorCache.clear();
+          this.docState.anchorCache.clear();
         }
         this.lastPreviewWidth = previewWidth;
         this.lastHostWidth = hostWidth;
@@ -2763,9 +3505,10 @@ var ReadingViewInstance = class {
           toScan.forEach((node) => this.onNodesAdded?.(node));
         }
         if (collapseChanged) {
-          this.anchorCache.clear();
+          this.docState.anchorCache.clear();
         }
         if (relevant) {
+          this.docState.markDomUpdated();
           this.mutationObserver?.takeRecords();
           this.scheduleRender();
         }
@@ -2773,9 +3516,16 @@ var ReadingViewInstance = class {
     }
     this.observeHost();
   }
-  render() {
+  render(expectedGeneration, expectedDocId) {
     if (this.isRendering || !this.isConnected())
       return;
+    if (expectedGeneration !== void 0 && expectedDocId !== void 0 && !this.docState.isAsyncCallbackValid(expectedGeneration, expectedDocId)) {
+      return;
+    }
+    const liveContext = this.getDocumentContext?.();
+    if (liveContext && this.syncDocumentIdentity(liveContext.documentId)) {
+      return;
+    }
     this.isRendering = true;
     try {
       this.ensureSvgAttached();
@@ -2785,16 +3535,19 @@ var ReadingViewInstance = class {
       const previewWidth = Math.round(previewRect.width);
       const hostWidth = Math.round(this.svgHost.getBoundingClientRect().width);
       if (this.lastPreviewWidth > 0 && (Math.abs(previewWidth - this.lastPreviewWidth) > 1 || Math.abs(hostWidth - this.lastHostWidth) > 1)) {
-        this.anchorCache.clear();
+        this.docState.anchorCache.clear();
       }
       this.lastPreviewWidth = previewWidth;
       this.lastHostWidth = hostWidth;
-      if (this.docMetaDirty) {
-        const docText = this.getDocText?.();
-        if (typeof docText === "string") {
-          this.docArrowMeta = parseDocArrowMeta(docText);
-          this.docMetaDirty = false;
-        }
+      if (liveContext) {
+        this.docState.updateDocMeta(liveContext.docText);
+      }
+      if (this.docState.awaitingFreshDom || this.docState.docMetaResolved && this.docState.docArrowMeta.size === 0) {
+        this.docState.anchorCache.clear();
+        this.renderer.removeAllArrows();
+        this.lastSpecsCount = 0;
+        this.lastDomAnchorCount = 0;
+        return;
       }
       const settings = this.getSettings();
       const collections = this.collectAnchors();
@@ -2810,11 +3563,11 @@ var ReadingViewInstance = class {
       for (const col of collections) {
         domMap.set(col.identifier, col);
       }
-      const allIds = /* @__PURE__ */ new Set([...domMap.keys(), ...this.anchorCache.keys()]);
+      const allIds = this.docState.getRenderableArrowIds(domMap.keys());
       for (const id of allIds) {
         const domCol = domMap.get(id);
-        let cached = this.anchorCache.get(id);
-        const docMeta = this.docArrowMeta.get(id);
+        let cached = this.docState.anchorCache.get(id);
+        const docMeta = this.docState.docArrowMeta.get(id);
         let liveStartRect = null;
         let liveStartBlockLeft = null;
         if (domCol?.start) {
@@ -2841,21 +3594,21 @@ var ReadingViewInstance = class {
         const hasAnyDomEnd = Boolean(domCol && domCol.ends.length > 0);
         const allDomEndsHidden = hasAnyDomEnd && liveEnds.length === 0;
         if (startInDomButHidden || allDomEndsHidden) {
-          this.anchorCache.delete(id);
+          this.docState.anchorCache.delete(id);
           continue;
         }
         if (!domCol?.start && !hasAnyDomEnd && cached) {
           const staleStart = Boolean(cached.startRect && cached.startRect.top > hostHeight + 20);
           const staleEnds = cached.ends.length > 0 && cached.ends.every((e) => e.rect.top > hostHeight + 20);
           if (staleStart || staleEnds) {
-            this.anchorCache.delete(id);
+            this.docState.anchorCache.delete(id);
             continue;
           }
         }
         if (liveStartRect || liveEnds.length > 0) {
           if (!cached) {
             cached = { ends: [] };
-            this.anchorCache.set(id, cached);
+            this.docState.anchorCache.set(id, cached);
           }
           if (domCol?.start && liveStartRect) {
             cached.startArrowData = domCol.start.arrowData;
@@ -2901,7 +3654,7 @@ var ReadingViewInstance = class {
           if (domCol) {
             this.applyUnresolvedState(domCol);
           }
-          this.anchorCache.delete(id);
+          this.docState.anchorCache.delete(id);
           continue;
         }
         const effectiveColor = colorToEffectiveColor(effectiveStartData.color, settings);
@@ -3253,10 +4006,10 @@ var ReadingViewInstance = class {
       if (arrowData.isBoxClosing) {
         grouped[id].closings.push(item);
       } else if (arrowData.isStart) {
-        if (grouped[id].start && arrowData.isBox) {
-          grouped[id].ends.push(item);
-        } else {
+        if (!grouped[id].start) {
           grouped[id].start = item;
+        } else {
+          grouped[id].ends.push(item);
         }
       } else {
         grouped[id].ends.push(item);
@@ -3443,43 +4196,17 @@ var ReadingViewArrowsManager = class {
     }
     this.refreshRafId = requestAnimationFrame(() => {
       this.refreshRafId = null;
-      this.refreshAll();
+      this.refreshAll(false);
     });
     if (this.refreshTimeoutId !== null) {
       window.clearTimeout(this.refreshTimeoutId);
     }
     this.refreshTimeoutId = window.setTimeout(() => {
       this.refreshTimeoutId = null;
-      this.refreshAll();
+      this.refreshAll(true);
     }, 120);
   }
-  invalidateCaches() {
-    this.instances.forEach((instance) => instance.clearCache());
-  }
-  getDebugSnapshots() {
-    this.pruneDisconnected();
-    return Array.from(this.instances.values()).map((instance) => instance.getDebugSnapshot());
-  }
-  postProcess(el, ctx) {
-    const hasTokens = this.tokenizeAndWrap(el);
-    if (!hasTokens)
-      return;
-    const previewView = el.closest(".markdown-preview-view");
-    if (previewView instanceof HTMLElement) {
-      this.ensureInstance(previewView).scheduleRender();
-      return;
-    }
-    this.scheduleRefreshAll();
-    ctx.addChild(new ArrowPreviewRenderChild(el, () => {
-      const pv = el.closest(".markdown-preview-view");
-      if (pv instanceof HTMLElement) {
-        this.ensureInstance(pv).scheduleRender();
-      } else {
-        this.scheduleRefreshAll();
-      }
-    }));
-  }
-  refreshAll() {
+  handleFileOpen() {
     this.pruneDisconnected();
     this.workspace.iterateAllLeaves((leaf) => {
       if (!(leaf.view instanceof import_obsidian3.MarkdownView))
@@ -3488,11 +4215,94 @@ var ReadingViewArrowsManager = class {
       const previewView = view.containerEl.querySelector(".markdown-preview-view");
       if (!(previewView instanceof HTMLElement))
         return;
+      const existing = this.instances.get(previewView);
+      const nextDocId = view.file?.path ?? null;
+      const getDocCtx = () => ({
+        documentId: view.file?.path ?? null,
+        docText: view.getViewData()
+      });
+      if (existing && existing.isConnected()) {
+        existing.setDocumentContextProvider(getDocCtx);
+        existing.syncDocumentIdentity(nextDocId, false);
+      }
+    });
+    this.scheduleRefreshAll();
+  }
+  invalidateCaches(filePath) {
+    this.instances.forEach((instance) => {
+      if (filePath === void 0 || instance.getBoundDocumentId() === null || instance.getBoundDocumentId() === filePath) {
+        instance.clearCache();
+      }
+    });
+  }
+  getDebugSnapshots() {
+    this.pruneDisconnected();
+    return Array.from(this.instances.values()).map((instance) => instance.getDebugSnapshot());
+  }
+  postProcess(el, ctx) {
+    const sourcePath = ctx?.sourcePath || null;
+    const previewView = el.closest(".markdown-preview-view");
+    if (previewView instanceof HTMLElement && sourcePath) {
+      const existing = this.instances.get(previewView);
+      if (existing && existing.isConnected()) {
+        existing.syncDocumentIdentity(sourcePath, true);
+      }
+    }
+    const hasTokens = this.tokenizeAndWrap(el);
+    if (!hasTokens)
+      return;
+    if (previewView instanceof HTMLElement) {
+      const instance = this.ensureInstance(previewView);
+      if (sourcePath) {
+        instance.syncDocumentIdentity(sourcePath, true);
+      }
+      instance.scheduleRender();
+      return;
+    }
+    this.scheduleRefreshAll();
+    ctx.addChild(new ArrowPreviewRenderChild(el, () => {
+      const pv = el.closest(".markdown-preview-view");
+      if (pv instanceof HTMLElement) {
+        const existing = this.instances.get(pv);
+        if (existing && sourcePath && existing.getBoundDocumentId() !== null && existing.getBoundDocumentId() !== sourcePath) {
+          return;
+        }
+        const instance = this.ensureInstance(pv);
+        if (sourcePath) {
+          instance.syncDocumentIdentity(sourcePath, true);
+        }
+        instance.scheduleRender();
+      } else {
+        this.scheduleRefreshAll();
+      }
+    }));
+  }
+  refreshAll(allowCachedDomRelease = false) {
+    this.pruneDisconnected();
+    this.workspace.iterateAllLeaves((leaf) => {
+      if (!(leaf.view instanceof import_obsidian3.MarkdownView))
+        return;
+      const view = leaf.view;
+      const previewView = view.containerEl.querySelector(".markdown-preview-view");
+      if (!(previewView instanceof HTMLElement))
+        return;
+      const getDocCtx = () => ({
+        documentId: view.file?.path ?? null,
+        docText: view.getViewData()
+      });
+      const instance = this.ensureInstance(previewView, getDocCtx);
+      instance.syncDocumentIdentity(view.file?.path ?? null, allowCachedDomRelease);
+      if (allowCachedDomRelease) {
+        instance.markDomUpdated();
+      }
       const scanRoot = previewView.querySelector(".markdown-preview-sizer") ?? previewView;
       this.tokenizeAndWrap(scanRoot);
-      this.ensureInstance(previewView, () => view.getViewData()).scheduleRender();
+      instance.scheduleRender();
     });
     this.instances.forEach((instance) => {
+      if (allowCachedDomRelease) {
+        instance.markDomUpdated();
+      }
       instance.scheduleRender();
     });
   }
@@ -3508,18 +4318,18 @@ var ReadingViewArrowsManager = class {
     this.instances.forEach((instance) => instance.destroy());
     this.instances.clear();
   }
-  ensureInstance(previewView, getDocText) {
+  ensureInstance(previewView, getDocumentContext) {
     this.pruneDisconnected();
     const existing = this.instances.get(previewView);
     if (existing && existing.isConnected()) {
-      existing.setGetDocText(getDocText);
+      existing.setDocumentContextProvider(getDocumentContext);
       return existing;
     }
     if (existing) {
       existing.destroy();
       this.instances.delete(previewView);
     }
-    const created = new ReadingViewInstance(previewView, this.getSettings, (node) => this.tokenizeAndWrap(node), getDocText);
+    const created = new ReadingViewInstance(previewView, this.getSettings, (node) => this.tokenizeAndWrap(node), getDocumentContext);
     this.instances.set(previewView, created);
     return created;
   }
@@ -3581,35 +4391,28 @@ var ReadingViewArrowsManager = class {
     let foundAny = false;
     for (const textNode of textNodes) {
       const text = textNode.nodeValue || "";
-      ARROW_SOURCE_REGEX.lastIndex = 0;
-      let match;
+      const tokens = scanPlainTextArrowTokens(text);
+      if (tokens.length === 0)
+        continue;
       let lastIndex = 0;
       const fragment = document.createDocumentFragment();
-      let matchedThisNode = false;
-      while ((match = ARROW_SOURCE_REGEX.exec(text)) !== null) {
-        const raw = match[0];
-        const source = match[1];
-        if (!source.trim())
-          continue;
-        matchedThisNode = true;
-        foundAny = true;
-        if (match.index > lastIndex) {
-          fragment.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
+      foundAny = true;
+      for (const token of tokens) {
+        if (token.from > lastIndex) {
+          fragment.appendChild(document.createTextNode(text.slice(lastIndex, token.from)));
         }
         const span = document.createElement("span");
         span.className = RV_TOKEN_CLASS;
-        span.dataset.maSource = source;
-        span.dataset.maRaw = raw;
-        span.textContent = raw;
+        span.dataset.maSource = token.raw.slice(1, -1);
+        span.dataset.maRaw = token.raw;
+        span.textContent = token.raw;
         fragment.appendChild(span);
-        lastIndex = match.index + raw.length;
+        lastIndex = token.to;
       }
-      if (matchedThisNode) {
-        if (lastIndex < text.length) {
-          fragment.appendChild(document.createTextNode(text.slice(lastIndex)));
-        }
-        textNode.parentNode?.replaceChild(fragment, textNode);
+      if (lastIndex < text.length) {
+        fragment.appendChild(document.createTextNode(text.slice(lastIndex)));
       }
+      textNode.parentNode?.replaceChild(fragment, textNode);
     }
     return foundAny;
   }
@@ -3660,422 +4463,6 @@ var ReadingViewArrowsManager = class {
 
 // src/quickInsertModal.ts
 var import_obsidian4 = require("obsidian");
-
-// src/arrowDocumentOps.ts
-var ARROW_TOKEN_REGEX = /{([^{}\r\n]+)}/g;
-function isSpaceOrTab(ch) {
-  return ch === " " || ch === "	";
-}
-function isWhitespace(ch) {
-  return ch === " " || ch === "	" || ch === "\n" || ch === "\r";
-}
-function maskRangePreservingNewlines(text, start, end) {
-  let out = "";
-  for (let i = start; i < end; i++) {
-    const ch = text[i];
-    out += ch === "\n" || ch === "\r" ? ch : " ";
-  }
-  return out;
-}
-function maskExcludedMarkdown(docText) {
-  const n = docText.length;
-  const chunks = [];
-  let i = 0;
-  while (i < n) {
-    const atLineStart = i === 0 || docText[i - 1] === "\n";
-    if (atLineStart) {
-      let j = i;
-      while (j < n && isSpaceOrTab(docText[j])) {
-        j++;
-      }
-      const fenceChar = docText[j];
-      if (fenceChar === "`" || fenceChar === "~") {
-        let fenceEnd = j;
-        while (fenceEnd < n && docText[fenceEnd] === fenceChar) {
-          fenceEnd++;
-        }
-        const fenceLen = fenceEnd - j;
-        if (fenceLen >= 3) {
-          let lineEnd = docText.indexOf("\n", fenceEnd);
-          if (lineEnd === -1)
-            lineEnd = n;
-          const infoString = docText.slice(fenceEnd, lineEnd);
-          const isValidFence = fenceChar === "~" || !infoString.includes("`");
-          if (isValidFence) {
-            let pos = lineEnd < n ? lineEnd + 1 : n;
-            let blockEnd = pos;
-            while (pos < n) {
-              let nextLineEnd = docText.indexOf("\n", pos);
-              if (nextLineEnd === -1)
-                nextLineEnd = n;
-              let k = pos;
-              while (k < nextLineEnd && isSpaceOrTab(docText[k])) {
-                k++;
-              }
-              let closeEnd = k;
-              while (closeEnd < nextLineEnd && docText[closeEnd] === fenceChar) {
-                closeEnd++;
-              }
-              const closeLen = closeEnd - k;
-              let tail = closeEnd;
-              while (tail < nextLineEnd && (isSpaceOrTab(docText[tail]) || docText[tail] === "\r")) {
-                tail++;
-              }
-              blockEnd = nextLineEnd < n ? nextLineEnd + 1 : n;
-              pos = blockEnd;
-              if (closeLen >= fenceLen && tail === nextLineEnd) {
-                break;
-              }
-            }
-            chunks.push(maskRangePreservingNewlines(docText, i, blockEnd));
-            i = blockEnd;
-            continue;
-          }
-        }
-      }
-    }
-    const ch = docText[i];
-    if (ch === "\\" && i + 1 < n) {
-      const next = docText[i + 1];
-      if (next === "\\" || next === "$" || next === "`") {
-        chunks.push(ch, next);
-        i += 2;
-        continue;
-      }
-    }
-    if (ch === "`") {
-      let tickEnd = i;
-      while (tickEnd < n && docText[tickEnd] === "`") {
-        tickEnd++;
-      }
-      const tickCount = tickEnd - i;
-      let k = tickEnd;
-      let closeEnd = -1;
-      while (k < n) {
-        if (docText[k] === "\n") {
-          const nextCharIdx = docText[k + 1] === "\r" ? k + 2 : k + 1;
-          if (nextCharIdx < n && docText[nextCharIdx] === "\n") {
-            break;
-          }
-          k++;
-          continue;
-        }
-        if (docText[k] === "`") {
-          let runEnd = k;
-          while (runEnd < n && docText[runEnd] === "`") {
-            runEnd++;
-          }
-          if (runEnd - k === tickCount) {
-            closeEnd = runEnd;
-            break;
-          }
-          k = runEnd;
-          continue;
-        }
-        k++;
-      }
-      if (closeEnd !== -1) {
-        chunks.push(maskRangePreservingNewlines(docText, i, closeEnd));
-        i = closeEnd;
-      } else {
-        chunks.push(docText.slice(i, tickEnd));
-        i = tickEnd;
-      }
-      continue;
-    }
-    if (ch === "$" && i + 1 < n && docText[i + 1] === "$") {
-      let k = i + 2;
-      let closeEnd = -1;
-      while (k < n) {
-        if (docText[k] === "\\" && k + 1 < n) {
-          k += 2;
-          continue;
-        }
-        if (docText[k] === "$" && k + 1 < n && docText[k + 1] === "$") {
-          closeEnd = k + 2;
-          break;
-        }
-        k++;
-      }
-      if (closeEnd !== -1) {
-        chunks.push(maskRangePreservingNewlines(docText, i, closeEnd));
-        i = closeEnd;
-      } else {
-        chunks.push("$$");
-        i += 2;
-      }
-      continue;
-    }
-    if (ch === "$" && i + 1 < n && !isWhitespace(docText[i + 1])) {
-      let k = i + 1;
-      let closeEnd = -1;
-      while (k < n && docText[k] !== "\n" && docText[k] !== "\r") {
-        if (docText[k] === "\\" && k + 1 < n) {
-          k += 2;
-          continue;
-        }
-        if (docText[k] === "$") {
-          if (k + 1 < n && docText[k + 1] === "$") {
-            break;
-          }
-          if (!isWhitespace(docText[k - 1])) {
-            closeEnd = k + 1;
-            break;
-          }
-        }
-        k++;
-      }
-      if (closeEnd !== -1) {
-        chunks.push(maskRangePreservingNewlines(docText, i, closeEnd));
-        i = closeEnd;
-      } else {
-        chunks.push("$");
-        i += 1;
-      }
-      continue;
-    }
-    chunks.push(ch);
-    i++;
-  }
-  return chunks.join("");
-}
-function scanDocumentArrowTokens(docText) {
-  const masked = maskExcludedMarkdown(docText);
-  const tokens = [];
-  ARROW_TOKEN_REGEX.lastIndex = 0;
-  let match;
-  while ((match = ARROW_TOKEN_REGEX.exec(masked)) !== null) {
-    const from = match.index;
-    const to = from + match[0].length;
-    const raw = docText.slice(from, to);
-    const data = arrowSourceToArrowIdentifierData(raw.slice(1, -1));
-    if (!data.identifier || !data.identifier.trim())
-      continue;
-    tokens.push({ from, to, raw, data });
-  }
-  return tokens;
-}
-function classifyArrowTokensForId(tokens, targetId) {
-  let start = null;
-  const ends = [];
-  const boxClosings = [];
-  for (const token of tokens) {
-    if (token.data.identifier !== targetId)
-      continue;
-    if (token.data.isBoxClosing) {
-      boxClosings.push(token);
-    } else if (token.data.isStart) {
-      if (start && token.data.isBox) {
-        ends.push(token);
-      } else if (!start) {
-        start = token;
-      } else {
-        ends.push(token);
-      }
-    } else {
-      ends.push(token);
-    }
-  }
-  return { start, ends, boxClosings };
-}
-function findArrowIdAtOffset(docText, offset) {
-  if (offset < 0 || offset > docText.length) {
-    return null;
-  }
-  const tokens = scanDocumentArrowTokens(docText);
-  for (const token of tokens) {
-    if (offset >= token.from && offset <= token.to) {
-      return token.data.identifier;
-    }
-  }
-  const openBoxesById = /* @__PURE__ */ new Map();
-  let bestMatch = null;
-  for (const token of tokens) {
-    const id = token.data.identifier;
-    if (token.data.isBoxClosing) {
-      const stack = openBoxesById.get(id);
-      if (stack && stack.length > 0) {
-        const openToken = stack.pop();
-        if (offset >= openToken.from && offset <= token.to) {
-          const spanLen = token.to - openToken.from;
-          if (!bestMatch || spanLen < bestMatch.spanLen) {
-            bestMatch = { id, spanLen };
-          }
-        }
-      }
-    } else if (token.data.isBox) {
-      let stack = openBoxesById.get(id);
-      if (!stack) {
-        stack = [];
-        openBoxesById.set(id, stack);
-      }
-      stack.push(token);
-    }
-  }
-  return bestMatch ? bestMatch.id : null;
-}
-function getArrowEditInitialState(docText, targetId) {
-  if (!targetId)
-    return null;
-  const tokens = scanDocumentArrowTokens(docText);
-  const { start, ends } = classifyArrowTokensForId(tokens, targetId);
-  if (!start)
-    return null;
-  const data = start.data;
-  const isBox = Boolean(data.isBox);
-  const baseType = data.type || MARGIN;
-  const arrowType = isBox ? baseType === MARGIN ? BOX : `${baseType},${BOX}` : baseType;
-  return {
-    identifier: data.identifier,
-    color: data.color ?? "",
-    boxColor: data.boxColor ?? "",
-    arrowType,
-    isBox,
-    track: data.track !== void 0 ? String(data.track) : "",
-    arrowhead: data.arrowArrowhead === ARROW ? "double" : "default",
-    lineStyle: data.lineStyle ?? "solid",
-    label: data.label ?? "",
-    labelOrientation: data.labelOrientation,
-    endCount: ends.length
-  };
-}
-function buildEditArrowChanges(docText, oldId, updatedStart, newId, defaultOrientation) {
-  if (!oldId)
-    return [];
-  const sanitizedNewId = newId.trim() || oldId;
-  const tokens = scanDocumentArrowTokens(docText);
-  const { start, ends, boxClosings } = classifyArrowTokensForId(tokens, oldId);
-  if (!start && ends.length === 0 && boxClosings.length === 0) {
-    return [];
-  }
-  const newIsBox = Boolean(updatedStart.isBox || updatedStart.type && updatedStart.type.toLowerCase().includes(BOX));
-  const matchedClosingByOpen = /* @__PURE__ */ new Map();
-  const openStack = [];
-  for (const token of tokens) {
-    if (token.data.identifier !== oldId)
-      continue;
-    if (token.data.isBoxClosing) {
-      if (openStack.length > 0) {
-        const openToken = openStack.pop();
-        matchedClosingByOpen.set(openToken, token);
-      }
-    } else if (token.data.isBox) {
-      openStack.push(token);
-    }
-  }
-  const changes = [];
-  const closeTag = `{/${sanitizedNewId}}`;
-  if (start) {
-    const preservedOpacity = updatedStart.opacity !== void 0 ? updatedStart.opacity : start.data.opacity > 0 && start.data.opacity < 1 ? start.data.opacity : void 0;
-    let serializedStart = serializeArrowStartTag({
-      ...updatedStart,
-      identifier: sanitizedNewId,
-      opacity: preservedOpacity
-    }, defaultOrientation);
-    if (newIsBox && !matchedClosingByOpen.has(start)) {
-      serializedStart += closeTag;
-    }
-    if (serializedStart !== start.raw) {
-      changes.push({
-        from: start.from,
-        to: start.to,
-        insert: serializedStart
-      });
-    }
-  }
-  for (const end of ends) {
-    const endBoxColor = end.data.boxColor ?? (end.data.isStart ? end.data.color : void 0);
-    let serializedEnd = serializeArrowEndTag({
-      identifier: sanitizedNewId,
-      isBox: newIsBox,
-      arrowArrowhead: end.data.arrowArrowhead,
-      boxColor: endBoxColor
-    });
-    if (newIsBox && !matchedClosingByOpen.has(end)) {
-      serializedEnd += closeTag;
-    }
-    if (serializedEnd !== end.raw) {
-      changes.push({
-        from: end.from,
-        to: end.to,
-        insert: serializedEnd
-      });
-    }
-  }
-  for (const closing of boxClosings) {
-    const insert = newIsBox ? closeTag : "";
-    if (insert !== closing.raw) {
-      changes.push({
-        from: closing.from,
-        to: closing.to,
-        insert
-      });
-    }
-  }
-  changes.sort((a, b) => a.from - b.from);
-  return changes;
-}
-function buildDeleteArrowChanges(docText, targetId) {
-  if (!targetId)
-    return [];
-  const tokens = scanDocumentArrowTokens(docText);
-  const targetTokens = tokens.filter((t) => t.data.identifier === targetId);
-  if (targetTokens.length === 0)
-    return [];
-  const rawRanges = [];
-  for (const token of targetTokens) {
-    let from = token.from;
-    let to = token.to;
-    const isBoxTag = Boolean(token.data.isBox || token.data.isBoxClosing);
-    if (!isBoxTag) {
-      const prevChar = from > 0 ? docText[from - 1] : "";
-      const nextChar = to < docText.length ? docText[to] : "";
-      if (prevChar === " " && nextChar === " ") {
-        to += 1;
-      } else if (prevChar === " " && (to === docText.length || nextChar === "\n" || nextChar === "\r")) {
-        const charBeforeSpace = from >= 2 ? docText[from - 2] : "\n";
-        if (charBeforeSpace !== "\n" && charBeforeSpace !== "\r" && charBeforeSpace !== " " && charBeforeSpace !== "	") {
-          from -= 1;
-        }
-      } else if ((from === 0 || prevChar === "\n" || prevChar === "\r") && nextChar === " ") {
-        to += 1;
-      }
-    }
-    rawRanges.push({ from, to, cleanSpaces: !isBoxTag });
-  }
-  rawRanges.sort((a, b) => a.from - b.from || a.to - b.to);
-  const merged = [];
-  for (const range of rawRanges) {
-    const prev = merged[merged.length - 1];
-    if (prev && range.from <= prev.to) {
-      prev.to = Math.max(prev.to, range.to);
-      prev.cleanSpaces = prev.cleanSpaces || range.cleanSpaces;
-      prev.mergedCount += 1;
-    } else {
-      merged.push({ ...range, mergedCount: 1 });
-    }
-  }
-  for (let idx = 0; idx < merged.length; idx++) {
-    const range = merged[idx];
-    if (!range.cleanSpaces && range.mergedCount < 2)
-      continue;
-    const prevChar = range.from > 0 ? docText[range.from - 1] : "";
-    const nextChar = range.to < docText.length ? docText[range.to] : "";
-    const nextRangeFrom = idx + 1 < merged.length ? merged[idx + 1].from : docText.length;
-    if (prevChar === " " && nextChar === " " && range.to + 1 <= nextRangeFrom) {
-      range.to += 1;
-    } else if (prevChar === " " && (range.to === docText.length || nextChar === "\n" || nextChar === "\r")) {
-      const prevRangeTo = idx > 0 ? merged[idx - 1].to : 0;
-      const charBeforeSpace = range.from >= 2 ? docText[range.from - 2] : "\n";
-      if (range.from - 1 >= prevRangeTo && charBeforeSpace !== "\n" && charBeforeSpace !== "\r" && charBeforeSpace !== " " && charBeforeSpace !== "	") {
-        range.from -= 1;
-      }
-    }
-  }
-  return merged.map(({ from, to }) => ({ from, to, insert: "" }));
-}
-
-// src/quickInsertModal.ts
 var COLOR_PRESETS = [
   { label: "Blue", value: "#1e90ff", swatch: "#1e90ff" },
   { label: "Red", value: "#ef4444", swatch: "#ef4444" },
@@ -4099,10 +4486,10 @@ function scanNoteArrowIds(docText) {
     if (data.isBoxClosing)
       continue;
     if (data.isStart) {
-      if (starts.has(data.identifier) && data.isBox) {
-        endedIds.add(data.identifier);
-      } else {
+      if (!starts.has(data.identifier)) {
         starts.set(data.identifier, { isBox: Boolean(data.isBox) });
+      } else {
+        endedIds.add(data.identifier);
       }
     } else {
       endedIds.add(data.identifier);
@@ -4147,7 +4534,7 @@ function insertMatchingArrowEnd(editor, plugin) {
   const selection = editor.getSelection();
   if (isBox) {
     const openTag = serializeArrowEndTag({ identifier: targetId, isBox: true });
-    const closeTag = `{/${targetId}}`;
+    const closeTag = serializeArrowBoxClosingTag(targetId);
     if (selection) {
       editor.replaceSelection(`${openTag}${selection}${closeTag}`);
     } else {
@@ -4170,13 +4557,14 @@ function applyAtomicTextChanges(editor, changes) {
     cm.dispatch({ changes });
     return true;
   }
-  const sortedDesc = [...changes].sort((a, b) => b.from - a.from);
-  for (const change of sortedDesc) {
-    const fromPos = editor.offsetToPos(change.from);
-    const toPos = editor.offsetToPos(change.to);
-    editor.replaceRange(change.insert, fromPos, toPos);
+  return false;
+}
+function executeEditArrow(editor, oldId, updatedStart, newId, defaultOrientation) {
+  const changes = buildEditArrowChanges(editor.getValue(), oldId, updatedStart, newId, defaultOrientation);
+  if (changes.length === 0) {
+    return "no-changes";
   }
-  return true;
+  return applyAtomicTextChanges(editor, changes) ? "applied" : "unavailable";
 }
 function executeDeleteArrow(editor, targetId) {
   const changes = buildDeleteArrowChanges(editor.getValue(), targetId);
@@ -4184,7 +4572,10 @@ function executeDeleteArrow(editor, targetId) {
     new import_obsidian4.Notice(`No tags found for arrow: ${targetId}`);
     return false;
   }
-  applyAtomicTextChanges(editor, changes);
+  if (!applyAtomicTextChanges(editor, changes)) {
+    new import_obsidian4.Notice(`Cannot delete arrow "${targetId}": atomic editor transaction unavailable.`);
+    return false;
+  }
   new import_obsidian4.Notice(`Deleted arrow: ${targetId}`);
   return true;
 }
@@ -4520,11 +4911,12 @@ var QuickInsertArrowModal = class extends import_obsidian4.Modal {
         return;
       }
       const { input, isBox } = this.buildStartTagInput(newId);
-      const changes = buildEditArrowChanges(this.editor.getValue(), this.editTargetId, input, newId, this.getDefaultLabelOrientationForType(this.arrowType));
-      if (changes.length === 0) {
+      const result = executeEditArrow(this.editor, this.editTargetId, input, newId, this.getDefaultLabelOrientationForType(this.arrowType));
+      if (result === "no-changes") {
         new import_obsidian4.Notice(`No changes made to arrow: ${this.editTargetId}`);
+      } else if (result === "unavailable") {
+        new import_obsidian4.Notice(`Cannot update arrow "${this.editTargetId}": atomic editor transaction unavailable.`);
       } else {
-        applyAtomicTextChanges(this.editor, changes);
         this.plugin.lastInsertedArrow = { id: newId, isBox };
         if (newId !== this.editTargetId) {
           new import_obsidian4.Notice(`Updated arrow: ${this.editTargetId} \u2192 ${newId}`);
@@ -4541,7 +4933,7 @@ var QuickInsertArrowModal = class extends import_obsidian4.Modal {
       const { input, isBox } = this.buildStartTagInput(id);
       const openTag = serializeArrowStartTag(input, this.getDefaultLabelOrientationForType(this.arrowType));
       if (isBox) {
-        const closeTag = `{/${id}}`;
+        const closeTag = serializeArrowBoxClosingTag(id);
         if (selection) {
           this.editor.replaceSelection(`${openTag}${selection}${closeTag}`);
         } else {
@@ -4562,7 +4954,7 @@ var QuickInsertArrowModal = class extends import_obsidian4.Modal {
         arrowArrowhead: this.arrowhead === "no-arrow" ? "no-arrow" : void 0
       });
       if (isBox) {
-        const closeTag = `{/${id}}`;
+        const closeTag = serializeArrowBoxClosingTag(id);
         if (selection) {
           this.editor.replaceSelection(`${endTag}${selection}${closeTag}`);
         } else {
@@ -4707,17 +5099,13 @@ var ArrowsPlugin = class extends import_obsidian5.Plugin {
       this.readingViewManager.scheduleRefreshAll();
     }));
     this.registerEvent(this.app.workspace.on("file-open", () => {
-      this.readingViewManager.invalidateCaches();
-      this.readingViewManager.scheduleRefreshAll();
+      this.readingViewManager.handleFileOpen();
     }));
     this.registerEvent(this.app.workspace.on("editor-change", () => {
-      this.readingViewManager.invalidateCaches();
+      this.readingViewManager.invalidateCaches(this.app.workspace.getActiveFile()?.path);
     }));
     this.registerEvent(this.app.vault.on("modify", (file) => {
-      const activeFile = this.app.workspace.getActiveFile();
-      if (activeFile && file.path === activeFile.path) {
-        this.readingViewManager.invalidateCaches();
-      }
+      this.readingViewManager.invalidateCaches(file.path);
     }));
     this.app.workspace.onLayoutReady(() => {
       this.readingViewManager.scheduleRefreshAll();
@@ -4798,12 +5186,7 @@ var ArrowsPlugin = class extends import_obsidian5.Plugin {
   }
   async loadSettings() {
     const loadedData = await this.loadData();
-    this.settings = Object.assign({}, DEFAULT_SETTINGS, loadedData);
-    if (!Array.isArray(this.settings.presets) || this.settings.presets.length === 0) {
-      this.settings.presets = DEFAULT_PRESETS.map((p) => ({ ...p }));
-    } else {
-      this.settings.presets = this.settings.presets.map((p) => ({ ...p }));
-    }
+    this.settings = normalizeLoadedSettings(loadedData);
   }
   async saveSettings() {
     await this.saveData(this.settings);

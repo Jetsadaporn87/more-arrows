@@ -1,6 +1,10 @@
 import { Editor, Plugin } from 'obsidian';
 import { Extension } from '@codemirror/state';
-import { ArrowsSettingTab, ArrowsPluginSettings, DEFAULT_PRESETS, DEFAULT_SETTINGS } from "./settings";
+import {
+	ArrowsSettingTab,
+	ArrowsPluginSettings,
+	normalizeLoadedSettings
+} from "./settings";
 import { arrowsViewPlugin, refreshAllArrows } from "./arrowsViewPlugin";
 import { ArrowsDebugSnapshot } from "./arrowsManager";
 import { getArrowsConfigExtension, reconfigureArrowsConfig } from './arrowsConfig';
@@ -55,23 +59,19 @@ export default class ArrowsPlugin extends Plugin {
 
 		this.registerEvent(
 			this.app.workspace.on("file-open", () => {
-				this.readingViewManager.invalidateCaches();
-				this.readingViewManager.scheduleRefreshAll();
+				this.readingViewManager.handleFileOpen();
 			})
 		);
 
 		this.registerEvent(
 			this.app.workspace.on("editor-change", () => {
-				this.readingViewManager.invalidateCaches();
+				this.readingViewManager.invalidateCaches(this.app.workspace.getActiveFile()?.path);
 			})
 		);
 
 		this.registerEvent(
 			this.app.vault.on("modify", (file) => {
-				const activeFile = this.app.workspace.getActiveFile();
-				if (activeFile && file.path === activeFile.path) {
-					this.readingViewManager.invalidateCaches();
-				}
+				this.readingViewManager.invalidateCaches(file.path);
 			})
 		);
 
@@ -162,12 +162,7 @@ export default class ArrowsPlugin extends Plugin {
 
 	async loadSettings() {
 		const loadedData = await this.loadData();
-		this.settings = Object.assign({}, DEFAULT_SETTINGS, loadedData);
-		if (!Array.isArray(this.settings.presets) || this.settings.presets.length === 0) {
-			this.settings.presets = DEFAULT_PRESETS.map((p) => ({ ...p }));
-		} else {
-			this.settings.presets = this.settings.presets.map((p) => ({ ...p }));
-		}
+		this.settings = normalizeLoadedSettings(loadedData);
 	}
 
 	async saveSettings() {

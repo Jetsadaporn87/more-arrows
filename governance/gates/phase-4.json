@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "id": "phase-4",
+  "name": "Semantic Knowledge",
+  "scope": [
+    "Node Identity",
+    "Semantic Relationships",
+    "Relationship Graph",
+    "JSON Export"
+  ],
+  "checks": [
+    {
+      "id": "automated-check",
+      "method": "command",
+      "command": "npm-check",
+      "role": "tool",
+      "criteria": "npm run check exits 0 (TypeScript and all regression tests)."
+    },
+    {
+      "id": "semantic-review",
+      "method": "attestation",
+      "role": "reviewer",
+      "criteria": "Approved anchor contract implemented; identity independent of edge, legacy syntax remains readable; graph/export deterministic and distinguish unknown relationships from asserted ones."
+    },
+    {
+      "id": "graph-runtime",
+      "method": "attestation",
+      "role": "owner",
+      "criteria": "Verify graph selection/navigation, semantic editing, exported JSON and backward compatibility in actual Obsidian."
+    }
+  ]
+}

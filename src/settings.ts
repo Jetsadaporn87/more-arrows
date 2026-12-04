@@ -62,6 +62,90 @@ export const DEFAULT_SETTINGS: ArrowsPluginSettings = {
 	presets: DEFAULT_PRESETS.map(p => ({ ...p }))
 }
 
+const VALID_LINE_STYLES: ReadonlySet<string> = new Set(["solid", "dashed", "dotted"]);
+const VALID_ARROW_TYPES: ReadonlySet<string> = new Set([
+	"margin",
+	"diagonal",
+	"straight",
+	"box",
+	"margin,box",
+	"diagonal,box",
+	"straight,box"
+]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function normalizePreset(raw: unknown): ArrowPreset | null {
+	if (!isPlainRecord(raw)) return null;
+	if (typeof raw.id !== "string" || !raw.id.trim()) return null;
+	if (typeof raw.name !== "string" || !raw.name.trim()) return null;
+	if (typeof raw.color !== "string" || !raw.color.trim()) return null;
+	if (typeof raw.arrowType !== "string" || !raw.arrowType.trim()) return null;
+
+	const arrowType = raw.arrowType
+		.split(",")
+		.map((part) => part.trim().toLowerCase())
+		.filter(Boolean)
+		.join(",");
+	if (!VALID_ARROW_TYPES.has(arrowType)) return null;
+
+	const rawLineStyle =
+		typeof raw.lineStyle === "string" ? raw.lineStyle.trim().toLowerCase() : "solid";
+	const lineStyle: ArrowLineStyle = VALID_LINE_STYLES.has(rawLineStyle)
+		? (rawLineStyle as ArrowLineStyle)
+		: "solid";
+
+	const arrowhead: "default" | "double" = raw.arrowhead === "double" ? "double" : "default";
+
+	const normalized: ArrowPreset = {
+		id: raw.id.trim(),
+		name: raw.name.trim(),
+		color: raw.color.trim(),
+		arrowType,
+		lineStyle,
+		arrowhead
+	};
+
+	if (typeof raw.boxColor === "string" && raw.boxColor.trim()) {
+		normalized.boxColor = raw.boxColor.trim();
+	}
+
+	if (raw.labelOrientation === "horizontal" || raw.labelOrientation === "vertical") {
+		normalized.labelOrientation = raw.labelOrientation;
+	}
+
+	return normalized;
+}
+
+export function migratePresets(rawPresets: unknown): ArrowPreset[] {
+	if (!Array.isArray(rawPresets)) {
+		return DEFAULT_PRESETS.map((p) => ({ ...p }));
+	}
+	if (rawPresets.length === 0) {
+		return [];
+	}
+
+	const normalized: ArrowPreset[] = [];
+	for (const entry of rawPresets) {
+		const preset = normalizePreset(entry);
+		if (!preset) {
+			return DEFAULT_PRESETS.map((p) => ({ ...p }));
+		}
+		normalized.push(preset);
+	}
+
+	return normalized;
+}
+
+export function normalizeLoadedSettings(loadedData: unknown): ArrowsPluginSettings {
+	const raw = isPlainRecord(loadedData) ? loadedData : {};
+	return Object.assign({}, DEFAULT_SETTINGS, raw, {
+		presets: migratePresets(raw.presets)
+	});
+}
+
 
 export class ArrowsSettingTab extends PluginSettingTab {
 	plugin: ArrowsPlugin;

@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "id": "phase-5",
+  "name": "Cross-Document Connections",
+  "scope": [
+    "Cross-note anchors",
+    "Cross-note navigation",
+    "Split view rendering"
+  ],
+  "checks": [
+    {
+      "id": "automated-check",
+      "method": "command",
+      "command": "npm-check",
+      "role": "tool",
+      "criteria": "npm run check exits 0 (TypeScript and all regression tests)."
+    },
+    {
+      "id": "cross-note-review",
+      "method": "attestation",
+      "role": "reviewer",
+      "criteria": "Rename/move/delete and missing endpoints handled; source-of-truth contract maintained; cross-file edits have explicit rollback/failure behavior; split-view overlay scoped."
+    },
+    {
+      "id": "cross-note-runtime",
+      "method": "attestation",
+      "role": "owner",
+      "criteria": "Verify same-vault cross-note creation/navigation, split view on supported desktop and mobile fallback; verify no unrelated note mutation."
+    }
+  ]
+}

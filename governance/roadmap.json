@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 1,
+  "project": "MoreArrows",
+  "baselineCommit": "582b0e1b4a1053b19f41380da5a686c26749553e",
+  "phases": [
+    {
+      "id": "phase-0",
+      "name": "Foundation & Stabilization",
+      "gate": "gates/phase-0.json",
+      "dependsOn": []
+    },
+    {
+      "id": "phase-1",
+      "name": "Interaction System",
+      "gate": "gates/phase-1.json",
+      "dependsOn": [
+        "phase-0"
+      ]
+    },
+    {
+      "id": "phase-2",
+      "name": "Connection Management",
+      "gate": "gates/phase-2.json",
+      "dependsOn": [
+        "phase-1"
+      ]
+    },
+    {
+      "id": "phase-3",
+      "name": "Intelligent Visualization",
+      "gate": "gates/phase-3.json",
+      "dependsOn": [
+        "phase-2"
+      ]
+    },
+    {
+      "id": "phase-4",
+      "name": "Semantic Knowledge",
+      "gate": "gates/phase-4.json",
+      "dependsOn": [
+        "phase-3"
+      ]
+    },
+    {
+      "id": "phase-5",
+      "name": "Cross-Document Connections",
+      "gate": "gates/phase-5.json",
+      "dependsOn": [
+        "phase-4"
+      ]
+    }
+  ]
+}

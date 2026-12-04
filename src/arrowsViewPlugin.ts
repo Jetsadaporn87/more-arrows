@@ -1,37 +1,69 @@
 import { EditorState, StateEffect } from "@codemirror/state";
 import { EditorView, ViewUpdate, Decoration, DecorationSet, ViewPlugin, WidgetType } from "@codemirror/view";
-import { MatchDecoratorAll } from "./matchDecoratorAll";
 import { ArrowsManager } from "./arrowsManager";
-import { ArrowIdentifierData, ArrowIdentifierPosData, ArrowIdentifierCollection, arrowSourceToArrowIdentifierData, arrowIdentifierCollectionIsResolved, rangeWithinExcludedContext, colorToEffectiveColor } from './utils';
+import { ArrowIdentifierData, ArrowIdentifierPosData, ArrowIdentifierCollection, arrowIdentifierCollectionIsResolved, rangeWithinExcludedContext, colorToEffectiveColor } from './utils';
 import * as constants from "./consts";
+import { scanDocumentArrowTokens } from "./arrowDocumentOps";
 import { getArrowConfigFromView } from "./arrowsConfig";
 
-const arrowSourceRegex = /{([^{}]+)}/g;
+export const refreshAllArrows = StateEffect.define();
 
-const arrowIdentifierHighlighter = new MatchDecoratorAll({
-    regexp: arrowSourceRegex,
-    decoration: (match) => {
-        const arrowSource = match[1];
-        const arrowData = arrowSourceToArrowIdentifierData(arrowSource);
+export function scanLivePreviewArrowPosData(state: EditorState): ArrowIdentifierPosData[] {
+    const tokens = scanDocumentArrowTokens(state.doc.toString());
+    const arrowIdentifierPosData: ArrowIdentifierPosData[] = [];
 
-        const startOrEnd = "";
-        const className = constants.ARROW_IDENTIFIER_CLASS + " " + startOrEnd;
-
-        return Decoration.mark({
-            tagName: "span",
-            class: className,
-            arrowIdentifierData: arrowData
+    for (const token of tokens) {
+        if (rangeWithinExcludedContext(token.from, token.to, state)) {
+            continue;
+        }
+        arrowIdentifierPosData.push({
+            from: token.from,
+            to: token.to,
+            arrowData: token.data
         });
     }
-});
 
-export const refreshAllArrows = StateEffect.define();
+    return arrowIdentifierPosData;
+}
+
+export function collectArrowIdentifierPosData(arrowIdentifierPosData: ArrowIdentifierPosData[]): ArrowIdentifierCollection[] {
+    const result: {[identifier: string]: ArrowIdentifierCollection} = {};
+
+    for (const arrowIdentifierPos of arrowIdentifierPosData) {
+        const arrowData = arrowIdentifierPos.arrowData;
+        const identifier = arrowData.identifier;
+        const isStart = arrowData.isStart;
+        const isBoxClosing = arrowData.isBoxClosing;
+
+        // Group by identifier
+        if (!(identifier in result)) {
+            result[identifier] = {identifier: identifier, ends: [], boxClosings: []};
+        }
+
+        if (isBoxClosing) {
+            // This is a box closing tag like {/arrow-id}
+            result[identifier].boxClosings.push(arrowIdentifierPos);
+        }
+        else if (isStart) {
+            // First start tag in document order is canonical; subsequent starts with the same ID are treated as ends
+            if (!result[identifier].start) {
+                result[identifier].start = arrowIdentifierPos;
+            } else {
+                result[identifier].ends.push(arrowIdentifierPos);
+            }
+        }
+        else {
+            result[identifier].ends.push(arrowIdentifierPos);
+        }
+    }
+
+    return Object.values(result);
+}
 
 export class ArrowsViewPlugin {
     svgHost: HTMLElement;
     svg: SVGSVGElement;
     arrowsManager: ArrowsManager;
-    arrowIdentifierRanges: DecorationSet;
     arrowIdentifierCollections: ArrowIdentifierCollection[];
     decorations: DecorationSet;
     private resizeObserver: ResizeObserver | null = null;
@@ -82,13 +114,12 @@ export class ArrowsViewPlugin {
     }
 
     initialiseArrows(view: EditorView) {
-        this.arrowIdentifierRanges = arrowIdentifierHighlighter.createDeco(view);
         this.decorations = Decoration.none;
 
         // Wait until syntaxTree is ready and widgets have been rendered in the DOM to draw arrows
         queueMicrotask(() => {
             if (!this.svg.isConnected) return;
-            const posData = this.arrowIdentifierRangesToArrowIdentifierPosData(this.arrowIdentifierRanges, view.state);
+            const posData = scanLivePreviewArrowPosData(view.state);
             this.arrowIdentifierCollections = this.collectArrowIdentifierPosData(posData);
             const decos = this.arrowIdentifierCollectionsToDecos(this.arrowIdentifierCollections, view);
             this.decorations = decos;
@@ -113,11 +144,18 @@ export class ArrowsViewPlugin {
             return;
         }
 
-        if (update.docChanged || update.selectionSet) {
-            // Update decorations when document text or selection changes
-            this.arrowIdentifierRanges = arrowIdentifierHighlighter.updateDeco(update, this.arrowIdentifierRanges);
-            const posData = this.arrowIdentifierRangesToArrowIdentifierPosData(this.arrowIdentifierRanges, update.state);
+        if (update.docChanged) {
+            // Rescan document tokens via centralized scanner when document text changes
+            const posData = scanLivePreviewArrowPosData(update.state);
             this.arrowIdentifierCollections = this.collectArrowIdentifierPosData(posData);
+            const decos = this.arrowIdentifierCollectionsToDecos(this.arrowIdentifierCollections, update.view);
+            this.decorations = decos;
+        } else if (update.selectionSet) {
+            // Rebuild decorations for cursor reveal/hide without re-scanning unchanged text
+            if (!this.arrowIdentifierCollections) {
+                const posData = scanLivePreviewArrowPosData(update.state);
+                this.arrowIdentifierCollections = this.collectArrowIdentifierPosData(posData);
+            }
             const decos = this.arrowIdentifierCollectionsToDecos(this.arrowIdentifierCollections, update.view);
             this.decorations = decos;
         }
@@ -141,65 +179,8 @@ export class ArrowsViewPlugin {
         this.svg.remove();
     }
 
-    arrowIdentifierRangesToArrowIdentifierPosData(arrowIdentifierRanges: DecorationSet, state: EditorState): ArrowIdentifierPosData[] {
-        const rangeCursor = arrowIdentifierRanges.iter();
-        const arrowIdentifierPosData: ArrowIdentifierPosData[] = [];
-
-        while (rangeCursor.value != null) {
-            const from = rangeCursor.from;
-            const to = rangeCursor.to;
-
-            if (rangeWithinExcludedContext(from, to, state)) {
-                rangeCursor.next();
-                continue;
-            }
-
-            const arrowData = rangeCursor.value.spec.arrowIdentifierData;
-            if (!arrowData) {
-                rangeCursor.next();
-                continue;
-            }
-
-            arrowIdentifierPosData.push({from: from, to: to, arrowData: arrowData});
-            rangeCursor.next();
-        }
-
-        return arrowIdentifierPosData;
-    }
-
     collectArrowIdentifierPosData(arrowIdentifierPosData: ArrowIdentifierPosData[]): ArrowIdentifierCollection[] {
-        const result: {[identifier: string]: ArrowIdentifierCollection} = {};
-
-        for (const arrowIdentifierPos of arrowIdentifierPosData) {
-            const arrowData = arrowIdentifierPos.arrowData;
-            const identifier = arrowData.identifier;
-            const isStart = arrowData.isStart;
-            const isBoxClosing = arrowData.isBoxClosing;
-
-            // Group by identifier
-            if (!(identifier in result)) {
-                result[identifier] = {identifier: identifier, ends: [], boxClosings: []};
-            }
-
-            if (isBoxClosing) {
-                // This is a box closing tag like {/arrow-id}
-                result[identifier].boxClosings.push(arrowIdentifierPos);
-            }
-            else if (isStart) {
-                // If this is marked as a start, check if we already have a start for this identifier
-                // If yes, and this one has isBox, treat it as an end instead
-                if (result[identifier].start && arrowData.isBox) {
-                    result[identifier].ends.push(arrowIdentifierPos);
-                } else {
-                    result[identifier].start = arrowIdentifierPos;
-                }
-            }
-            else {
-                result[identifier].ends.push(arrowIdentifierPos);
-            }
-        }
-
-        return Object.values(result);
+        return collectArrowIdentifierPosData(arrowIdentifierPosData);
     }
 
     arrowIdentifierCollectionsToDecos(arrowIdentifierCollections: ArrowIdentifierCollection[], view: EditorView): DecorationSet {

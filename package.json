@@ -9,7 +9,14 @@
 		"check": "tsc -noEmit -skipLibCheck && npm test",
 		"build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
 		"deploy": "npm run check && node esbuild.config.mjs production && node scripts/deploy.mjs",
-		"version": "node version-bump.mjs && git add manifest.json versions.json"
+		"version": "node version-bump.mjs && git add manifest.json versions.json",
+		"gate:status": "node scripts/verify-gate.mjs status",
+		"gate:run": "node scripts/verify-gate.mjs run",
+		"gate:brief": "node scripts/verify-gate.mjs brief",
+		"gate:attest": "node scripts/verify-gate.mjs attest",
+		"gate:review": "node scripts/verify-gate.mjs review",
+		"gate:accept": "node scripts/verify-gate.mjs accept",
+		"gate:review-context": "node scripts/verify-gate.mjs review-context"
 	},
 	"keywords": [],
 	"author": "",

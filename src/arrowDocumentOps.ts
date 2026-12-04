@@ -5,6 +5,7 @@ import {
 	ArrowLineStyle,
 	ArrowStartTagInput,
 	arrowSourceToArrowIdentifierData,
+	serializeArrowBoxClosingTag,
 	serializeArrowEndTag,
 	serializeArrowStartTag
 } from "./utils";
@@ -36,7 +37,7 @@ export interface ArrowEditInitialState {
 	endCount: number;
 }
 
-const ARROW_TOKEN_REGEX = /{([^{}\r\n]+)}/g;
+export const ARROW_TOKEN_REGEX = /{([^{}\r\n]+)}/g;
 
 function isSpaceOrTab(ch: string): boolean {
 	return ch === " " || ch === "\t";
@@ -55,53 +56,379 @@ function maskRangePreservingNewlines(text: string, start: number, end: number): 
 	return out;
 }
 
+type BlockContainer =
+	| { kind: "quote" }
+	| { kind: "list"; minIndent: number };
+
+interface ContainerCursor {
+	pos: number;
+	virtualSpaces: number;
+}
+
+function advanceColumns(
+	text: string,
+	cursor: ContainerCursor,
+	limit: number,
+	maxCols: number
+): { cursor: ContainerCursor; cols: number } {
+	let pos = cursor.pos;
+	let virtualSpaces = cursor.virtualSpaces;
+	let cols = 0;
+
+	if (virtualSpaces > 0 && cols < maxCols) {
+		const take = Math.min(virtualSpaces, maxCols - cols);
+		virtualSpaces -= take;
+		cols += take;
+	}
+
+	while (pos < limit && cols < maxCols) {
+		const ch = text[pos];
+		if (ch === " ") {
+			pos += 1;
+			cols += 1;
+		} else if (ch === "\t") {
+			const tabWidth = 4 - (cols % 4);
+			pos += 1;
+			if (cols + tabWidth <= maxCols) {
+				cols += tabWidth;
+			} else {
+				const used = maxCols - cols;
+				virtualSpaces = tabWidth - used;
+				cols = maxCols;
+			}
+		} else {
+			break;
+		}
+	}
+
+	return { cursor: { pos, virtualSpaces }, cols };
+}
+
+function peekIndentColumns(
+	text: string,
+	cursor: ContainerCursor,
+	limit: number
+): { pos: number; cols: number } {
+	let pos = cursor.pos;
+	let cols = cursor.virtualSpaces;
+	while (pos < limit) {
+		const ch = text[pos];
+		if (ch === " ") {
+			cols += 1;
+			pos += 1;
+		} else if (ch === "\t") {
+			cols += 4 - (cols % 4);
+			pos += 1;
+		} else {
+			break;
+		}
+	}
+	return { pos, cols };
+}
+
+function isRestBlank(text: string, pos: number, limit: number): boolean {
+	return pos >= limit || (pos === limit - 1 && text[pos] === "\r");
+}
+
+function matchExistingContainers(
+	docText: string,
+	lineStart: number,
+	lineEnd: number,
+	containers: readonly BlockContainer[]
+): { matchedCount: number; cursor: ContainerCursor; isBlank: boolean } {
+	let cursor: ContainerCursor = { pos: lineStart, virtualSpaces: 0 };
+	let matchedCount = 0;
+
+	for (const container of containers) {
+		const indent = peekIndentColumns(docText, cursor, lineEnd);
+		const blank = isRestBlank(docText, indent.pos, lineEnd);
+
+		if (container.kind === "quote") {
+			if (!blank && indent.cols <= 3 && docText[indent.pos] === ">") {
+				const nextPos = indent.pos + 1;
+				if (nextPos < lineEnd && docText[nextPos] === " ") {
+					cursor = { pos: nextPos + 1, virtualSpaces: 0 };
+				} else if (nextPos < lineEnd && docText[nextPos] === "\t") {
+					// A tab immediately after `>` supplies the optional 1-space separator plus 3 spaces
+					cursor = { pos: nextPos + 1, virtualSpaces: 3 };
+				} else {
+					cursor = { pos: nextPos, virtualSpaces: 0 };
+				}
+				matchedCount += 1;
+			} else {
+				break;
+			}
+		} else {
+			// Per CommonMark §5.2, blank lines remain inside an open list item;
+			// non-blank lines must be indented at least `minIndent` columns.
+			if (blank) {
+				cursor = { pos: indent.pos, virtualSpaces: 0 };
+				matchedCount += 1;
+			} else if (indent.cols >= container.minIndent) {
+				cursor = advanceColumns(docText, cursor, lineEnd, container.minIndent).cursor;
+				matchedCount += 1;
+			} else {
+				break;
+			}
+		}
+	}
+
+	const afterAll = peekIndentColumns(docText, cursor, lineEnd);
+	return {
+		matchedCount,
+		cursor,
+		isBlank: isRestBlank(docText, afterAll.pos, lineEnd)
+	};
+}
+
+function parseLineContainers(
+	docText: string,
+	lineStart: number,
+	lineEnd: number,
+	containers: BlockContainer[],
+	inParagraph: boolean
+): { pos: number; relIndent: number; isBlank: boolean; containerChanged: boolean } {
+	const prevDepth = containers.length;
+	const matched = matchExistingContainers(docText, lineStart, lineEnd, containers);
+	containers.length = matched.matchedCount;
+	let containerChanged = matched.matchedCount !== prevDepth;
+
+	if (matched.isBlank) {
+		return { pos: matched.cursor.pos, relIndent: 0, isBlank: true, containerChanged };
+	}
+
+	let cursor = matched.cursor;
+	while (cursor.pos < lineEnd) {
+		const indent = peekIndentColumns(docText, cursor, lineEnd);
+		if (isRestBlank(docText, indent.pos, lineEnd)) {
+			return { pos: indent.pos, relIndent: 0, isBlank: true, containerChanged };
+		}
+
+		// Per CommonMark §4.5/§5.1/§5.2, 4+ spaces relative to the active container
+		// begins an indented code block rather than a container marker or opening fence.
+		if (indent.cols > 3) {
+			return { pos: indent.pos, relIndent: indent.cols, isBlank: false, containerChanged };
+		}
+
+		const p = indent.pos;
+		const ch = docText[p];
+		const interruptingParagraph = inParagraph && !containerChanged;
+
+		// Blockquote / Obsidian callout marker (`>`)
+		if (ch === ">") {
+			containers.push({ kind: "quote" });
+			containerChanged = true;
+			const nextPos = p + 1;
+			if (nextPos < lineEnd && docText[nextPos] === " ") {
+				cursor = { pos: nextPos + 1, virtualSpaces: 0 };
+			} else if (nextPos < lineEnd && docText[nextPos] === "\t") {
+				cursor = { pos: nextPos + 1, virtualSpaces: 3 };
+			} else {
+				cursor = { pos: nextPos, virtualSpaces: 0 };
+			}
+			continue;
+		}
+
+		// Unordered list marker (`-`, `*`, `+` followed by space/tab)
+		if ((ch === "-" || ch === "*" || ch === "+") && p + 1 < lineEnd && isSpaceOrTab(docText[p + 1])) {
+			const markerIndent = peekIndentColumns(docText, { pos: p + 1, virtualSpaces: 0 }, lineEnd);
+			// Per CommonMark §5.2, an empty list item cannot interrupt a paragraph.
+			if (interruptingParagraph && isRestBlank(docText, markerIndent.pos, lineEnd)) {
+				return { pos: p, relIndent: indent.cols, isBlank: false, containerChanged };
+			}
+			const contentGap = markerIndent.cols >= 5 ? 1 : markerIndent.cols;
+			containers.push({ kind: "list", minIndent: indent.cols + 1 + contentGap });
+			containerChanged = true;
+			if (markerIndent.cols >= 5) {
+				return {
+					pos: markerIndent.pos,
+					relIndent: markerIndent.cols - 1,
+					isBlank: false,
+					containerChanged
+				};
+			}
+			cursor = { pos: markerIndent.pos, virtualSpaces: 0 };
+			continue;
+		}
+
+		// Ordered list marker (`1.` or `1)` up to 9 digits followed by space/tab)
+		if (ch >= "0" && ch <= "9") {
+			let d = p;
+			while (d < lineEnd && d - p < 9 && docText[d] >= "0" && docText[d] <= "9") {
+				d += 1;
+			}
+			if (
+				d < lineEnd &&
+				(docText[d] === "." || docText[d] === ")") &&
+				d + 1 < lineEnd &&
+				isSpaceOrTab(docText[d + 1])
+			) {
+				const markerDigits = docText.slice(p, d);
+				const markerIndent = peekIndentColumns(docText, { pos: d + 1, virtualSpaces: 0 }, lineEnd);
+				// Per CommonMark §5.2, only a non-empty ordered list starting with `1`
+				// can interrupt an active paragraph.
+				if (
+					interruptingParagraph &&
+					(markerDigits !== "1" || isRestBlank(docText, markerIndent.pos, lineEnd))
+				) {
+					return { pos: p, relIndent: indent.cols, isBlank: false, containerChanged };
+				}
+				const markerWidth = d - p + 1;
+				const contentGap = markerIndent.cols >= 5 ? 1 : markerIndent.cols;
+				containers.push({ kind: "list", minIndent: indent.cols + markerWidth + contentGap });
+				containerChanged = true;
+				if (markerIndent.cols >= 5) {
+					return {
+						pos: markerIndent.pos,
+						relIndent: markerIndent.cols - 1,
+						isBlank: false,
+						containerChanged
+					};
+				}
+				cursor = { pos: markerIndent.pos, virtualSpaces: 0 };
+				continue;
+			}
+		}
+
+		return { pos: p, relIndent: indent.cols, isBlank: false, containerChanged };
+	}
+
+	return { pos: cursor.pos, relIndent: 0, isBlank: true, containerChanged };
+}
+
+function isAtxHeadingLine(docText: string, pos: number, lineEnd: number): boolean {
+	if (pos >= lineEnd || docText[pos] !== "#") return false;
+	let p = pos;
+	while (p < lineEnd && docText[p] === "#" && p - pos < 6) {
+		p += 1;
+	}
+	return p === lineEnd || docText[p] === "\r" || isSpaceOrTab(docText[p]);
+}
+
+function isThematicBreakLine(docText: string, pos: number, lineEnd: number): boolean {
+	if (pos >= lineEnd) return false;
+	const marker = docText[pos];
+	if (marker !== "-" && marker !== "*" && marker !== "_") return false;
+
+	let count = 0;
+	for (let p = pos; p < lineEnd; p++) {
+		const ch = docText[p];
+		if (ch === marker) {
+			count += 1;
+		} else if (!isSpaceOrTab(ch) && ch !== "\r") {
+			return false;
+		}
+	}
+	return count >= 3;
+}
+
+function isSetextHeadingUnderline(docText: string, pos: number, lineEnd: number): boolean {
+	if (pos >= lineEnd) return false;
+	const marker = docText[pos];
+	if (marker !== "=" && marker !== "-") return false;
+
+	let p = pos;
+	while (p < lineEnd && docText[p] === marker) {
+		p += 1;
+	}
+	while (p < lineEnd && (isSpaceOrTab(docText[p]) || docText[p] === "\r")) {
+		p += 1;
+	}
+	return p === lineEnd;
+}
+
 /**
- * Masks Markdown excluded regions (fenced code blocks, inline code, block math `$$...$$`,
- * and inline math `$...$`) with spaces while preserving exact string length and line breaks
- * so character offsets match `docText` 1:1.
+ * Masks Markdown excluded regions (fenced code blocks including arbitrarily nested
+ * blockquote/callout/list containers, CommonMark indented code blocks, inline code,
+ * block math `$$...$$`, and inline math `$...$`) with spaces while preserving exact
+ * string length and line breaks so character offsets match `docText` 1:1.
  */
 function maskExcludedMarkdown(docText: string): string {
 	const n = docText.length;
 	const chunks: string[] = [];
+	const containers: BlockContainer[] = [];
+	let inParagraph = false;
 	let i = 0;
 
 	while (i < n) {
 		const atLineStart = i === 0 || docText[i - 1] === "\n";
 
-		// 1. Fenced code blocks (``` or ~~~)
+		// 1. Line-start Markdown block constructs: fenced code blocks & CommonMark §4.4 indented code blocks
 		if (atLineStart) {
-			let j = i;
-			while (j < n && isSpaceOrTab(docText[j])) {
-				j++;
+			let lineEnd = docText.indexOf("\n", i);
+			if (lineEnd === -1) lineEnd = n;
+			const nextLineStart = lineEnd < n ? lineEnd + 1 : n;
+
+			const { pos: j, relIndent, isBlank, containerChanged } = parseLineContainers(
+				docText,
+				i,
+				lineEnd,
+				containers,
+				inParagraph
+			);
+
+			if (containerChanged) {
+				inParagraph = false;
 			}
-			const fenceChar = docText[j];
+
+			if (isBlank) {
+				inParagraph = false;
+				chunks.push(docText.slice(i, nextLineStart));
+				i = nextLineStart;
+				continue;
+			}
+
+			// 1a. CommonMark §4.4 indented code block (4+ spaces relative to active container,
+			// cannot interrupt an active paragraph).
+			if (!inParagraph && relIndent >= 4) {
+				chunks.push(maskRangePreservingNewlines(docText, i, nextLineStart));
+				i = nextLineStart;
+				continue;
+			}
+
+			// 1b. Fenced code blocks (``` or ~~~), top-level or nested inside arbitrary container stacks
+			const fenceChar = relIndent <= 3 && j < lineEnd ? docText[j] : "";
 			if (fenceChar === "`" || fenceChar === "~") {
 				let fenceEnd = j;
-				while (fenceEnd < n && docText[fenceEnd] === fenceChar) {
+				while (fenceEnd < lineEnd && docText[fenceEnd] === fenceChar) {
 					fenceEnd++;
 				}
 				const fenceLen = fenceEnd - j;
 				if (fenceLen >= 3) {
-					let lineEnd = docText.indexOf("\n", fenceEnd);
-					if (lineEnd === -1) lineEnd = n;
-
 					const infoString = docText.slice(fenceEnd, lineEnd);
 					// CommonMark: backtick fence info strings cannot contain backticks
 					// (prevents treating single-line ```inline``` code as a fenced block)
 					const isValidFence = fenceChar === "~" || !infoString.includes("`");
 
 					if (isValidFence) {
-						let pos = lineEnd < n ? lineEnd + 1 : n;
+						const fenceContainers: readonly BlockContainer[] = [...containers];
+						let pos = nextLineStart;
 						let blockEnd = pos;
 
 						while (pos < n) {
 							let nextLineEnd = docText.indexOf("\n", pos);
 							if (nextLineEnd === -1) nextLineEnd = n;
 
-							let k = pos;
-							while (k < nextLineEnd && isSpaceOrTab(docText[k])) {
-								k++;
+							const lineMatch = matchExistingContainers(
+								docText,
+								pos,
+								nextLineEnd,
+								fenceContainers
+							);
+
+							// Leaving any enclosing blockquote or list container terminates the fence
+							// before this line so a dedented fence starts a new block on the next pass.
+							if (lineMatch.matchedCount < fenceContainers.length) {
+								break;
 							}
+
+							const afterContainers = peekIndentColumns(
+								docText,
+								lineMatch.cursor,
+								nextLineEnd
+							);
+							const k = afterContainers.pos;
+
 							let closeEnd = k;
 							while (closeEnd < nextLineEnd && docText[closeEnd] === fenceChar) {
 								closeEnd++;
@@ -114,21 +441,35 @@ function maskExcludedMarkdown(docText: string): string {
 							) {
 								tail++;
 							}
+							// Per CommonMark §4.5, a closing fence has at most 3 spaces of indentation
+							// relative to its enclosing container.
+							const isClosingFence =
+								afterContainers.cols <= 3 &&
+								closeLen >= fenceLen &&
+								tail === nextLineEnd;
 
 							blockEnd = nextLineEnd < n ? nextLineEnd + 1 : n;
 							pos = blockEnd;
 
-							if (closeLen >= fenceLen && tail === nextLineEnd) {
+							if (isClosingFence) {
 								break;
 							}
 						}
 
+						inParagraph = false;
 						chunks.push(maskRangePreservingNewlines(docText, i, blockEnd));
 						i = blockEnd;
 						continue;
 					}
 				}
 			}
+
+			const endsParagraph: boolean =
+				relIndent <= 3 &&
+				(isAtxHeadingLine(docText, j, lineEnd) ||
+					isThematicBreakLine(docText, j, lineEnd) ||
+					(inParagraph && isSetextHeadingUnderline(docText, j, lineEnd)));
+			inParagraph = !endsParagraph;
 		}
 
 		const ch = docText[i];
@@ -205,6 +546,13 @@ function maskExcludedMarkdown(docText: string): string {
 
 			if (closeEnd !== -1) {
 				chunks.push(maskRangePreservingNewlines(docText, i, closeEnd));
+				let tail = closeEnd;
+				while (tail < n && (isSpaceOrTab(docText[tail]) || docText[tail] === "\r")) {
+					tail += 1;
+				}
+				if (tail === n || docText[tail] === "\n") {
+					inParagraph = false;
+				}
 				i = closeEnd;
 			} else {
 				chunks.push("$$");
@@ -251,22 +599,33 @@ function maskExcludedMarkdown(docText: string): string {
 	return chunks.join("");
 }
 
-export function scanDocumentArrowTokens(docText: string): DocumentArrowToken[] {
-	const masked = maskExcludedMarkdown(docText);
+/**
+ * Extracts valid `{...}` arrow tokens from text whose excluded Markdown contexts
+ * (code/math) have already been masked or filtered by DOM ancestors (e.g. Reading View).
+ */
+export function scanPlainTextArrowTokens(
+	plainText: string,
+	rawSourceText: string = plainText
+): DocumentArrowToken[] {
 	const tokens: DocumentArrowToken[] = [];
 
 	ARROW_TOKEN_REGEX.lastIndex = 0;
 	let match: RegExpExecArray | null;
-	while ((match = ARROW_TOKEN_REGEX.exec(masked)) !== null) {
+	while ((match = ARROW_TOKEN_REGEX.exec(plainText)) !== null) {
 		const from = match.index;
 		const to = from + match[0].length;
-		const raw = docText.slice(from, to);
+		const raw = rawSourceText.slice(from, to);
 		const data = arrowSourceToArrowIdentifierData(raw.slice(1, -1));
 		if (!data.identifier || !data.identifier.trim()) continue;
 		tokens.push({ from, to, raw, data });
 	}
 
 	return tokens;
+}
+
+export function scanDocumentArrowTokens(docText: string): DocumentArrowToken[] {
+	const masked = maskExcludedMarkdown(docText);
+	return scanPlainTextArrowTokens(masked, docText);
 }
 
 interface ClassifiedArrowTokens {
@@ -420,7 +779,7 @@ export function buildEditArrowChanges(
 	}
 
 	const changes: TextChangeSpec[] = [];
-	const closeTag = `{/${sanitizedNewId}}`;
+	const closeTag = serializeArrowBoxClosingTag(sanitizedNewId);
 
 	if (start) {
 		const preservedOpacity =

@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "id": "phase-1",
+  "name": "Interaction System",
+  "scope": [
+    "Connect Mode",
+    "Floating Toolbar",
+    "Connection Controller"
+  ],
+  "checks": [
+    {
+      "id": "automated-check",
+      "method": "command",
+      "command": "npm-check",
+      "role": "tool",
+      "criteria": "npm run check exits 0 (TypeScript and all regression tests)."
+    },
+    {
+      "id": "interaction-review",
+      "method": "attestation",
+      "role": "reviewer",
+      "criteria": "Connect source/target via centralized parser/serializer and atomic operation; cancel, invalid selection, document switch and stale offsets safe; toolbar is contextual and does not block selection."
+    },
+    {
+      "id": "runtime-parity",
+      "method": "attestation",
+      "role": "owner",
+      "criteria": "Test desktop and iPhone create/cancel/connect flow and toolbar; verify Live Preview/Reading View rendering parity and no V2 regression."
+    }
+  ]
+}

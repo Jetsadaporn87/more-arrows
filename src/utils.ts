@@ -361,6 +361,10 @@ export function serializeArrowEndTag(data: ArrowEndTagInput): string {
     return `{${parts.join("|")}}`;
 }
 
+export function serializeArrowBoxClosingTag(identifier: string): string {
+    return `{/${identifier.trim()}}`;
+}
+
 export function arrowIdentifierCollectionIsResolved(arrowIdentifierCollection: ArrowIdentifierCollection):boolean {
     if (!arrowIdentifierCollection.start) return false;
 

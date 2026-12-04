@@ -4,6 +4,7 @@ import { loadTsModule } from "./helpers/loadTsModule.mjs";
 
 const {
 	arrowSourceToArrowIdentifierData,
+	serializeArrowBoxClosingTag,
 	serializeArrowStartTag,
 	serializeArrowEndTag,
 	getEffectiveLabelOrientation,
@@ -387,6 +388,13 @@ describe("serializeArrowStartTag & serializeArrowEndTag", () => {
 			assert.equal(parsed.arrowArrowhead, input.arrowArrowhead);
 			assert.equal(parsed.boxColor, input.boxColor);
 		}
+
+		const closingSerialized = serializeArrowBoxClosingTag("  box-id  ");
+		assert.equal(closingSerialized, "{/box-id}");
+		const parsedClosing = arrowSourceToArrowIdentifierData(stripBraces(closingSerialized));
+		assert.equal(parsedClosing.identifier, "box-id");
+		assert.equal(parsedClosing.isBoxClosing, true);
+		assert.equal(parsedClosing.isStart, false);
 	});
 });
 

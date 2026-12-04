@@ -1,0 +1,99 @@
+{
+  "schemaVersion": 1,
+  "phases": {
+    "phase-0": {
+      "preset-regression": [
+        "src/main.ts",
+        "src/settings.ts",
+        "tests/presetMigration.test.mjs"
+      ],
+      "compatibility-review": [
+        "CODING_STANDARDS.md",
+        "src/main.ts",
+        "src/utils.ts",
+        "src/arrowDocumentOps.ts",
+        "src/quickInsertModal.ts",
+        "src/arrowsViewPlugin.ts",
+        "src/readingViewArrows.ts",
+        "tests/utils.test.mjs",
+        "tests/arrowDocumentOps.test.mjs",
+        "tests/readingViewTransitions.test.mjs"
+      ],
+      "anchor-contract": [
+        "docs/anchor-identity-contract.md",
+        "docs/technical-design-v3.md",
+        "src/arrowDocumentOps.ts"
+      ],
+      "documentation": [
+        "README.en.md",
+        "README.md",
+        "docs/technical-design-v3.md",
+        "governance/roadmap.json"
+      ]
+    },
+    "phase-1": {
+      "interaction-review": [
+        "CODING_STANDARDS.md",
+        "docs/technical-design-v3.md",
+        "src/main.ts",
+        "src/connectionController.ts",
+        "src/quickInsertModal.ts",
+        "src/arrowDocumentOps.ts",
+        "src/utils.ts",
+        "src/arrowsViewPlugin.ts",
+        "src/readingViewArrows.ts",
+        "styles.css"
+      ]
+    },
+    "phase-2": {
+      "management-review": [
+        "CODING_STANDARDS.md",
+        "docs/technical-design-v3.md",
+        "src/connectionController.ts",
+        "src/arrowDocumentOps.ts",
+        "src/utils.ts",
+        "src/main.ts",
+        "tests/arrowDocumentOps.test.mjs"
+      ]
+    },
+    "phase-3": {
+      "visualization-review": [
+        "CODING_STANDARDS.md",
+        "docs/technical-design-v3.md",
+        "src/svgPathGenerator.ts",
+        "src/svgOverlayRenderer.ts",
+        "src/arrowsManager.ts",
+        "src/readingViewArrows.ts",
+        "styles.css",
+        "tests/svgPathGenerator.test.mjs"
+      ]
+    },
+    "phase-4": {
+      "semantic-review": [
+        "CODING_STANDARDS.md",
+        "docs/anchor-identity-contract.md",
+        "docs/technical-design-v3.md",
+        "src/utils.ts",
+        "src/arrowDocumentOps.ts",
+        "src/connectionController.ts"
+      ]
+    },
+    "phase-5": {
+      "cross-note-review": [
+        "CODING_STANDARDS.md",
+        "docs/anchor-identity-contract.md",
+        "docs/technical-design-v3.md",
+        "src/main.ts",
+        "src/connectionController.ts",
+        "src/arrowDocumentOps.ts",
+        "src/svgOverlayRenderer.ts",
+        "src/readingViewArrows.ts"
+      ]
+    }
+  },
+  "excludeFromInitialDiff": [
+    "main.js",
+    "package-lock.json"
+  ],
+  "notes": "Paths are initial entrypoints, not a hard security boundary; future file names are proposed, not required unless criterion requires the artifact. Read related changed files and follow dependencies only with a stated reason."
+}

@@ -6,6 +6,7 @@ import {
 	ArrowStartTagInput,
 	arrowSourceToArrowIdentifierData,
 	colorToEffectiveColor,
+	serializeArrowBoxClosingTag,
 	serializeArrowEndTag,
 	serializeArrowStartTag
 } from "./utils";
@@ -55,10 +56,10 @@ export function scanNoteArrowIds(docText: string): ScannedArrowIds {
 		if (data.isBoxClosing) continue;
 
 		if (data.isStart) {
-			if (starts.has(data.identifier) && data.isBox) {
-				endedIds.add(data.identifier);
-			} else {
+			if (!starts.has(data.identifier)) {
 				starts.set(data.identifier, { isBox: Boolean(data.isBox) });
+			} else {
+				endedIds.add(data.identifier);
 			}
 		} else {
 			endedIds.add(data.identifier);
@@ -111,7 +112,7 @@ export function insertMatchingArrowEnd(editor: Editor, plugin: ArrowsPlugin) {
 	const selection = editor.getSelection();
 	if (isBox) {
 		const openTag = serializeArrowEndTag({ identifier: targetId, isBox: true });
-		const closeTag = `{/${targetId}}`;
+		const closeTag = serializeArrowBoxClosingTag(targetId);
 		if (selection) {
 			editor.replaceSelection(`${openTag}${selection}${closeTag}`);
 		} else {
@@ -128,7 +129,7 @@ export function insertMatchingArrowEnd(editor: Editor, plugin: ArrowsPlugin) {
 	new Notice(`Inserted arrow end: ${targetId}`);
 }
 
-function applyAtomicTextChanges(editor: Editor, changes: TextChangeSpec[]): boolean {
+export function applyAtomicTextChanges(editor: Editor, changes: TextChangeSpec[]): boolean {
 	if (changes.length === 0) return false;
 
 	const cm = (editor as any).cm;
@@ -137,13 +138,30 @@ function applyAtomicTextChanges(editor: Editor, changes: TextChangeSpec[]): bool
 		return true;
 	}
 
-	const sortedDesc = [...changes].sort((a, b) => b.from - a.from);
-	for (const change of sortedDesc) {
-		const fromPos = editor.offsetToPos(change.from);
-		const toPos = editor.offsetToPos(change.to);
-		editor.replaceRange(change.insert, fromPos, toPos);
+	return false;
+}
+
+export type AtomicEditResult = "applied" | "no-changes" | "unavailable";
+
+export function executeEditArrow(
+	editor: Editor,
+	oldId: string,
+	updatedStart: ArrowStartTagInput,
+	newId: string,
+	defaultOrientation?: LabelOrientation
+): AtomicEditResult {
+	const changes = buildEditArrowChanges(
+		editor.getValue(),
+		oldId,
+		updatedStart,
+		newId,
+		defaultOrientation
+	);
+	if (changes.length === 0) {
+		return "no-changes";
 	}
-	return true;
+
+	return applyAtomicTextChanges(editor, changes) ? "applied" : "unavailable";
 }
 
 export function executeDeleteArrow(editor: Editor, targetId: string): boolean {
@@ -153,7 +171,10 @@ export function executeDeleteArrow(editor: Editor, targetId: string): boolean {
 		return false;
 	}
 
-	applyAtomicTextChanges(editor, changes);
+	if (!applyAtomicTextChanges(editor, changes)) {
+		new Notice(`Cannot delete arrow "${targetId}": atomic editor transaction unavailable.`);
+		return false;
+	}
 	new Notice(`Deleted arrow: ${targetId}`);
 	return true;
 }
@@ -669,18 +690,19 @@ export class QuickInsertArrowModal extends Modal {
 				return;
 			}
 			const { input, isBox } = this.buildStartTagInput(newId);
-			const changes = buildEditArrowChanges(
-				this.editor.getValue(),
+			const result = executeEditArrow(
+				this.editor,
 				this.editTargetId,
 				input,
 				newId,
 				this.getDefaultLabelOrientationForType(this.arrowType)
 			);
 
-			if (changes.length === 0) {
+			if (result === "no-changes") {
 				new Notice(`No changes made to arrow: ${this.editTargetId}`);
+			} else if (result === "unavailable") {
+				new Notice(`Cannot update arrow "${this.editTargetId}": atomic editor transaction unavailable.`);
 			} else {
-				applyAtomicTextChanges(this.editor, changes);
 				this.plugin.lastInsertedArrow = { id: newId, isBox };
 				if (newId !== this.editTargetId) {
 					new Notice(`Updated arrow: ${this.editTargetId} → ${newId}`);
@@ -703,7 +725,7 @@ export class QuickInsertArrowModal extends Modal {
 				this.getDefaultLabelOrientationForType(this.arrowType)
 			);
 			if (isBox) {
-				const closeTag = `{/${id}}`;
+				const closeTag = serializeArrowBoxClosingTag(id);
 				if (selection) {
 					this.editor.replaceSelection(`${openTag}${selection}${closeTag}`);
 				} else {
@@ -726,7 +748,7 @@ export class QuickInsertArrowModal extends Modal {
 			});
 
 			if (isBox) {
-				const closeTag = `{/${id}}`;
+				const closeTag = serializeArrowBoxClosingTag(id);
 				if (selection) {
 					this.editor.replaceSelection(`${endTag}${selection}${closeTag}`);
 				} else {

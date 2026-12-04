@@ -1,0 +1,62 @@
+{
+  "schemaVersion": 1,
+  "id": "phase-0",
+  "name": "Foundation & Stabilization",
+  "scope": [
+    "Preset migration fix",
+    "Baseline and regression tests",
+    "Anchor identity contract (design/spike, not syntax migration)",
+    "README v2 and V3 technical design"
+  ],
+  "checks": [
+    {
+      "id": "automated-check",
+      "method": "command",
+      "command": "npm-check",
+      "role": "tool",
+      "criteria": "npm run check exits 0 (TypeScript and all regression tests)."
+    },
+    {
+      "id": "preset-regression",
+      "method": "attestation",
+      "role": "reviewer",
+      "criteria": "Missing/invalid preset array migrates to defaults, intentionally empty array stays empty after reload; regression tests cover both."
+    },
+    {
+      "id": "compatibility-review",
+      "method": "attestation",
+      "role": "reviewer",
+      "criteria": "Review V2 syntax round-trip, scanner exclusions, atomic undo/redo coverage, and the eight coding standards. No undocumented behavior changes."
+    },
+    {
+      "id": "anchor-contract",
+      "method": "attestation",
+      "role": "reviewer",
+      "criteria": "Document stable anchor vs edge identity, lifetime, offset mapping, duplicate/orphan strategy, backward compatibility and cross-note future boundary; no unnecessary syntax rewrite."
+    },
+    {
+      "id": "documentation",
+      "method": "attestation",
+      "role": "reviewer",
+      "criteria": "README reflects V2; V3 design defines phase dependencies, scope and acceptance criteria."
+    },
+    {
+      "id": "mac-runtime",
+      "method": "attestation",
+      "role": "owner",
+      "criteria": "On actual Mac Obsidian baseline note, verify Live Preview and Reading View rendering, focus, fold/scroll, editing and single-step undo/redo; record observed outcomes."
+    },
+    {
+      "id": "ios-runtime",
+      "method": "attestation",
+      "role": "owner",
+      "criteria": "On actual iPhone Obsidian same candidate, verify scroll, tap, folding, modal keyboard and baseline rendering; record observed outcomes."
+    },
+    {
+      "id": "design-approval",
+      "method": "attestation",
+      "role": "owner",
+      "criteria": "Approve Anchor Identity Contract and V3 technical design after reviewing them."
+    }
+  ]
+}

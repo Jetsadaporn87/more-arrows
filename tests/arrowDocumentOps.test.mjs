@@ -1,14 +1,29 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
+import { EditorState } from "@codemirror/state";
+import { history, undo, redo, undoDepth, redoDepth } from "@codemirror/commands";
 import { loadTsModule } from "./helpers/loadTsModule.mjs";
 
 const {
 	scanDocumentArrowTokens,
+	scanPlainTextArrowTokens,
 	findArrowIdAtOffset,
 	getArrowEditInitialState,
 	buildEditArrowChanges,
 	buildDeleteArrowChanges
 } = await loadTsModule("src/arrowDocumentOps.ts");
+
+const {
+	applyAtomicTextChanges,
+	executeEditArrow,
+	executeDeleteArrow
+} = await loadTsModule("src/quickInsertModal.ts");
+
+const { parseDocArrowMeta } = await loadTsModule("src/readingViewArrows.ts");
+const {
+	scanLivePreviewArrowPosData,
+	collectArrowIdentifierPosData
+} = await loadTsModule("src/arrowsViewPlugin.ts");
 
 /**
  * Apply a list of non-overlapping CodeMirror-style TextChangeSpec objects to a document string.
@@ -52,6 +67,201 @@ describe("scanDocumentArrowTokens", () => {
 		}
 	});
 
+	test("skips fenced code nested inside Markdown blockquotes and Obsidian callouts, stopping when blockquote ends", () => {
+		const doc = [
+			"Before {q1|#1e90ff} text.",
+			"> [!note] Callout example",
+			"> ```ts",
+			"> const fake1 = '{quotedFence1|red}';",
+			"> const fake2 = '{quotedFence1}';",
+			"> ```",
+			"> > ~~~md",
+			"> > {nestedQuoteFence|green}",
+			"> > {nestedQuoteFence}",
+			"> Outside nested quote {q1} real end.",
+			"> ```",
+			"> {unclosedQuotedFence|purple}",
+			"After blockquote ends {q2|#22c55e} and {q2}."
+		].join("\n");
+
+		const tokens = scanDocumentArrowTokens(doc);
+		assert.deepEqual(
+			tokens.map((t) => t.raw),
+			["{q1|#1e90ff}", "{q1}", "{q2|#22c55e}", "{q2}"]
+		);
+		for (const token of tokens) {
+			assert.equal(doc.slice(token.from, token.to), token.raw);
+		}
+
+		const meta = parseDocArrowMeta(doc);
+		assert.deepEqual(Array.from(meta.keys()), ["q1", "q2"]);
+	});
+
+	test("skips fenced code nested inside unordered, ordered, and blockquote-nested lists without masking later arrows", () => {
+		const doc = [
+			"Start {l1|#1e90ff} text.",
+			"- ~~~md",
+			"  {listTildeFake|red}",
+			"  {listTildeFake}",
+			"  ~~~",
+			"1. ```ts",
+			"   const x = '{orderedListFake|green}';",
+			"   ```",
+			"> - ```js",
+			">   const y = '{quoteListFake|purple}';",
+			">   ```",
+			"- ~~~",
+			"  {unclosedListFake|orange}",
+			"After list ends {l1} and {l2|#22c55e} to {l2}."
+		].join("\n");
+
+		const tokens = scanDocumentArrowTokens(doc);
+		assert.deepEqual(
+			tokens.map((t) => t.raw),
+			["{l1|#1e90ff}", "{l1}", "{l2|#22c55e}", "{l2}"]
+		);
+		for (const token of tokens) {
+			assert.equal(doc.slice(token.from, token.to), token.raw);
+		}
+
+		const cmState = EditorState.create({ doc });
+		assert.deepEqual(
+			scanLivePreviewArrowPosData(cmState).map((t) => doc.slice(t.from, t.to)),
+			["{l1|#1e90ff}", "{l1}", "{l2|#22c55e}", "{l2}"]
+		);
+		assert.deepEqual(Array.from(parseDocArrowMeta(doc).keys()), ["l1", "l2"]);
+	});
+
+	test("exits list fence on dedented fence so subsequent top-level fence still masks code, and ignores 4-space indented closing fences", () => {
+		const dedentedDoc = [
+			"- ```",
+			"  inside",
+			"```",
+			"{x|red}",
+			"{x}",
+			"```",
+			"Real {ok|#1e90ff} and {ok}."
+		].join("\n");
+
+		assert.deepEqual(
+			scanDocumentArrowTokens(dedentedDoc).map((t) => t.raw),
+			["{ok|#1e90ff}", "{ok}"]
+		);
+
+		const indentedCloseDoc = [
+			"```md",
+			"    ```",
+			"{stillCode|red}",
+			"```",
+			"After {ok2|#22c55e} and {ok2}."
+		].join("\n");
+
+		assert.deepEqual(
+			scanDocumentArrowTokens(indentedCloseDoc).map((t) => t.raw),
+			["{ok2|#22c55e}", "{ok2}"]
+		);
+
+		const fourSpaceOpeningDoc = [
+			"    ~~~",
+			"Paragraph {a1|#1e90ff} after 4-space tilde line.",
+			">     ~~~",
+			"Paragraph {a1} after blockquote 4-space tilde line.",
+			"-     ~~~",
+			"Paragraph {a2|#ef4444} after list 5-space tilde line.",
+			"   ~~~",
+			"{valid3SpaceFence|purple}",
+			"   ~~~",
+			"Final {a2} end."
+		].join("\n");
+
+		assert.deepEqual(
+			scanDocumentArrowTokens(fourSpaceOpeningDoc).map((t) => t.raw),
+			["{a1|#1e90ff}", "{a1}", "{a2|#ef4444}", "{a2}"]
+		);
+
+		const nestedListContinuationFenceDoc = [
+			"Intro {n1|#1e90ff} start.",
+			"- item",
+			"  - nested",
+			"    ~~~",
+			"    {fake|red} {fake}",
+			"    ~~~",
+			"> - quoted item",
+			">   - quoted nested",
+			">     ```ts",
+			">     const z = '{quotedNestedFake|green}';",
+			">     ```",
+			"Outro {n1} end."
+		].join("\n");
+
+		assert.deepEqual(
+			scanDocumentArrowTokens(nestedListContinuationFenceDoc).map((t) => t.raw),
+			["{n1|#1e90ff}", "{n1}"]
+		);
+
+		const quoteInsideNestedListDoc = [
+			"- outer",
+			"  - > ```",
+			"    > {fake|red} {fake}",
+			"    > ```",
+			"After {real|red} {real}"
+		].join("\n");
+
+		assert.deepEqual(
+			scanDocumentArrowTokens(quoteInsideNestedListDoc).map((t) => t.raw),
+			["{real|red}", "{real}"]
+		);
+	});
+
+	test("excludes CommonMark four-space indented code blocks while keeping indented paragraph continuations", () => {
+		const doc = [
+			"    {startIndentedFake|red} {startIndentedFake}",
+			"",
+			"Paragraph {p1|#1e90ff} line",
+			"    {p1} continuation inside paragraph",
+			"",
+			"    const fake = '{blankIndentedFake|green}';",
+			"    const fake2 = '{blankIndentedFake}';",
+			"",
+			"# Heading",
+			"    {headingIndentedFake|purple}",
+			"Setext Heading 1",
+			"=======",
+			"    {setextEqFake|red} {setextEqFake}",
+			"Setext Heading 2",
+			"---",
+			"    {setextDashFake|red}",
+			"***",
+			"    {thematicBreakFake|red}",
+			"$$",
+			"x = 1",
+			"$$",
+			"    {postMathFake|red}",
+			">     {quoteIndentedFake|orange}",
+			"-     {listIndentedFake|blue}",
+			"After {p2|#22c55e} and {p2}."
+		].join("\n");
+
+		const tokens = scanDocumentArrowTokens(doc);
+		assert.deepEqual(
+			tokens.map((t) => t.raw),
+			["{p1|#1e90ff}", "{p1}", "{p2|#22c55e}", "{p2}"]
+		);
+		for (const token of tokens) {
+			assert.equal(doc.slice(token.from, token.to), token.raw);
+		}
+
+		// Per CommonMark §5.2, an ordered list marker other than `1.` cannot interrupt a paragraph
+		const paragraphWithNumeral = [
+			"Paragraph",
+			"2.     {x|red} {x}"
+		].join("\n");
+		assert.deepEqual(
+			scanDocumentArrowTokens(paragraphWithNumeral).map((t) => t.raw),
+			["{x|red}", "{x}"]
+		);
+	});
+
 	test("does not confuse standalone dollar signs with inline math", () => {
 		const doc = "Price is $5 today {p1|red} and $10 tomorrow {p1}.";
 		const tokens = scanDocumentArrowTokens(doc);
@@ -61,6 +271,74 @@ describe("scanDocumentArrowTokens", () => {
 		);
 		assert.equal(doc.slice(tokens[0].from, tokens[0].to), "{p1|red}");
 		assert.equal(doc.slice(tokens[1].from, tokens[1].to), "{p1}");
+	});
+
+	test("Live Preview and Reading View both delegate note-text scanning to scanDocumentArrowTokens with identical exclusions", () => {
+		const doc = [
+			"Real {rv1|#1e90ff|style=dashed} start.",
+			"```ts",
+			"const a = '{backtickFenceFake|red}';",
+			"const b = '{backtickFenceFake}';",
+			"```",
+			"~~~md",
+			"{tildeFake|red} and {tildeFake}",
+			"~~~",
+			"Inline math ${inlineMathFake|green}$ and ${inlineMathFake}$.",
+			"$$",
+			"{blockMathFake|purple} + {blockMathFake}",
+			"$$",
+			"Backtick `{inlineCodeFake|blue}` and `{inlineCodeFake}`.",
+			"Real {rv1} end."
+		].join("\n");
+
+		const cmState = EditorState.create({ doc });
+		const livePreviewTokens = scanLivePreviewArrowPosData(cmState);
+		assert.deepEqual(
+			livePreviewTokens.map((t) => doc.slice(t.from, t.to)),
+			["{rv1|#1e90ff|style=dashed}", "{rv1}"]
+		);
+
+		const meta = parseDocArrowMeta(doc);
+		assert.deepEqual(Array.from(meta.keys()), ["rv1"]);
+		const rv1 = meta.get("rv1");
+		assert.ok(rv1);
+		assert.equal(rv1.start.identifier, "rv1");
+		assert.equal(rv1.ends.length, 1);
+		assert.equal(rv1.startBeforeEnd, true);
+	});
+
+	test("duplicate non-box start tags consistently keep the first start across Live Preview, Reading View, and Document Ops", () => {
+		const doc = "First {dup|#1e90ff|dashed} second {dup|#ef4444|dotted} third {dup}.";
+
+		const cmState = EditorState.create({ doc });
+		const lpCollections = collectArrowIdentifierPosData(scanLivePreviewArrowPosData(cmState));
+		assert.equal(lpCollections.length, 1);
+		assert.equal(lpCollections[0].start?.arrowData.color, "#1e90ff");
+		assert.equal(lpCollections[0].ends.length, 2);
+
+		const rvMeta = parseDocArrowMeta(doc).get("dup");
+		assert.ok(rvMeta);
+		assert.equal(rvMeta.start.color, "#1e90ff");
+		assert.equal(rvMeta.ends.length, 2);
+
+		const editInitial = getArrowEditInitialState(doc, "dup");
+		assert.ok(editInitial);
+		assert.equal(editInitial.color, "#1e90ff");
+		assert.equal(editInitial.endCount, 2);
+	});
+
+	test("scanPlainTextArrowTokens shares identical token extraction and empty-identifier filtering for Reading View DOM text nodes", () => {
+		const rendered = "Valid {rv1|#1e90ff|style=dashed} skip {|red} skip {   } and end {rv1}.";
+		const plainTokens = scanPlainTextArrowTokens(rendered);
+		const docTokens = scanDocumentArrowTokens(rendered);
+		assert.deepEqual(
+			plainTokens.map((t) => ({ from: t.from, to: t.to, raw: t.raw, id: t.data.identifier })),
+			docTokens.map((t) => ({ from: t.from, to: t.to, raw: t.raw, id: t.data.identifier }))
+		);
+		assert.deepEqual(
+			plainTokens.map((t) => t.raw),
+			["{rv1|#1e90ff|style=dashed}", "{rv1}"]
+		);
 	});
 });
 
@@ -255,5 +533,166 @@ describe("buildDeleteArrowChanges", () => {
 				"Keep `{a1|red}` in code"
 			].join("\n")
 		);
+	});
+});
+
+function createCM6BackedEditor(initialDoc) {
+	let state = EditorState.create({
+		doc: initialDoc,
+		extensions: [history()]
+	});
+	let dispatchCount = 0;
+	let replaceRangeCount = 0;
+
+	const dispatch = (trOrSpec) => {
+		dispatchCount += 1;
+		if (trOrSpec && typeof trOrSpec === "object" && "state" in trOrSpec && trOrSpec.state) {
+			state = trOrSpec.state;
+		} else {
+			state = state.update(trOrSpec).state;
+		}
+	};
+
+	const editor = {
+		cm: {
+			dispatch
+		},
+		getValue: () => state.doc.toString(),
+		replaceRange: () => {
+			replaceRangeCount += 1;
+			throw new Error("replaceRange fallback must not run when CM6 dispatch is available");
+		}
+	};
+
+	return {
+		editor,
+		getState: () => state,
+		getDoc: () => state.doc.toString(),
+		getDispatchCount: () => dispatchCount,
+		getReplaceRangeCount: () => replaceRangeCount,
+		runUndo: () => undo({ state, dispatch }),
+		runRedo: () => redo({ state, dispatch })
+	};
+}
+
+describe("CodeMirror 6 atomic transaction undo/redo (production dispatch)", () => {
+	test("executeEditArrow renames and updates multi-endpoint box arrow in a single CM6 undo/redo step", () => {
+		const original = [
+			"Keep `{a1|#1e90ff}` and $\\frac{a1}{2}$ untouched.",
+			"Source {a1|#1e90ff|straight,box}Pump A{/a1} and {other|green}Ref{/other}.",
+			"Target 1 {a1|box}Valve 1{/a1}",
+			"Target 2 {a1|box|no-arrow|#93c5fd}Valve 2{/a1}"
+		].join("\n");
+
+		const host = createCM6BackedEditor(original);
+		const applied = executeEditArrow(
+			host.editor,
+			"a1",
+			{
+				identifier: "flow1",
+				color: "#ef4444",
+				boxColor: "#fca5a5",
+				type: "diagonal",
+				isBox: true,
+				lineStyle: "dashed",
+				label: "Alarm"
+			},
+			"flow1",
+			"horizontal"
+		);
+
+		assert.equal(applied, "applied");
+		assert.equal(host.getDispatchCount(), 1);
+		assert.equal(host.getReplaceRangeCount(), 0);
+		assert.equal(undoDepth(host.getState()), 1);
+		assert.equal(redoDepth(host.getState()), 0);
+
+		const editedExpected = [
+			"Keep `{a1|#1e90ff}` and $\\frac{a1}{2}$ untouched.",
+			"Source {flow1|#ef4444, #fca5a5|diagonal,box|style=dashed|label=Alarm}Pump A{/flow1} and {other|green}Ref{/other}.",
+			"Target 1 {flow1|box}Valve 1{/flow1}",
+			"Target 2 {flow1|box|no-arrow|#93c5fd}Valve 2{/flow1}"
+		].join("\n");
+		assert.equal(host.getDoc(), editedExpected);
+
+		// Single-step undo reverts start, both ends, and all three closing tags simultaneously
+		assert.equal(host.runUndo(), true);
+		assert.equal(host.getDoc(), original);
+		assert.equal(undoDepth(host.getState()), 0);
+		assert.equal(redoDepth(host.getState()), 1);
+
+		// Single-step redo restores all edited tags simultaneously
+		assert.equal(host.runRedo(), true);
+		assert.equal(host.getDoc(), editedExpected);
+		assert.equal(undoDepth(host.getState()), 1);
+		assert.equal(redoDepth(host.getState()), 0);
+	});
+
+	test("executeDeleteArrow removes start, multiple ends, and box closings in one CM6 undo/redo step", () => {
+		const original = [
+			"Before {b1|#1e90ff|box}Primary Node{/b1} middle.",
+			"Second {b1|box|#fff}Secondary Node{/b1} and {b1|no-arrow} trailing.",
+			"Code `{b1|#1e90ff|box}stay{/b1}` stays."
+		].join("\n");
+
+		const host = createCM6BackedEditor(original);
+		const deleted = executeDeleteArrow(host.editor, "b1");
+
+		assert.equal(deleted, true);
+		assert.equal(host.getDispatchCount(), 1);
+		assert.equal(host.getReplaceRangeCount(), 0);
+		assert.equal(undoDepth(host.getState()), 1);
+
+		const deletedExpected = [
+			"Before Primary Node middle.",
+			"Second Secondary Node and trailing.",
+			"Code `{b1|#1e90ff|box}stay{/b1}` stays."
+		].join("\n");
+		assert.equal(host.getDoc(), deletedExpected);
+
+		assert.equal(host.runUndo(), true);
+		assert.equal(host.getDoc(), original);
+		assert.equal(undoDepth(host.getState()), 0);
+		assert.equal(redoDepth(host.getState()), 1);
+
+		assert.equal(host.runRedo(), true);
+		assert.equal(host.getDoc(), deletedExpected);
+		assert.equal(undoDepth(host.getState()), 1);
+		assert.equal(redoDepth(host.getState()), 0);
+	});
+
+	test("fails closed without partial edits when CM6 cm.dispatch is unavailable", () => {
+		const original = "Alpha {d1|#1e90ff} Beta {d1}";
+		let replaceRangeCalled = false;
+		let transactionCalled = false;
+		const nonCm6Editor = {
+			getValue: () => original,
+			transaction: () => {
+				transactionCalled = true;
+			},
+			replaceRange: () => {
+				replaceRangeCalled = true;
+			}
+		};
+
+		assert.equal(
+			executeEditArrow(
+				nonCm6Editor,
+				"d1",
+				{ identifier: "d2", color: "#ef4444", type: "margin", isBox: false },
+				"d2"
+			),
+			"unavailable"
+		);
+		assert.equal(executeDeleteArrow(nonCm6Editor, "d1"), false);
+		assert.equal(replaceRangeCalled, false);
+		assert.equal(transactionCalled, false);
+	});
+
+	test("applyAtomicTextChanges is a no-op for empty change lists and returns false", () => {
+		const host = createCM6BackedEditor("Plain text");
+		assert.equal(applyAtomicTextChanges(host.editor, []), false);
+		assert.equal(host.getDispatchCount(), 0);
+		assert.equal(undoDepth(host.getState()), 0);
 	});
 });

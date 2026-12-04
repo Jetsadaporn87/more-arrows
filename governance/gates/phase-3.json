@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "id": "phase-3",
+  "name": "Intelligent Visualization",
+  "scope": [
+    "Shared Branch Routing",
+    "Relationship Layers"
+  ],
+  "checks": [
+    {
+      "id": "automated-check",
+      "method": "command",
+      "command": "npm-check",
+      "role": "tool",
+      "criteria": "npm run check exits 0 (TypeScript and all regression tests)."
+    },
+    {
+      "id": "visualization-review",
+      "method": "attestation",
+      "role": "reviewer",
+      "criteria": "Shared trunks preserve endpoint identity and direction; layer filtering does not change Markdown; narrow view, virtualization, folding and label routing checked in both hosts."
+    },
+    {
+      "id": "runtime-parity",
+      "method": "attestation",
+      "role": "owner",
+      "criteria": "Verify shared branches, toggles, scroll/fold, dense arrows and narrow screens in both views on Mac and iPhone."
+    }
+  ]
+}

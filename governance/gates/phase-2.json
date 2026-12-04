@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "id": "phase-2",
+  "name": "Connection Management",
+  "scope": [
+    "Reconnect Endpoint",
+    "Arrow Diagnostics"
+  ],
+  "checks": [
+    {
+      "id": "automated-check",
+      "method": "command",
+      "command": "npm-check",
+      "role": "tool",
+      "criteria": "npm run check exits 0 (TypeScript and all regression tests)."
+    },
+    {
+      "id": "management-review",
+      "method": "attestation",
+      "role": "reviewer",
+      "criteria": "Reconnect preserves untouched endpoints and text, validates IDs and supports atomic undo; diagnostics identify orphan/missing/duplicate/unclosed tags without misreading code/math."
+    },
+    {
+      "id": "runtime-parity",
+      "method": "attestation",
+      "role": "owner",
+      "criteria": "Test reconnect, diagnostics navigation, undo and regression on Mac and iPhone."
+    }
+  ]
+}
