@@ -6,8 +6,13 @@ const {
 	assignMarginTracks,
 	buildMarginArrowPath,
 	buildStraightArrowPath,
-	buildDiagonalArrowPath
+	buildDiagonalArrowPath,
+	computeLogicalBoxGeometry,
+	resolveBoxAnchorRect
 } = await loadTsModule("src/svgPathGenerator.ts");
+
+const { ArrowsManager } = await loadTsModule("src/arrowsManager.ts");
+const { DEFAULT_SETTINGS } = await loadTsModule("src/settings.ts");
 
 function makeRect(left, top, width, height) {
 	return {
@@ -388,5 +393,475 @@ describe("buildDiagonalArrowPath", () => {
 		const gap12 = lanes[2].labelPoint.x - lanes[1].labelPoint.x;
 		assert.ok(gap01 >= 5, `Expected lane separation >= 5px between lane 0 and 1, got ${gap01}`);
 		assert.ok(gap12 >= 5, `Expected lane separation >= 5px between lane 1 and 2, got ${gap12}`);
+	});
+});
+
+describe("computeLogicalBoxGeometry & resolveBoxAnchorRect (P1-01 / P1-02)", () => {
+	test("merges 6 mixed-formatting inline fragments on the same visual line into 1 unified box", () => {
+		const fragments = [
+			makeRect(60, 100, 38, 18),
+			makeRect(98, 99, 44, 20),
+			makeRect(142, 100, 16, 18),
+			makeRect(158, 99, 52, 20),
+			makeRect(210, 100, 22, 18),
+			makeRect(232, 100, 48, 18)
+		];
+
+		const geom = computeLogicalBoxGeometry(fragments);
+		assert.ok(geom !== null);
+		assert.equal(geom.lineRects.length, 1);
+		assert.equal(geom.lineRects[0].left, 57.5);
+		assert.equal(geom.lineRects[0].right, 282.5);
+		assert.equal(geom.lineRects[0].top, 97.5);
+		assert.equal(geom.lineRects[0].bottom, 120.5);
+		assert.deepEqual(geom.boundsRect, geom.lineRects[0]);
+	});
+
+	test("separates visually wrapped lines cleanly, prevents vertical stroke collision, and picks directional anchor", () => {
+		const fragments = [
+			makeRect(80, 100, 90, 19),
+			makeRect(170, 99, 130, 20),
+			makeRect(40, 120, 110, 19),
+			makeRect(150, 120, 70, 19)
+		];
+
+		const geom = computeLogicalBoxGeometry(fragments, { padX: 2.5, padY: 1.5 });
+		assert.ok(geom !== null);
+		assert.equal(geom.lineRects.length, 2);
+		assert.ok(
+			geom.lineRects[0].bottom <= geom.lineRects[1].top - 1 + 0.001,
+			"Wrapped line boxes must not collide vertically"
+		);
+
+		const downwardAnchor = resolveBoxAnchorRect(geom, 300);
+		assert.equal(downwardAnchor, geom.lineRects[1]);
+		const upwardAnchor = resolveBoxAnchorRect(geom, 20);
+		assert.equal(upwardAnchor, geom.lineRects[0]);
+		assert.equal(resolveBoxAnchorRect(geom, null), geom.boundsRect);
+	});
+
+	test("clamps left edge away from task-list checkbox only on checkbox row without clipping wrapped line 2", () => {
+		const checkboxRect = makeRect(20, 100, 16, 16);
+		const fragments = [
+			makeRect(37, 100, 180, 18),
+			makeRect(22, 128, 140, 18)
+		];
+
+		const geom = computeLogicalBoxGeometry(fragments, {
+			avoidRects: [checkboxRect]
+		});
+		assert.ok(geom !== null);
+		assert.equal(geom.lineRects.length, 2);
+		assert.ok(geom.lineRects[0].left >= checkboxRect.right + 2);
+		assert.equal(geom.lineRects[1].left, 19.5);
+	});
+
+	test("ArrowsManager aggregates all fragments of a logical endpoint without mixing distinct endpoints", () => {
+		const prev = {
+			HTMLElement: globalThis.HTMLElement,
+			Element: globalThis.Element,
+			document: globalThis.document,
+			window: globalThis.window
+		};
+
+		class SimNode {
+			constructor(tag, attrs = {}, cls = "") {
+				this.tagName = tag.toUpperCase();
+				this._cls = new Set(cls.split(/\s+/).filter(Boolean));
+				this.attrs = { ...attrs };
+				this.children = [];
+				this.parentElement = null;
+				this.style = {};
+				this.rect = makeRect(0, 0, 10, 10);
+				this.clientRects = null;
+				this.classList = {
+					add: (...c) => c.forEach((x) => this._cls.add(x)),
+					remove: (...c) => c.forEach((x) => this._cls.delete(x)),
+					contains: (x) => this._cls.has(x)
+				};
+			}
+			get className() {
+				return Array.from(this._cls).join(" ");
+			}
+			get isConnected() {
+				return true;
+			}
+			hasClass(x) {
+				return this._cls.has(x);
+			}
+			appendChild(c) {
+				c.parentElement = this;
+				this.children.push(c);
+				return c;
+			}
+			replaceChildren() {
+				this.children = [];
+			}
+			remove() {
+				if (this.parentElement) {
+					this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+					this.parentElement = null;
+				}
+			}
+			setAttribute(k, v) {
+				this.attrs[k] = String(v);
+			}
+			removeAttribute(k) {
+				delete this.attrs[k];
+			}
+			getAttribute(k) {
+				return k in this.attrs ? this.attrs[k] : null;
+			}
+			addEventListener() {}
+			removeEventListener() {}
+			contains(target) {
+				if (this === target) return true;
+				return this.children.some((c) => c.contains(target));
+			}
+			getBoundingClientRect() {
+				return this.rect;
+			}
+			getClientRects() {
+				return this.clientRects ?? [this.rect];
+			}
+			closest() {
+				return null;
+			}
+			querySelector(sel) {
+				return this.querySelectorAll(sel)[0] ?? null;
+			}
+			querySelectorAll(sel) {
+				const out = [];
+				const walk = (n) => {
+					for (const c of n.children) {
+						if (sel.startsWith(".") && c._cls.has(sel.slice(1))) out.push(c);
+						else if (sel.startsWith("[")) {
+							const m = sel.match(/^\[([^=]+)="([^"]+)"\]$/);
+							if (m && c.attrs[m[1]] === m[2]) out.push(c);
+						}
+						walk(c);
+					}
+				};
+				walk(this);
+				return out;
+			}
+		}
+
+		globalThis.HTMLElement = SimNode;
+		globalThis.Element = SimNode;
+		globalThis.document = {
+			createElementNS: (_ns, tag) => new SimNode(tag)
+		};
+		globalThis.window = {
+			getComputedStyle: () => ({ paddingLeft: "0", paddingRight: "0" })
+		};
+
+		try {
+			const svgHost = new SimNode("div", {}, "cm-sizer");
+			svgHost.rect = makeRect(0, 0, 700, 500);
+			const scrollDOM = new SimNode("div", {}, "cm-scroller");
+			scrollDOM.rect = makeRect(0, 0, 700, 500);
+			const contentDOM = new SimNode("div", {}, "cm-content");
+			contentDOM.rect = makeRect(20, 0, 660, 500);
+
+			const svg = new SimNode("svg", {}, "more-arrows-svg");
+			svgHost.appendChild(svg);
+
+			const startAnchorEl = new SimNode("span", { "data-arrow-pos": "0" }, "arrow-identifier-prettified-circle");
+			startAnchorEl.rect = makeRect(50, 100, 0, 18);
+			contentDOM.appendChild(startAnchorEl);
+
+			const fragRects = [makeRect(50, 100, 70, 18), makeRect(120, 100, 90, 18), makeRect(210, 100, 80, 18)];
+			for (const fr of fragRects) {
+				const span = new SimNode("span", { "data-arrow-box-for": "0", "data-arrow-id": "a1" }, "arrow-box");
+				span.rect = fr;
+				contentDOM.appendChild(span);
+			}
+
+			const endAnchorEl = new SimNode("span", { "data-arrow-pos": "100" }, "arrow-identifier-prettified-circle");
+			endAnchorEl.rect = makeRect(140, 220, 0, 18);
+			contentDOM.appendChild(endAnchorEl);
+
+			const endBox = new SimNode("span", { "data-arrow-box-for": "100", "data-arrow-id": "a1" }, "arrow-box");
+			endBox.rect = makeRect(140, 220, 60, 18);
+			contentDOM.appendChild(endBox);
+
+			const fakeView = {
+				viewport: { from: 0, to: 500 },
+				scrollDOM,
+				contentDOM,
+				state: {
+					doc: { length: 200 },
+					facet: () => DEFAULT_SETTINGS
+				}
+			};
+
+			const manager = new ArrowsManager(fakeView, svg, svgHost);
+			manager.drawArrows([
+				{
+					identifier: "a1",
+					start: {
+						from: 0,
+						to: 20,
+						arrowData: {
+							identifier: "a1",
+							arrowSource: "a1|#1e90ff|straight,box",
+							isStart: true,
+							type: "straight",
+							isBox: true,
+							color: "#1e90ff",
+							opacity: 1
+						}
+					},
+					ends: [
+						{
+							from: 100,
+							to: 108,
+							arrowData: {
+								identifier: "a1",
+								arrowSource: "a1|box",
+								isStart: false,
+								isBox: true,
+								opacity: 1
+							}
+						}
+					],
+					boxClosings: []
+				}
+			]);
+
+			const drawnBoxes = svg.querySelectorAll(".more-arrows-box");
+			assert.equal(drawnBoxes.length, 2, "Should emit 1 merged box for start + 1 box for end (not 4)");
+			assert.equal(Number(drawnBoxes[0].attrs.x), 47.5);
+			assert.equal(Number(drawnBoxes[0].attrs.width), 245);
+
+			const paths = svg.querySelectorAll(".more-arrows-path");
+			assert.equal(paths.length, 1);
+			const cmds = parseSvgCommands(paths[0].attrs.d);
+			assert.equal(cmds[0].nums[0], 170);
+		} finally {
+			globalThis.HTMLElement = prev.HTMLElement;
+			globalThis.Element = prev.Element;
+			globalThis.document = prev.document;
+			globalThis.window = prev.window;
+		}
+	});
+
+	test("ArrowsManager suppresses start box when all ends are folded and never steals unrelated endpoint boxes on fallback", () => {
+		const prev = {
+			HTMLElement: globalThis.HTMLElement,
+			Element: globalThis.Element,
+			document: globalThis.document,
+			window: globalThis.window
+		};
+
+		class SimEl {
+			constructor(tag, attrs = {}, cls = "") {
+				this.tagName = tag.toUpperCase();
+				this._cls = new Set(cls.split(/\s+/).filter(Boolean));
+				this.attrs = { ...attrs };
+				this.children = [];
+				this.parentElement = null;
+				this.style = {};
+				this.rect = makeRect(0, 0, 10, 10);
+				this.offsetLeft = 0;
+				this.classList = {
+					add: (...c) => c.forEach((x) => this._cls.add(x)),
+					remove: (...c) => c.forEach((x) => this._cls.delete(x)),
+					contains: (x) => this._cls.has(x)
+				};
+			}
+			get className() {
+				return Array.from(this._cls).join(" ");
+			}
+			get isConnected() {
+				return true;
+			}
+			hasClass(x) {
+				return this._cls.has(x);
+			}
+			appendChild(c) {
+				c.parentElement = this;
+				this.children.push(c);
+				return c;
+			}
+			replaceChildren() {
+				this.children = [];
+			}
+			remove() {
+				if (this.parentElement) {
+					this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+					this.parentElement = null;
+				}
+			}
+			setAttribute(k, v) {
+				this.attrs[k] = String(v);
+			}
+			removeAttribute(k) {
+				delete this.attrs[k];
+			}
+			getAttribute(k) {
+				return k in this.attrs ? this.attrs[k] : null;
+			}
+			addEventListener() {}
+			removeEventListener() {}
+			contains(target) {
+				return this === target || this.children.some((c) => c.contains(target));
+			}
+			getBoundingClientRect() {
+				return this.rect;
+			}
+			getClientRects() {
+				return [this.rect];
+			}
+			closest(sel) {
+				const cls = sel.startsWith(".") ? sel.slice(1) : sel;
+				let cur = this;
+				while (cur) {
+					if (cur._cls.has(cls)) return cur;
+					cur = cur.parentElement;
+				}
+				return null;
+			}
+			querySelector(sel) {
+				return this.querySelectorAll(sel)[0] ?? null;
+			}
+			querySelectorAll(sel) {
+				const out = [];
+				const walk = (n) => {
+					for (const c of n.children) {
+						if (sel.startsWith(".") && c._cls.has(sel.slice(1))) out.push(c);
+						else if (sel.startsWith("[")) {
+							const m = sel.match(/^\[([^=]+)="([^"]+)"\]$/);
+							if (m && c.attrs[m[1]] === m[2]) out.push(c);
+						}
+						walk(c);
+					}
+				};
+				walk(this);
+				return out;
+			}
+		}
+
+		globalThis.HTMLElement = SimEl;
+		globalThis.Element = SimEl;
+		globalThis.document = {
+			createElementNS: (_ns, tag) => new SimEl(tag)
+		};
+		globalThis.window = {
+			getComputedStyle: () => ({ paddingLeft: "0", paddingRight: "0" })
+		};
+
+		try {
+			const svgHost = new SimEl("div", {}, "cm-sizer");
+			svgHost.rect = makeRect(0, 0, 700, 500);
+			const scrollDOM = new SimEl("div", {}, "cm-scroller");
+			scrollDOM.rect = makeRect(0, 0, 700, 500);
+			const contentDOM = new SimEl("div", {}, "cm-content");
+			contentDOM.rect = makeRect(20, 0, 660, 500);
+
+			const svg = new SimEl("svg", {}, "more-arrows-svg");
+			svgHost.appendChild(svg);
+
+			const line = new SimEl("div", {}, "cm-line");
+			line.rect = makeRect(20, 100, 600, 22);
+			contentDOM.appendChild(line);
+
+			const unownedStartEl = new SimEl("span", { "data-arrow-pos": "10" }, "arrow-identifier");
+			unownedStartEl.rect = makeRect(40, 100, 20, 18);
+			unownedStartEl.offsetLeft = 40;
+			line.appendChild(unownedStartEl);
+
+			const otherBoxEl = new SimEl(
+				"span",
+				{ "data-arrow-box-for": "40", "data-arrow-id": "a2" },
+				"arrow-box"
+			);
+			otherBoxEl.rect = makeRect(200, 100, 80, 18);
+			otherBoxEl.offsetLeft = 200;
+			line.appendChild(otherBoxEl);
+
+			const a1StartEl = new SimEl("span", { "data-arrow-pos": "0" }, "arrow-identifier-prettified-circle");
+			a1StartEl.rect = makeRect(50, 50, 0, 18);
+			contentDOM.appendChild(a1StartEl);
+
+			const a1StartBox = new SimEl("span", { "data-arrow-box-for": "0", "data-arrow-id": "a1" }, "arrow-box");
+			a1StartBox.rect = makeRect(50, 50, 90, 18);
+			contentDOM.appendChild(a1StartBox);
+
+			const a1EndEl = new SimEl("span", { "data-arrow-pos": "150" }, "arrow-identifier-prettified-circle");
+			a1EndEl.rect = makeRect(120, 260, 0, 18);
+			contentDOM.appendChild(a1EndEl);
+
+			let foldEnd = true;
+			const fakeView = {
+				viewport: { from: 0, to: 500 },
+				scrollDOM,
+				contentDOM,
+				state: {
+					doc: { length: 300 },
+					facet: () => DEFAULT_SETTINGS,
+					__foldedRangesBetween(from, to, cb) {
+						if (foldEnd && from <= 200 && to >= 120) {
+							cb(120, 200);
+						}
+					}
+				}
+			};
+
+			const manager = new ArrowsManager(fakeView, svg, svgHost);
+
+			// 1. Non-stealing fallback: arrowFrom=10 has no box; must NOT attach to [data-arrow-box-for="40"] on same line
+			assert.deepEqual(manager.findBoxElements(unownedStartEl, 10), []);
+			assert.deepEqual(manager.findBoxElements(otherBoxEl, 40), [otherBoxEl]);
+
+			// 2. Folded end (pos 150 inside fold [120, 200]): must suppress both paths AND start box
+			const collections = [
+				{
+					identifier: "a1",
+					start: {
+						from: 0,
+						to: 20,
+						arrowData: {
+							identifier: "a1",
+							arrowSource: "a1|#1e90ff|straight,box",
+							isStart: true,
+							type: "straight",
+							isBox: true,
+							color: "#1e90ff",
+							opacity: 1
+						}
+					},
+					ends: [
+						{
+							from: 150,
+							to: 154,
+							arrowData: {
+								identifier: "a1",
+								arrowSource: "a1",
+								isStart: false,
+								opacity: 1
+							}
+						}
+					],
+					boxClosings: []
+				}
+			];
+
+			manager.drawArrows(collections);
+			assert.equal(svg.querySelectorAll(".more-arrows-box").length, 0);
+			assert.equal(svg.querySelectorAll(".more-arrows-path").length, 0);
+
+			// Unfold -> start box and arrow path render cleanly
+			foldEnd = false;
+			manager.drawArrows(collections);
+			assert.equal(svg.querySelectorAll(".more-arrows-box").length, 1);
+			assert.equal(svg.querySelectorAll(".more-arrows-path").length, 1);
+		} finally {
+			globalThis.HTMLElement = prev.HTMLElement;
+			globalThis.Element = prev.Element;
+			globalThis.document = prev.document;
+			globalThis.window = prev.window;
+		}
 	});
 });

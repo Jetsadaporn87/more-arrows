@@ -32,6 +32,27 @@ if (typeof Array.prototype.contains !== "function") {
 
 const STUB_EXTERNAL_CONTENTS = `
 class StubClass {}
+class StubMarkdownView extends StubClass {
+	static [Symbol.hasInstance](instance) {
+		return (
+			(typeof instance === "object" && instance !== null && Object.prototype.isPrototypeOf.call(StubMarkdownView.prototype, instance)) ||
+			Boolean(instance && instance.__isMarkdownView)
+		);
+	}
+}
+class StubNotice {
+	constructor(message) {
+		StubNotice.messages.push(String(message ?? ""));
+	}
+}
+StubNotice.messages = [];
+class StubEditorView {}
+StubEditorView.updateListener = {
+	of: (listener) => ({ __maExt: "updateListener", listener })
+};
+StubEditorView.domEventHandlers = (handlers) => ({ __maExt: "domEventHandlers", handlers });
+StubEditorView.decorations = { from: () => [] };
+StubEditorView.scrollIntoView = () => ({});
 class StubCompartment {
 	of(ext) { return ext; }
 	reconfigure(ext) { return ext; }
@@ -46,12 +67,32 @@ const baseExports = {
 	Plugin: StubClass,
 	PluginSettingTab: StubClass,
 	Modal: StubClass,
-	Notice: StubClass,
+	Notice: StubNotice,
 	Setting: StubClass,
-	MarkdownView: StubClass,
+	MarkdownView: StubMarkdownView,
 	MarkdownRenderChild: StubClass,
 	Workspace: StubClass,
-	EditorView: StubClass,
+	Platform: {
+		get isMobile() {
+			return Boolean(globalThis.__maTestPlatform?.isMobile ?? false);
+		},
+		get isDesktop() {
+			return !this.isMobile;
+		},
+		get isDesktopApp() {
+			return !this.isMobile;
+		},
+		get isMobileApp() {
+			return this.isMobile;
+		},
+		get isIosApp() {
+			return Boolean(globalThis.__maTestPlatform?.isIosApp ?? false);
+		},
+		isAndroidApp: false,
+		isMacOS: true
+	},
+	editorLivePreviewField: {},
+	EditorView: StubEditorView,
 	EditorState: StubClass,
 	WidgetType: StubClass,
 	Decoration: {
@@ -64,9 +105,13 @@ const baseExports = {
 	Compartment: StubCompartment,
 	Facet: stubFactory,
 	StateEffect: stubFactory,
+	StateField: { define: () => ({}) },
 	ViewPlugin: stubFactory,
+	keymap: { of: (bindings) => ({ __maExt: "keymap", bindings }) },
 	syntaxTree: () => ({ resolveInner: () => ({ name: "" }) }),
-	foldedRanges: () => ({ iter: () => ({ value: null, next() {} }) }),
+	foldedRanges: (state) => (typeof state?.__foldedRangesBetween === "function"
+		? { iter: () => ({ value: null, next() {} }), between: state.__foldedRangesBetween }
+		: { iter: () => ({ value: null, next() {} }), between: () => {} }),
 	debounce: (fn) => fn
 };
 module.exports = new Proxy(baseExports, {

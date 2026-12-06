@@ -27,7 +27,7 @@ __export(main_exports, {
   default: () => ArrowsPlugin
 });
 module.exports = __toCommonJS(main_exports);
-var import_obsidian5 = require("obsidian");
+var import_obsidian6 = require("obsidian");
 
 // src/settings.ts
 var import_obsidian = require("obsidian");
@@ -1118,6 +1118,130 @@ function buildDiagonalArrowPath(input) {
     }
   };
 }
+function computeLogicalBoxGeometry(fragmentRects, options) {
+  const valid = fragmentRects.filter((r) => Number.isFinite(r.left) && Number.isFinite(r.top) && Number.isFinite(r.right) && Number.isFinite(r.bottom) && r.width >= 0.5 && r.height >= 0.5);
+  if (valid.length === 0)
+    return null;
+  const sorted = [...valid].sort((a, b) => a.top - b.top || a.left - b.left);
+  const rawLines = [];
+  for (const r of sorted) {
+    const rHeight = r.bottom - r.top;
+    const rMidY = (r.top + r.bottom) / 2;
+    let matched = null;
+    for (const g of rawLines) {
+      const gHeight = g.bottom - g.top;
+      const gMidY = (g.top + g.bottom) / 2;
+      const overlapY = Math.min(g.bottom, r.bottom) - Math.max(g.top, r.top);
+      const minHeight = Math.min(gHeight, rHeight);
+      if (overlapY >= minHeight * 0.35 || Math.abs(gMidY - rMidY) <= Math.max(4, minHeight * 0.45)) {
+        matched = g;
+        break;
+      }
+    }
+    if (matched) {
+      matched.left = Math.min(matched.left, r.left);
+      matched.top = Math.min(matched.top, r.top);
+      matched.right = Math.max(matched.right, r.right);
+      matched.bottom = Math.max(matched.bottom, r.bottom);
+      matched.width = matched.right - matched.left;
+      matched.height = matched.bottom - matched.top;
+    } else {
+      rawLines.push({
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+        width: r.right - r.left,
+        height: rHeight
+      });
+    }
+  }
+  rawLines.sort((a, b) => a.top - b.top || a.left - b.left);
+  const padX = options?.padX ?? 2.5;
+  const padY = options?.padY ?? 1.5;
+  const lineRects = rawLines.map((g) => {
+    const top = g.top - padY;
+    const bottom = g.bottom + padY;
+    const rawLeft = g.left - padX;
+    const rawRight = g.right + padX;
+    let left = options?.minLeft !== void 0 ? Math.max(options.minLeft, rawLeft) : rawLeft;
+    let right = options?.maxRight !== void 0 ? Math.min(options.maxRight, rawRight) : rawRight;
+    if (options?.avoidRects) {
+      for (const avoid of options.avoidRects) {
+        if (top < avoid.bottom && bottom > avoid.top && left < avoid.right + 2 && right > avoid.left) {
+          left = Math.max(left, avoid.right + 2);
+        }
+      }
+    }
+    if (right < left + 2) {
+      left = Math.min(g.left, options?.maxRight !== void 0 ? options.maxRight - 2 : g.left);
+      right = Math.max(left + 2, options?.maxRight !== void 0 ? Math.min(options.maxRight, g.right) : g.right);
+    }
+    return {
+      left,
+      top,
+      right,
+      bottom,
+      width: Math.max(2, right - left),
+      height: Math.max(2, bottom - top)
+    };
+  });
+  for (let i = 1; i < lineRects.length; i++) {
+    const prev = lineRects[i - 1];
+    const curr = lineRects[i];
+    if (prev.bottom > curr.top - 1) {
+      const mid = (prev.bottom + curr.top) / 2;
+      prev.bottom = Math.max(prev.top + 1, mid - 0.5);
+      prev.height = prev.bottom - prev.top;
+      curr.top = Math.min(curr.bottom - 1, mid + 0.5);
+      curr.height = curr.bottom - curr.top;
+    }
+  }
+  let minLeft = Infinity;
+  let minTop = Infinity;
+  let maxRight = -Infinity;
+  let maxBottom = -Infinity;
+  for (const r of lineRects) {
+    if (r.left < minLeft)
+      minLeft = r.left;
+    if (r.top < minTop)
+      minTop = r.top;
+    if (r.right > maxRight)
+      maxRight = r.right;
+    if (r.bottom > maxBottom)
+      maxBottom = r.bottom;
+  }
+  return {
+    lineRects,
+    boundsRect: {
+      left: minLeft,
+      top: minTop,
+      right: maxRight,
+      bottom: maxBottom,
+      width: Math.max(0, maxRight - minLeft),
+      height: Math.max(0, maxBottom - minTop)
+    }
+  };
+}
+function resolveBoxAnchorRect(geometry, referenceY) {
+  if (geometry.lineRects.length === 1) {
+    return geometry.lineRects[0];
+  }
+  if (referenceY === void 0 || referenceY === null || !Number.isFinite(referenceY)) {
+    return geometry.boundsRect;
+  }
+  let best = geometry.lineRects[0];
+  let bestDist = Infinity;
+  for (const rect of geometry.lineRects) {
+    const midY = (rect.top + rect.bottom) / 2;
+    const dist = Math.abs(midY - referenceY);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = rect;
+    }
+  }
+  return best;
+}
 
 // src/svgOverlayRenderer.ts
 var SVG_NS = "http://www.w3.org/2000/svg";
@@ -1190,10 +1314,13 @@ var SvgOverlayRenderer = class {
     };
     this.svg = svg;
     this.arrows = /* @__PURE__ */ new Map();
+    this.boxes = /* @__PURE__ */ new Map();
     this.markerCache = /* @__PURE__ */ new Map();
     this.instanceId = nextSvgInstanceId++;
     this.markerCounter = 0;
     this.defs = document.createElementNS(SVG_NS, "defs");
+    this.boxesLayer = document.createElementNS(SVG_NS, "g");
+    this.boxesLayer.classList.add("more-arrows-boxes-layer");
     this.pathsLayer = document.createElementNS(SVG_NS, "g");
     this.pathsLayer.classList.add("more-arrows-layer");
     this.hitboxesLayer = document.createElementNS(SVG_NS, "g");
@@ -1201,6 +1328,7 @@ var SvgOverlayRenderer = class {
     this.labelsLayer = document.createElementNS(SVG_NS, "g");
     this.labelsLayer.classList.add("more-arrows-labels-layer");
     svg.appendChild(this.defs);
+    svg.appendChild(this.boxesLayer);
     svg.appendChild(this.pathsLayer);
     svg.appendChild(this.hitboxesLayer);
     svg.appendChild(this.labelsLayer);
@@ -1389,6 +1517,44 @@ var SvgOverlayRenderer = class {
       }
     }
   }
+  syncBoxes(specs) {
+    const oldBoxes = this.boxes;
+    const newBoxes = /* @__PURE__ */ new Map();
+    for (const spec of specs) {
+      const x = spec.rect.left.toFixed(2);
+      const y = spec.rect.top.toFixed(2);
+      const width = Math.max(0, spec.rect.width).toFixed(2);
+      const height = Math.max(0, spec.rect.height).toFixed(2);
+      const signature = [spec.arrowId, x, y, width, height, spec.color, spec.opacity].join("|");
+      const existing = oldBoxes.get(spec.key);
+      if (existing) {
+        oldBoxes.delete(spec.key);
+        if (existing.signature !== signature) {
+          existing.arrowId = spec.arrowId;
+          this.applyBoxAttributes(existing.rectEl, spec.arrowId, x, y, width, height, spec.color, spec.opacity);
+          existing.signature = signature;
+        }
+        newBoxes.set(spec.key, existing);
+      } else {
+        const rectEl = document.createElementNS(SVG_NS, "rect");
+        rectEl.classList.add("more-arrows-box");
+        this.applyBoxAttributes(rectEl, spec.arrowId, x, y, width, height, spec.color, spec.opacity);
+        this.boxesLayer.appendChild(rectEl);
+        newBoxes.set(spec.key, {
+          arrowId: spec.arrowId,
+          rectEl,
+          signature
+        });
+      }
+    }
+    for (const leftover of oldBoxes.values()) {
+      leftover.rectEl.remove();
+    }
+    this.boxes = newBoxes;
+    if (this.focusedArrowId !== null && this.hasRenderedArrow(this.focusedArrowId)) {
+      this.applyFocusClasses();
+    }
+  }
   removeAllArrows(arrows) {
     const target = arrows ?? this.arrows;
     target.forEach((entry, key) => {
@@ -1400,12 +1566,31 @@ var SvgOverlayRenderer = class {
       target.delete(key);
     });
     if (!arrows) {
+      this.removeAllBoxes();
       this.defs.replaceChildren();
       this.markerCache.clear();
       if (this.focusedArrowId !== null) {
         this.setFocusedArrow(null);
       }
     }
+  }
+  removeAllBoxes() {
+    this.boxes.forEach((entry) => {
+      entry.rectEl.remove();
+    });
+    this.boxes.clear();
+  }
+  applyBoxAttributes(rectEl, arrowId, x, y, width, height, color, opacity) {
+    rectEl.setAttribute("data-arrow-id", arrowId);
+    rectEl.setAttribute("x", x);
+    rectEl.setAttribute("y", y);
+    rectEl.setAttribute("width", width);
+    rectEl.setAttribute("height", height);
+    rectEl.setAttribute("rx", "4");
+    rectEl.setAttribute("ry", "4");
+    rectEl.setAttribute("fill", "none");
+    rectEl.setAttribute("stroke", color);
+    rectEl.style.opacity = opacity;
   }
   applyPathAttributes(pathEl, arrowId, pathD, color, opacity, lineStyle, startMarkerId, endMarkerId) {
     pathEl.setAttribute("data-arrow-id", arrowId);
@@ -1595,9 +1780,25 @@ var ArrowsManager = class {
     const origin = this.getHostOrigin();
     const config = getArrowConfigFromView(this.view);
     const specs = [];
+    const boxSpecs = [];
+    const seenBoxEndpoints = /* @__PURE__ */ new Set();
     const pendingMargins = [];
     const marginTrackGroups = /* @__PURE__ */ new Map();
     let minAnchorX = Infinity;
+    const emitEndpointBoxes = (keyPrefix, arrowId, geometry, boxColor, opacity) => {
+      if (seenBoxEndpoints.has(keyPrefix))
+        return;
+      seenBoxEndpoints.add(keyPrefix);
+      geometry.lineRects.forEach((rect, lineIdx) => {
+        boxSpecs.push({
+          key: `${keyPrefix}::${lineIdx}`,
+          arrowId,
+          rect,
+          color: boxColor,
+          opacity
+        });
+      });
+    };
     for (const collection of arrowIdentifierCollections) {
       const start = collection.start;
       if (!start)
@@ -1608,7 +1809,17 @@ var ArrowsManager = class {
       const startEl = startOffscreen === 0 ? this.resolveOnscreenElement(start) : null;
       if (startOffscreen === 0 && !startEl)
         continue;
+      const color = colorToEffectiveColor(start.arrowData.color, config);
+      const startBoxColor = start.arrowData.boxColor ? colorToEffectiveColor(start.arrowData.boxColor, config) : color;
+      const startBox = startOffscreen === 0 && startEl && start.arrowData.isBox ? this.measureBoxEndpoint(startEl, start, origin) : null;
       const multiCount = collection.ends.length;
+      let startBoxEmitted = false;
+      const emitStartBox = () => {
+        if (!startBoxEmitted && startBox) {
+          startBoxEmitted = true;
+          emitEndpointBoxes(`lp::${collection.identifier}::${start.from}`, collection.identifier, startBox.geometry, startBoxColor, start.arrowData.opacity.toString());
+        }
+      };
       for (let endIndex = 0; endIndex < multiCount; endIndex++) {
         const end = collection.ends[endIndex];
         if (this.isPosFolded(end.from))
@@ -1620,7 +1831,13 @@ var ArrowsManager = class {
         const endEl = endOffscreen === 0 ? this.resolveOnscreenElement(end) : null;
         if (endOffscreen === 0 && !endEl)
           continue;
-        const color = colorToEffectiveColor(start.arrowData.color, config);
+        const endBox = endOffscreen === 0 && endEl && end.arrowData.isBox ? this.measureBoxEndpoint(endEl, end, origin) : null;
+        const emitEndBox = () => {
+          if (endBox) {
+            const effectiveEndBoxColor = end.arrowData.boxColor ? colorToEffectiveColor(end.arrowData.boxColor, config) : startBoxColor;
+            emitEndpointBoxes(`lp::${collection.identifier}::${end.from}`, collection.identifier, endBox.geometry, effectiveEndBoxColor, start.arrowData.opacity.toString());
+          }
+        };
         const { startMarker, endMarker } = getStartEndMarkers(start.arrowData.arrowArrowhead, end.arrowData.arrowArrowhead);
         const arrowType = start.arrowData.type || MARGIN;
         const labelOrientation = getEffectiveLabelOrientation(start.arrowData, config);
@@ -1628,21 +1845,23 @@ var ArrowsManager = class {
         let labelHint;
         const showStartMarker = startOffscreen === 0;
         const showEndMarker = endOffscreen === 0;
+        const startRefY = this.getEndpointMidY(start, startEl, startOffscreen, startBox?.geometry ?? null, false, origin);
+        const endRefY = this.getEndpointMidY(end, endEl, endOffscreen, endBox?.geometry ?? null, true, origin);
         if (arrowType === DIAGONAL || arrowType === STRAIGHT) {
-          const startRect = this.getElementOrOffscreenRect(start, startEl, startOffscreen, false, origin);
-          const endRect = this.getElementOrOffscreenRect(end, endEl, endOffscreen, true, origin);
+          const startRect = this.getElementOrOffscreenRect(start, startEl, startOffscreen, false, origin, startBox?.geometry ?? null, endRefY);
+          const endRect = this.getElementOrOffscreenRect(end, endEl, endOffscreen, true, origin, endBox?.geometry ?? null, startRefY);
           if (!startRect || !endRect)
             continue;
           if (arrowType === STRAIGHT) {
             generated = buildStraightArrowPath(startRect, endRect, Boolean(start.arrowData.isBox), Boolean(end.arrowData.isBox));
           } else {
-            const startTargetEl = startOffscreen === 0 && startEl ? this.getTargetElement(startEl, start) : null;
-            const endTargetEl = endOffscreen === 0 && endEl ? this.getTargetElement(endEl, end) : null;
+            const startTargetEl = startBox && startBox.fragments.length > 0 ? this.pickFragmentForAnchorRect(startBox.fragments, startRect, origin) ?? startEl : startEl;
+            const endTargetEl = endBox && endBox.fragments.length > 0 ? this.pickFragmentForAnchorRect(endBox.fragments, endRect, origin) ?? endEl : endEl;
             const startLineRect = startTargetEl ? this.getLineRect(startTargetEl, origin) : null;
             const endLineRect = endTargetEl ? this.getLineRect(endTargetEl, origin) : null;
             const hasInterveningLine = startOffscreen === 0 && endOffscreen === 0 ? this.hasInterveningContentLine(startTargetEl, endTargetEl) : void 0;
-            const startHasTextToRight = startTargetEl ? this.hasTextToRightOnSameVisualLine(startTargetEl) : void 0;
-            const endHasTextToRight = endTargetEl ? this.hasTextToRightOnSameVisualLine(endTargetEl) : void 0;
+            const startHasTextToRight = startTargetEl ? this.hasTextToRightOnSameVisualLine(startTargetEl, startBox ? startRect : void 0, startBox ? origin : void 0) : void 0;
+            const endHasTextToRight = endTargetEl ? this.hasTextToRightOnSameVisualLine(endTargetEl, endBox ? endRect : void 0, endBox ? origin : void 0) : void 0;
             generated = buildDiagonalArrowPath({
               startRect,
               endRect,
@@ -1661,7 +1880,7 @@ var ArrowsManager = class {
             });
           }
         } else {
-          const anchors = this.resolveMarginAnchors(start, end, startEl, endEl, startOffscreen, endOffscreen, origin);
+          const anchors = this.resolveMarginAnchors(start, end, startEl, endEl, startOffscreen, endOffscreen, origin, startBox?.geometry ?? null, endBox?.geometry ?? null);
           if (!anchors)
             continue;
           const groupKey = collection.identifier;
@@ -1696,12 +1915,18 @@ var ArrowsManager = class {
             startMarker: showStartMarker ? startMarker : null,
             endMarker: showEndMarker ? endMarker : null,
             label: start.arrowData.label,
-            labelOrientation
+            labelOrientation,
+            onConfirm: () => {
+              emitStartBox();
+              emitEndBox();
+            }
           });
           continue;
         }
         if (!generated)
           continue;
+        emitStartBox();
+        emitEndBox();
         if (!labelHint && (start.arrowData.label || generated.segmentDx !== void 0)) {
           labelHint = {
             orientation: labelOrientation,
@@ -1739,6 +1964,7 @@ var ArrowsManager = class {
         });
         if (!generated)
           continue;
+        item.onConfirm?.();
         specs.push({
           key: item.key,
           arrowId: item.arrowId,
@@ -1758,6 +1984,7 @@ var ArrowsManager = class {
         });
       }
     }
+    this.renderer.syncBoxes(boxSpecs);
     this.renderer.syncArrows(specs, {
       minSafeX: origin.minSafeX,
       maxSafeX: origin.maxSafeX
@@ -1915,14 +2142,43 @@ var ArrowsManager = class {
     }
     return false;
   }
-  hasTextToRightOnSameVisualLine(targetEl) {
+  pickFragmentForAnchorRect(fragments, anchorRect, origin) {
+    if (fragments.length === 0)
+      return null;
+    const bandTop = origin.top + anchorRect.top;
+    const bandBottom = origin.top + anchorRect.bottom;
+    let best = null;
+    let bestRight = -Infinity;
+    for (const frag of fragments) {
+      const rects = Array.from(frag.getClientRects());
+      const candidates = rects.length > 0 ? rects : [frag.getBoundingClientRect()];
+      for (const r of candidates) {
+        if (r.bottom >= bandTop - 1 && r.top <= bandBottom + 1) {
+          if (r.right >= bestRight) {
+            bestRight = r.right;
+            best = frag;
+          }
+        }
+      }
+    }
+    return best ?? fragments[fragments.length - 1];
+  }
+  hasTextToRightOnSameVisualLine(targetEl, anchorRect, origin) {
     const lineEl = targetEl.closest(".cm-line");
     if (!(lineEl instanceof HTMLElement))
       return void 0;
-    const targetRect = targetEl.getBoundingClientRect();
-    if (targetRect.width === 0 && targetRect.height === 0)
-      return void 0;
-    const targetMidY = targetRect.top + targetRect.height / 2;
+    let targetMidY;
+    let targetRight;
+    if (anchorRect && origin) {
+      targetMidY = origin.top + anchorRect.top + anchorRect.height / 2;
+      targetRight = origin.left + anchorRect.right;
+    } else {
+      const targetRect = targetEl.getBoundingClientRect();
+      if (targetRect.width === 0 && targetRect.height === 0)
+        return void 0;
+      targetMidY = targetRect.top + targetRect.height / 2;
+      targetRight = targetRect.right;
+    }
     const walker = document.createTreeWalker(lineEl, NodeFilter.SHOW_TEXT);
     const range = document.createRange();
     let node;
@@ -1945,7 +2201,7 @@ var ArrowsManager = class {
         for (const r of Array.from(rects)) {
           if (r.width < 1 || r.height < 1)
             continue;
-          if (r.top <= targetMidY + 2 && r.bottom >= targetMidY - 2 && r.left >= targetRect.right - 2) {
+          if (r.top <= targetMidY + 2 && r.bottom >= targetMidY - 2 && r.left >= targetRight - 5) {
             return true;
           }
         }
@@ -2001,23 +2257,71 @@ var ArrowsManager = class {
       return this.view.contentDOM.getBoundingClientRect().top - originTop;
     }
   }
-  getTargetElement(el, arrow) {
-    if (arrow.arrowData.isBox) {
-      const boxEl = this.findBoxElement(el, arrow.from);
-      if (boxEl) {
-        return boxEl;
+  getCheckboxAvoidRects(fragments, origin) {
+    const seenLines = /* @__PURE__ */ new Set();
+    const avoidRects = [];
+    for (const frag of fragments) {
+      const lineEl = frag.closest(".cm-line");
+      if (!(lineEl instanceof HTMLElement) || seenLines.has(lineEl))
+        continue;
+      seenLines.add(lineEl);
+      const checkbox = lineEl.querySelector(".task-list-item-checkbox, input[type='checkbox']");
+      if (!(checkbox instanceof HTMLElement))
+        continue;
+      const rect = checkbox.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        avoidRects.push(this.domRectToSvgRect(rect, origin));
       }
     }
-    return el;
+    return avoidRects;
   }
-  getTargetRect(el, arrow) {
-    return this.getTargetElement(el, arrow).getBoundingClientRect();
+  measureBoxEndpoint(el, arrow, origin) {
+    const fragments = this.findBoxElements(el, arrow.from);
+    if (fragments.length === 0)
+      return null;
+    const svgRects = [];
+    for (const frag of fragments) {
+      const clientRects = Array.from(frag.getClientRects());
+      if (clientRects.length > 0) {
+        for (const r of clientRects) {
+          svgRects.push(this.domRectToSvgRect(r, origin));
+        }
+      } else {
+        svgRects.push(this.domRectToSvgRect(frag.getBoundingClientRect(), origin));
+      }
+    }
+    const avoidRects = this.getCheckboxAvoidRects(fragments, origin);
+    const geometry = computeLogicalBoxGeometry(svgRects, {
+      maxRight: origin.maxSafeX,
+      avoidRects
+    });
+    if (!geometry)
+      return null;
+    return { geometry, fragments };
   }
-  getElementOrOffscreenRect(arrow, el, offscreen, isEnd, origin) {
+  getEndpointMidY(arrow, el, offscreen, boxGeometry, isEnd, origin) {
+    if (boxGeometry) {
+      return (boxGeometry.boundsRect.top + boxGeometry.boundsRect.bottom) / 2;
+    }
+    if (offscreen === 0 && el) {
+      const rect = el.getBoundingClientRect();
+      return rect.top - origin.top + rect.height / 2;
+    }
+    const pos = isEnd ? arrow.to : arrow.from;
+    return this.resolveOffscreenY(pos, offscreen, origin.top);
+  }
+  getElementOrOffscreenRect(arrow, el, offscreen, isEnd, origin, boxGeometry = null, referenceY) {
     if (offscreen === 0) {
       if (!el)
         return null;
-      return this.domRectToSvgRect(this.getTargetRect(el, arrow), origin);
+      if (boxGeometry) {
+        return resolveBoxAnchorRect(boxGeometry, referenceY);
+      }
+      const fallbackGeom = arrow.arrowData.isBox ? this.measureBoxEndpoint(el, arrow, origin) : null;
+      if (fallbackGeom) {
+        return resolveBoxAnchorRect(fallbackGeom.geometry, referenceY);
+      }
+      return this.domRectToSvgRect(el.getBoundingClientRect(), origin);
     }
     const pos = isEnd ? arrow.to : arrow.from;
     const y = this.resolveOffscreenY(pos, offscreen, origin.top);
@@ -2030,7 +2334,7 @@ var ArrowsManager = class {
       height: 8
     };
   }
-  resolveMarginAnchors(start, end, startEl, endEl, startOffscreen, endOffscreen, origin) {
+  resolveMarginAnchors(start, end, startEl, endEl, startOffscreen, endOffscreen, origin, startBoxGeometry = null, endBoxGeometry = null) {
     const startLineLeft = startOffscreen === 0 ? this.getLineLeft(startEl, origin) : null;
     const endLineLeft = endOffscreen === 0 ? this.getLineLeft(endEl, origin) : null;
     let textLeft = origin.contentLeft;
@@ -2045,19 +2349,23 @@ var ArrowsManager = class {
     let startY;
     if (startOffscreen !== 0) {
       startY = this.resolveOffscreenY(start.from, startOffscreen, origin.top);
+    } else if (startBoxGeometry) {
+      startY = (startBoxGeometry.boundsRect.top + startBoxGeometry.boundsRect.bottom) / 2;
     } else {
       if (!startEl)
         return null;
-      const rect = this.getTargetRect(startEl, start);
+      const rect = startEl.getBoundingClientRect();
       startY = rect.top - origin.top + rect.height / 2;
     }
     let endY;
     if (endOffscreen !== 0) {
       endY = this.resolveOffscreenY(end.to, endOffscreen, origin.top);
+    } else if (endBoxGeometry) {
+      endY = (endBoxGeometry.boundsRect.top + endBoxGeometry.boundsRect.bottom) / 2;
     } else {
       if (!endEl)
         return null;
-      const rect = this.getTargetRect(endEl, end);
+      const rect = endEl.getBoundingClientRect();
       endY = rect.top - origin.top + rect.height / 2;
     }
     return {
@@ -2066,40 +2374,48 @@ var ArrowsManager = class {
       textLeft
     };
   }
-  findBoxElement(el, arrowFrom) {
+  findBoxElements(el, arrowFrom) {
     if (arrowFrom !== void 0) {
-      const exactBox = this.view.contentDOM.querySelector(`[data-arrow-box-for="${arrowFrom}"]`);
-      if (exactBox instanceof HTMLElement) {
-        return exactBox;
+      const exactBoxes = Array.from(this.view.contentDOM.querySelectorAll(`[data-arrow-box-for="${arrowFrom}"]`)).filter((node) => node instanceof HTMLElement && node.isConnected);
+      if (exactBoxes.length > 0) {
+        return exactBoxes;
       }
     }
+    const expectedOwner = arrowFrom !== void 0 ? String(arrowFrom) : null;
+    const isOwnedByDifferentEndpoint = (node) => {
+      if (expectedOwner === null)
+        return false;
+      const owner = node.getAttribute("data-arrow-box-for");
+      return owner !== null && owner !== expectedOwner;
+    };
     let current = el;
     while (current && !current.hasClass("cm-line")) {
-      if (current.hasClass(ARROW_BOX_CLASS)) {
-        return current;
+      if (current.hasClass(ARROW_BOX_CLASS) && !isOwnedByDifferentEndpoint(current)) {
+        return [current];
       }
       current = current.parentElement;
     }
     const line = el.closest(".cm-line");
     if (!line)
-      return null;
-    const boxes = line.querySelectorAll(`.${ARROW_BOX_CLASS}`);
+      return [];
+    const boxes = Array.from(line.querySelectorAll(`.${ARROW_BOX_CLASS}`)).filter((node) => node instanceof HTMLElement && !isOwnedByDifferentEndpoint(node));
     if (boxes.length === 0)
-      return null;
+      return [];
     if (boxes.length === 1)
-      return boxes[0];
+      return [boxes[0]];
     let closestBox = null;
     let minDistance = Infinity;
-    for (const box of Array.from(boxes)) {
-      if (!(box instanceof HTMLElement))
-        continue;
+    for (const box of boxes) {
       const distance = Math.abs(box.offsetLeft - el.offsetLeft);
       if (distance < minDistance) {
         minDistance = distance;
         closestBox = box;
       }
     }
-    return closestBox;
+    return closestBox ? [closestBox] : [];
+  }
+  findBoxElement(el, arrowFrom) {
+    return this.findBoxElements(el, arrowFrom)[0] ?? null;
   }
 };
 
@@ -2332,12 +2648,19 @@ function isSetextHeadingUnderline(docText, pos, lineEnd) {
   }
   return p === lineEnd;
 }
-function maskExcludedMarkdown(docText) {
+function analyzeExcludedMarkdown(docText) {
   const n = docText.length;
   const chunks = [];
+  const excludedRanges = [];
   const containers = [];
   let inParagraph = false;
   let i = 0;
+  const pushExcludedRange = (start, end) => {
+    if (end > start) {
+      excludedRanges.push({ from: start, to: end });
+    }
+    chunks.push(maskRangePreservingNewlines(docText, start, end));
+  };
   while (i < n) {
     const atLineStart = i === 0 || docText[i - 1] === "\n";
     if (atLineStart) {
@@ -2356,7 +2679,7 @@ function maskExcludedMarkdown(docText) {
         continue;
       }
       if (!inParagraph && relIndent >= 4) {
-        chunks.push(maskRangePreservingNewlines(docText, i, nextLineStart));
+        pushExcludedRange(i, nextLineStart);
         i = nextLineStart;
         continue;
       }
@@ -2401,7 +2724,7 @@ function maskExcludedMarkdown(docText) {
               }
             }
             inParagraph = false;
-            chunks.push(maskRangePreservingNewlines(docText, i, blockEnd));
+            pushExcludedRange(i, blockEnd);
             i = blockEnd;
             continue;
           }
@@ -2451,7 +2774,7 @@ function maskExcludedMarkdown(docText) {
         k++;
       }
       if (closeEnd !== -1) {
-        chunks.push(maskRangePreservingNewlines(docText, i, closeEnd));
+        pushExcludedRange(i, closeEnd);
         i = closeEnd;
       } else {
         chunks.push(docText.slice(i, tickEnd));
@@ -2474,7 +2797,7 @@ function maskExcludedMarkdown(docText) {
         k++;
       }
       if (closeEnd !== -1) {
-        chunks.push(maskRangePreservingNewlines(docText, i, closeEnd));
+        pushExcludedRange(i, closeEnd);
         let tail = closeEnd;
         while (tail < n && (isSpaceOrTab(docText[tail]) || docText[tail] === "\r")) {
           tail += 1;
@@ -2509,7 +2832,7 @@ function maskExcludedMarkdown(docText) {
         k++;
       }
       if (closeEnd !== -1) {
-        chunks.push(maskRangePreservingNewlines(docText, i, closeEnd));
+        pushExcludedRange(i, closeEnd);
         i = closeEnd;
       } else {
         chunks.push("$");
@@ -2520,7 +2843,26 @@ function maskExcludedMarkdown(docText) {
     chunks.push(ch);
     i++;
   }
-  return chunks.join("");
+  return {
+    masked: chunks.join(""),
+    excludedRanges
+  };
+}
+function maskExcludedMarkdown(docText) {
+  return analyzeExcludedMarkdown(docText).masked;
+}
+function getExcludedMarkdownRanges(docText) {
+  return analyzeExcludedMarkdown(docText).excludedRanges;
+}
+function isRangeInExcludedMarkdown(docText, from, to, excludedRanges) {
+  if (from < 0 || to < from || to > docText.length) {
+    return false;
+  }
+  const ranges = excludedRanges ?? getExcludedMarkdownRanges(docText);
+  if (from === to) {
+    return ranges.some((r) => from > r.from && from < r.to);
+  }
+  return ranges.some((r) => from < r.to && to > r.from);
 }
 function scanPlainTextArrowTokens(plainText, rawSourceText = plainText) {
   const tokens = [];
@@ -2760,6 +3102,187 @@ function buildDeleteArrowChanges(docText, targetId) {
   }
   return merged.map(({ from, to }) => ({ from, to, insert: "" }));
 }
+function collectArrowIdSet(tokens) {
+  const ids = /* @__PURE__ */ new Set();
+  for (const token of tokens) {
+    if (token.data.identifier) {
+      ids.add(token.data.identifier);
+    }
+  }
+  return ids;
+}
+function allocateNextArrowIdFromTokens(tokens) {
+  const ids = collectArrowIdSet(tokens);
+  let n = 1;
+  while (ids.has(`a${n}`)) {
+    n++;
+  }
+  return `a${n}`;
+}
+function validateConnectRange(docText, range, options) {
+  const { from, to } = range;
+  if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || to < from || to > docText.length) {
+    return {
+      ok: false,
+      reason: "invalid-range",
+      message: "Selection range is out of bounds."
+    };
+  }
+  const selected = docText.slice(from, to);
+  if (from === to || selected.trim().length === 0) {
+    return {
+      ok: false,
+      reason: "empty-selection",
+      message: "Select non-empty text before connecting."
+    };
+  }
+  if (options.isBox && (selected.includes("\n") || selected.includes("\r"))) {
+    return {
+      ok: false,
+      reason: "multiline-box",
+      message: "Box connections cannot span multiple lines. Choose a single-line span or non-box preset."
+    };
+  }
+  if (Boolean(options.extraExcluded) || isRangeInExcludedMarkdown(docText, from, to, options.excludedRanges)) {
+    return {
+      ok: false,
+      reason: "excluded-context",
+      message: "Cannot create arrows inside code blocks, inline code, or math."
+    };
+  }
+  const tokens = options.tokens ?? scanDocumentArrowTokens(docText);
+  for (const token of tokens) {
+    if (from < token.to && to > token.from) {
+      return {
+        ok: false,
+        reason: "overlaps-existing-token",
+        message: "Selection overlaps an existing arrow tag."
+      };
+    }
+  }
+  if (options.isBox && (selected.includes("{") || selected.includes("}"))) {
+    return {
+      ok: false,
+      reason: "contains-reserved-braces",
+      message: "Box selection cannot contain literal '{' or '}' characters."
+    };
+  }
+  return { ok: true };
+}
+function buildConnectArrowChanges(docText, params) {
+  const { source, target, style } = params;
+  const isBox = Boolean(style.arrowType && style.arrowType.toLowerCase().includes(BOX));
+  const { masked, excludedRanges } = analyzeExcludedMarkdown(docText);
+  const tokens = scanPlainTextArrowTokens(masked, docText);
+  const sourceValidation = validateConnectRange(docText, source, {
+    isBox,
+    extraExcluded: params.sourceExcluded,
+    tokens,
+    excludedRanges
+  });
+  if (!sourceValidation.ok) {
+    return {
+      ok: false,
+      reason: sourceValidation.reason ?? "invalid-range",
+      message: sourceValidation.message ?? "Invalid source selection."
+    };
+  }
+  const targetValidation = validateConnectRange(docText, target, {
+    isBox,
+    extraExcluded: params.targetExcluded,
+    tokens,
+    excludedRanges
+  });
+  if (!targetValidation.ok) {
+    return {
+      ok: false,
+      reason: targetValidation.reason ?? "invalid-range",
+      message: targetValidation.message ?? "Invalid target selection."
+    };
+  }
+  if (source.from < target.to && target.from < source.to) {
+    return {
+      ok: false,
+      reason: "source-target-overlap",
+      message: "Target selection overlaps the source selection."
+    };
+  }
+  let arrowId;
+  const existingIds = collectArrowIdSet(tokens);
+  if (params.identifier !== void 0) {
+    const trimmed = params.identifier.trim();
+    if (!trimmed || trimmed.includes("{") || trimmed.includes("}") || trimmed.includes("|")) {
+      return {
+        ok: false,
+        reason: "invalid-id",
+        message: "Arrow ID cannot be empty or contain '{', '}', or '|'."
+      };
+    }
+    if (existingIds.has(trimmed)) {
+      return {
+        ok: false,
+        reason: "duplicate-id",
+        message: `Arrow ID "${trimmed}" already exists in this note.`
+      };
+    }
+    arrowId = trimmed;
+  } else {
+    arrowId = allocateNextArrowIdFromTokens(tokens);
+  }
+  const startTag = serializeArrowStartTag({
+    identifier: arrowId,
+    color: style.color,
+    boxColor: isBox ? style.boxColor : void 0,
+    type: style.arrowType,
+    isBox,
+    lineStyle: style.lineStyle,
+    arrowArrowhead: style.arrowhead === "double" ? ARROW : void 0,
+    labelOrientation: style.labelOrientation
+  }, style.defaultLabelOrientation);
+  const endTag = serializeArrowEndTag({
+    identifier: arrowId,
+    isBox
+  });
+  if (isBox) {
+    const closeTag = serializeArrowBoxClosingTag(arrowId);
+    const insertions = [
+      { pos: source.from, order: 1, text: startTag },
+      { pos: source.to, order: 0, text: closeTag },
+      { pos: target.from, order: 1, text: endTag },
+      { pos: target.to, order: 0, text: closeTag }
+    ];
+    insertions.sort((a, b) => a.pos - b.pos || a.order - b.order);
+    const merged = [];
+    for (const item of insertions) {
+      const prev = merged[merged.length - 1];
+      if (prev && prev.from === item.pos) {
+        prev.insert += item.text;
+      } else {
+        merged.push({
+          from: item.pos,
+          to: item.pos,
+          insert: item.text
+        });
+      }
+    }
+    return {
+      ok: true,
+      arrowId,
+      isBox: true,
+      changes: merged
+    };
+  }
+  const changes = [
+    { from: source.to, to: source.to, insert: ` ${startTag}` },
+    { from: target.to, to: target.to, insert: ` ${endTag}` }
+  ].sort((a, b) => a.from - b.from);
+  return {
+    ok: true,
+    arrowId,
+    isBox: false,
+    changes
+  };
+}
 
 // src/arrowsViewPlugin.ts
 var refreshAllArrows = import_state2.StateEffect.define();
@@ -2777,6 +3300,48 @@ function scanLivePreviewArrowPosData(state) {
     });
   }
   return arrowIdentifierPosData;
+}
+function pairBoxDecorationsInDocumentOrder(collection) {
+  if (collection.boxClosings.length === 0)
+    return [];
+  const events = [];
+  if (collection.start && collection.start.arrowData.isBox) {
+    events.push({ kind: "open", token: collection.start, isStart: true });
+  }
+  for (const end of collection.ends) {
+    if (end.arrowData.isBox) {
+      events.push({ kind: "open", token: end, isStart: false });
+    }
+  }
+  for (const close of collection.boxClosings) {
+    events.push({ kind: "close", token: close, isStart: false });
+  }
+  events.sort((a, b) => {
+    if (a.token.from !== b.token.from) {
+      return a.token.from - b.token.from;
+    }
+    if (a.kind === b.kind)
+      return 0;
+    return a.kind === "close" ? -1 : 1;
+  });
+  const stack = [];
+  const pairs = [];
+  for (const ev of events) {
+    if (ev.kind === "open") {
+      stack.push({ token: ev.token, isStart: ev.isStart });
+    } else {
+      const top = stack.pop();
+      if (top && top.token.to <= ev.token.from) {
+        pairs.push({
+          open: top.token,
+          close: ev.token,
+          isStart: top.isStart
+        });
+      }
+    }
+  }
+  pairs.sort((a, b) => a.open.from - b.open.from);
+  return pairs;
 }
 function collectArrowIdentifierPosData(arrowIdentifierPosData) {
   const result = {};
@@ -2925,39 +3490,19 @@ var ArrowsViewPlugin = class {
         if (startBoxColor)
           boxColor = startBoxColor;
         if (arrowIdentifierCollection.boxClosings.length > 0) {
-          let closingIndex = 0;
-          if (start.arrowData.isBox && closingIndex < arrowIdentifierCollection.boxClosings.length) {
-            const boxClosing = arrowIdentifierCollection.boxClosings[closingIndex];
-            const effectiveBoxColor = boxColor ? colorToEffectiveColor(boxColor, getArrowConfigFromView(view)) : colorToEffectiveColor(color, getArrowConfigFromView(view));
+          const pairedBoxes = pairBoxDecorationsInDocumentOrder(arrowIdentifierCollection);
+          for (const pair of pairedBoxes) {
+            const effectiveBoxColor = pair.isStart ? boxColor ? colorToEffectiveColor(boxColor, getArrowConfigFromView(view)) : colorToEffectiveColor(color, getArrowConfigFromView(view)) : pair.open.arrowData.boxColor ? colorToEffectiveColor(pair.open.arrowData.boxColor, getArrowConfigFromView(view)) : boxColor ? colorToEffectiveColor(boxColor, getArrowConfigFromView(view)) : color ? colorToEffectiveColor(color, getArrowConfigFromView(view)) : "var(--text-normal)";
             const boxDeco = import_view2.Decoration.mark({
               tagName: "span",
               class: ARROW_BOX_CLASS,
               attributes: {
-                style: `border-color: ${effectiveBoxColor}; --ma-box-color: ${effectiveBoxColor};`,
-                "data-arrow-box-for": String(start.from),
+                style: `--ma-box-color: ${effectiveBoxColor};`,
+                "data-arrow-box-for": String(pair.open.from),
                 "data-arrow-id": arrowIdentifierCollection.identifier
               }
-            }).range(start.to, boxClosing.from);
+            }).range(pair.open.to, pair.close.from);
             decos.push(boxDeco);
-            closingIndex++;
-          }
-          for (const end of arrowIdentifierCollection.ends) {
-            if (end.arrowData.isBox && closingIndex < arrowIdentifierCollection.boxClosings.length) {
-              const boxClosing = arrowIdentifierCollection.boxClosings[closingIndex];
-              const endBoxColor = end.arrowData.boxColor;
-              const effectiveBoxColor = endBoxColor ? colorToEffectiveColor(endBoxColor, getArrowConfigFromView(view)) : boxColor ? colorToEffectiveColor(boxColor, getArrowConfigFromView(view)) : color ? colorToEffectiveColor(color, getArrowConfigFromView(view)) : "var(--text-normal)";
-              const boxDeco = import_view2.Decoration.mark({
-                tagName: "span",
-                class: ARROW_BOX_CLASS,
-                attributes: {
-                  style: `border-color: ${effectiveBoxColor}; --ma-box-color: ${effectiveBoxColor};`,
-                  "data-arrow-box-for": String(end.from),
-                  "data-arrow-id": arrowIdentifierCollection.identifier
-                }
-              }).range(end.to, boxClosing.from);
-              decos.push(boxDeco);
-              closingIndex++;
-            }
           }
         }
       }
@@ -3556,6 +4101,7 @@ var ReadingViewInstance = class {
       const visibleBottom = previewRect.bottom - origin.top;
       const hostHeight = this.svgHost.scrollHeight;
       const specs = [];
+      const boxSpecs = [];
       const pendingMargins = [];
       const marginTrackGroups = /* @__PURE__ */ new Map();
       let minAnchorX = Infinity;
@@ -3569,24 +4115,46 @@ var ReadingViewInstance = class {
         let cached = this.docState.anchorCache.get(id);
         const docMeta = this.docState.docArrowMeta.get(id);
         let liveStartRect = null;
+        let liveStartBoxGeom = null;
         let liveStartBlockLeft = null;
         if (domCol?.start) {
-          const r = this.domRectToSvgRect(domCol.start.el.getBoundingClientRect(), origin);
-          if (r.width > 0 || r.height > 0) {
-            liveStartRect = r;
-            liveStartBlockLeft = this.getBlockLeft(domCol.start.el, origin);
+          if (domCol.start.isBoxElement) {
+            liveStartBoxGeom = this.measureBoxGeometry(domCol.start.el, origin);
+            if (liveStartBoxGeom) {
+              liveStartRect = liveStartBoxGeom.boundsRect;
+              liveStartBlockLeft = this.getBlockLeft(domCol.start.el, origin);
+            }
+          } else {
+            const r = this.domRectToSvgRect(domCol.start.el.getBoundingClientRect(), origin);
+            if (r.width > 0 || r.height > 0) {
+              liveStartRect = r;
+              liveStartBlockLeft = this.getBlockLeft(domCol.start.el, origin);
+            }
           }
         }
         const liveEnds = [];
         if (domCol) {
           for (const endItem of domCol.ends) {
-            const r = this.domRectToSvgRect(endItem.el.getBoundingClientRect(), origin);
-            if (r.width > 0 || r.height > 0) {
-              liveEnds.push({
-                item: endItem,
-                rect: r,
-                blockLeft: this.getBlockLeft(endItem.el, origin)
-              });
+            if (endItem.isBoxElement) {
+              const boxGeom = this.measureBoxGeometry(endItem.el, origin);
+              if (boxGeom) {
+                liveEnds.push({
+                  item: endItem,
+                  rect: boxGeom.boundsRect,
+                  boxGeom,
+                  blockLeft: this.getBlockLeft(endItem.el, origin)
+                });
+              }
+            } else {
+              const r = this.domRectToSvgRect(endItem.el.getBoundingClientRect(), origin);
+              if (r.width > 0 || r.height > 0) {
+                liveEnds.push({
+                  item: endItem,
+                  rect: r,
+                  boxGeom: null,
+                  blockLeft: this.getBlockLeft(endItem.el, origin)
+                });
+              }
             }
           }
         }
@@ -3669,7 +4237,7 @@ var ReadingViewInstance = class {
             if (item.isBoxElement) {
               const itemBoxColor = item.arrowData.boxColor ? colorToEffectiveColor(item.arrowData.boxColor, settings) : startBoxColor;
               item.el.classList.add(ARROW_BOX_CLASS);
-              item.el.style.borderColor = itemBoxColor;
+              item.el.style.borderColor = "";
               item.el.style.setProperty("--ma-box-color", itemBoxColor);
             } else {
               item.el.classList.add(ARROW_IDENTIFIER_PRETTIFIED_CIRCLE_CLASS);
@@ -3695,6 +4263,33 @@ var ReadingViewInstance = class {
           for (const closing of domCol.closings) {
             closing.el.style.display = "none";
           }
+          const opacityStr = effectiveStartData.opacity.toString();
+          if (domCol.start?.isBoxElement && liveStartBoxGeom) {
+            const sBoxColor = domCol.start.arrowData.boxColor ? colorToEffectiveColor(domCol.start.arrowData.boxColor, settings) : startBoxColor;
+            liveStartBoxGeom.lineRects.forEach((rect, lineIdx) => {
+              boxSpecs.push({
+                key: `rv-box::${id}::start::${lineIdx}`,
+                arrowId: id,
+                rect,
+                color: sBoxColor,
+                opacity: opacityStr
+              });
+            });
+          }
+          liveEnds.forEach((le, endIdx) => {
+            if (!le.item.isBoxElement || !le.boxGeom)
+              return;
+            const eBoxColor = le.item.arrowData.boxColor ? colorToEffectiveColor(le.item.arrowData.boxColor, settings) : startBoxColor;
+            le.boxGeom.lineRects.forEach((rect, lineIdx) => {
+              boxSpecs.push({
+                key: `rv-box::${id}::end-${endIdx}::${lineIdx}`,
+                arrowId: id,
+                rect,
+                color: eBoxColor,
+                opacity: opacityStr
+              });
+            });
+          });
         }
         const multiCount = Math.max(liveEnds.length, cached?.ends.length ?? 0, docMeta?.ends.length ?? 0);
         if (multiCount === 0)
@@ -3806,16 +4401,24 @@ var ReadingViewInstance = class {
           let generated = null;
           let labelHint;
           if (arrowType === STRAIGHT) {
-            generated = buildStraightArrowPath(edgeStartRect, edgeEndRect, Boolean(effectiveStartData.isBox), Boolean(endArrowData.isBox));
+            const startRefY = edgeEndRect ? (edgeEndRect.top + edgeEndRect.bottom) / 2 : null;
+            const endRefY = edgeStartRect ? (edgeStartRect.top + edgeStartRect.bottom) / 2 : null;
+            const resolvedStartRect = startIsLive && liveStartBoxGeom ? resolveBoxAnchorRect(liveStartBoxGeom, startRefY) : edgeStartRect;
+            const resolvedEndRect = endIsLive && liveEnd?.boxGeom ? resolveBoxAnchorRect(liveEnd.boxGeom, endRefY) : edgeEndRect;
+            generated = buildStraightArrowPath(resolvedStartRect, resolvedEndRect, Boolean(effectiveStartData.isBox), Boolean(endArrowData.isBox));
           } else if (arrowType === DIAGONAL) {
+            const startRefY = edgeEndRect ? (edgeEndRect.top + edgeEndRect.bottom) / 2 : null;
+            const endRefY = edgeStartRect ? (edgeStartRect.top + edgeStartRect.bottom) / 2 : null;
+            const resolvedStartRect = startIsLive && liveStartBoxGeom ? resolveBoxAnchorRect(liveStartBoxGeom, startRefY) : edgeStartRect;
+            const resolvedEndRect = endIsLive && liveEnd?.boxGeom ? resolveBoxAnchorRect(liveEnd.boxGeom, endRefY) : edgeEndRect;
             const startLineRect = edgeStartEl ? this.getBlockRect(edgeStartEl, origin) : null;
             const endLineRect = edgeEndEl ? this.getBlockRect(edgeEndEl, origin) : null;
             const hasInterveningLine = edgeStartEl && edgeEndEl ? this.hasInterveningContentBlock(edgeStartEl, edgeEndEl) : void 0;
-            const startHasTextToRight = edgeStartEl ? this.hasTextToRightOnSameVisualLine(edgeStartEl) : void 0;
-            const endHasTextToRight = edgeEndEl ? this.hasTextToRightOnSameVisualLine(edgeEndEl) : void 0;
+            const startHasTextToRight = edgeStartEl ? this.hasTextToRightOnSameVisualLine(edgeStartEl, startIsLive && liveStartBoxGeom ? resolvedStartRect : void 0, startIsLive && liveStartBoxGeom ? origin : void 0) : void 0;
+            const endHasTextToRight = edgeEndEl ? this.hasTextToRightOnSameVisualLine(edgeEndEl, endIsLive && liveEnd?.boxGeom ? resolvedEndRect : void 0, endIsLive && liveEnd?.boxGeom ? origin : void 0) : void 0;
             generated = buildDiagonalArrowPath({
-              startRect: edgeStartRect,
-              endRect: edgeEndRect,
+              startRect: resolvedStartRect,
+              endRect: resolvedEndRect,
               startLineRect,
               endLineRect,
               contentRight: origin.contentRight,
@@ -3944,6 +4547,7 @@ var ReadingViewInstance = class {
           });
         }
       }
+      this.renderer.syncBoxes(boxSpecs);
       this.renderer.syncArrows(specs, {
         minSafeX: origin.minSafeX,
         maxSafeX: origin.maxSafeX
@@ -4077,6 +4681,38 @@ var ReadingViewInstance = class {
     const plainBlocks = allBlocks.filter((el) => el instanceof HTMLElement && el.matches("p, h1, h2, h3, h4, h5, h6") && !el.closest("li, blockquote, .callout, td, th"));
     return measureSet(plainBlocks) ?? measureSet(allBlocks);
   }
+  getCheckboxAvoidRects(el, origin) {
+    const li = el.closest("li.task-list-item");
+    if (!(li instanceof HTMLElement))
+      return [];
+    const avoidRects = [];
+    const checkboxes = Array.from(li.querySelectorAll("input.task-list-item-checkbox, input[type='checkbox']"));
+    for (const cb of checkboxes) {
+      if (!(cb instanceof HTMLElement) || cb.closest("li") !== li)
+        continue;
+      const rect = cb.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        avoidRects.push(this.domRectToSvgRect(rect, origin));
+      }
+    }
+    return avoidRects;
+  }
+  measureBoxGeometry(el, origin) {
+    const svgRects = [];
+    const clientRects = Array.from(el.getClientRects());
+    if (clientRects.length > 0) {
+      for (const r of clientRects) {
+        svgRects.push(this.domRectToSvgRect(r, origin));
+      }
+    } else {
+      svgRects.push(this.domRectToSvgRect(el.getBoundingClientRect(), origin));
+    }
+    const avoidRects = this.getCheckboxAvoidRects(el, origin);
+    return computeLogicalBoxGeometry(svgRects, {
+      maxRight: origin.maxSafeX,
+      avoidRects
+    });
+  }
   domRectToSvgRect(rect, origin) {
     return {
       left: rect.left - origin.left,
@@ -4137,14 +4773,22 @@ var ReadingViewInstance = class {
     }
     return false;
   }
-  hasTextToRightOnSameVisualLine(targetEl) {
+  hasTextToRightOnSameVisualLine(targetEl, anchorRect, origin) {
     const block = this.getBlockElement(targetEl);
     if (!block)
       return void 0;
-    const targetRect = targetEl.getBoundingClientRect();
-    if (targetRect.width === 0 && targetRect.height === 0)
-      return void 0;
-    const targetMidY = targetRect.top + targetRect.height / 2;
+    let targetMidY;
+    let targetRight;
+    if (anchorRect && origin) {
+      targetMidY = origin.top + anchorRect.top + anchorRect.height / 2;
+      targetRight = origin.left + anchorRect.right;
+    } else {
+      const targetRect = targetEl.getBoundingClientRect();
+      if (targetRect.width === 0 && targetRect.height === 0)
+        return void 0;
+      targetMidY = targetRect.top + targetRect.height / 2;
+      targetRight = targetRect.right;
+    }
     const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
     const range = document.createRange();
     let node;
@@ -4167,7 +4811,7 @@ var ReadingViewInstance = class {
         for (const r of Array.from(rects)) {
           if (r.width < 1 || r.height < 1)
             continue;
-          if (r.top <= targetMidY + 2 && r.bottom >= targetMidY - 2 && r.left >= targetRect.right - 2) {
+          if (r.top <= targetMidY + 2 && r.bottom >= targetMidY - 2 && r.left >= targetRight - 5) {
             return true;
           }
         }
@@ -5074,8 +5718,1851 @@ var ArrowPickerModal = class extends import_obsidian4.Modal {
   }
 };
 
+// src/connectionController.ts
+var import_obsidian5 = require("obsidian");
+var import_state3 = require("@codemirror/state");
+var import_view3 = require("@codemirror/view");
+var MAX_DIAGNOSTIC_EVENTS = 12;
+function formatConnectDiagnostics(snapshot) {
+  const formatPoint = (point, prefix = "") => {
+    const s1 = point.stage1NativeSelection;
+    const s2 = point.stage2Cm6Sync;
+    const s3 = point.stage3ToolbarEligibility;
+    const s4 = point.stage4InteractionCounters;
+    return [
+      `${prefix}[Stage 1: Native DOM Selection]`,
+      `domHasSelection=${s1.domHasSelection}, rangeCount=${s1.domRangeCount}, collapsed=${s1.domCollapsed}, textLen=${s1.domTextLength}, inActiveEditor=${String(s1.domInActiveEditor)}`,
+      "",
+      `${prefix}[Stage 2: CM6 Selection Sync]`,
+      `hasEditorView=${s2.hasEditorView}, from=${String(s2.cmFrom)}, to=${String(s2.cmTo)}, empty=${String(s2.cmEmpty)}, cmLen=${String(s2.cmTextLength)}, matchesDomLen=${String(s2.cmMatchesDomLength)}`,
+      "",
+      `${prefix}[Stage 3: Toolbar Eligibility & Viewport]`,
+      `platformIsMobile=${s3.platformIsMobile}, doc=${String(s3.documentId)}, mode=${String(s3.viewMode)}, livePreview=${s3.isLivePreview}`,
+      `activeLeaf=${s3.isActiveLeaf}, hasFocus=${s3.hasFocus}, isDragging=${s3.isDragging}, idleEligible=${s3.idleEligible}`,
+      `validationOk=${String(s3.validationOk)}, reason=${String(s3.validationReason)}, pillHidden=${String(s3.pillHidden)}, dockHidden=${String(s3.dockHidden)}`,
+      `pillRect=${s3.pillRect ? `${Math.round(s3.pillRect.left)},${Math.round(s3.pillRect.top)} ${Math.round(s3.pillRect.width)}x${Math.round(s3.pillRect.height)}` : "null"}, visualViewport=${s3.visualViewport ? `${Math.round(s3.visualViewport.width)}x${Math.round(s3.visualViewport.height)}@${Math.round(s3.visualViewport.offsetTop)}` : "null"}, inViewport=${String(s3.pillInVisualViewport)}`,
+      "",
+      `${prefix}[Stage 4: Interaction Counters & Session]`,
+      `status=${s4.sessionStatus}, activeDoc=${String(s4.activeSessionDocId)}, lastPointerType=${String(s4.lastPointerType)}, lastEvent=${String(s4.lastEvent)}`,
+      `pointerDown=${s4.pointerDownCount}, pointerUp=${s4.pointerUpCount}, pointerCancel=${s4.pointerCancelCount}, selectionUpdate=${s4.selectionUpdateCount}, focus=${s4.focusCount}, blur=${s4.blurCount}, toolbarTap=${s4.toolbarTapCount}, command=${s4.commandCount}`
+    ];
+  };
+  const lines = [
+    `MoreArrows Connect Diagnostics (${snapshot.timestamp})`,
+    "",
+    ...formatPoint(snapshot),
+    "",
+    "[Last Non-Empty Selection Snapshot (Pre-Command-Palette)]"
+  ];
+  if (snapshot.lastActiveSelection) {
+    lines.push(`capturedAt=${snapshot.lastActiveSelection.timestamp}`);
+    lines.push(...formatPoint(snapshot.lastActiveSelection, "lastActive."));
+  } else {
+    lines.push("none captured yet");
+  }
+  lines.push("", `[Recent Event Timeline (last ${snapshot.recentEvents.length}, metadata only)]`);
+  if (snapshot.recentEvents.length === 0) {
+    lines.push("no events recorded");
+  } else {
+    for (const ev of snapshot.recentEvents) {
+      lines.push(`${ev.timestamp} ${ev.event} ptr=${String(ev.pointerType)} domLen=${ev.domTextLength} cm=${String(ev.cmFrom)}:${String(ev.cmTo)}(${String(ev.cmTextLength)}) focus=${ev.hasFocus} drag=${ev.isDragging} elig=${ev.idleEligible} pillHidden=${String(ev.pillHidden)} dockHidden=${String(ev.dockHidden)} inVP=${String(ev.pillInVisualViewport)} reason=${String(ev.validationReason)} status=${ev.sessionStatus}`);
+    }
+  }
+  return lines.join("\n");
+}
+function summarizeSelectionPreview(text) {
+  const collapsed = text.replace(/\s+/g, " ").trim();
+  if (collapsed.length <= 28) {
+    return collapsed;
+  }
+  return `${collapsed.slice(0, 27)}\u2026`;
+}
+function buildPresetsSignature(presets) {
+  if (!Array.isArray(presets) || presets.length === 0) {
+    return "";
+  }
+  return presets.map((p) => [
+    p.id,
+    p.name,
+    p.color,
+    p.boxColor ?? "",
+    p.arrowType,
+    p.lineStyle,
+    p.arrowhead,
+    p.labelOrientation ?? ""
+  ].join("")).join("");
+}
+function shouldShowIdleToolbar(params) {
+  return params.hasDocument && params.isLivePreview && params.isActiveLeaf && params.hasFocus && !params.isDragging && !params.selectionEmpty;
+}
+function evaluateMarginBoxRecommendation(docText, source, target, style, presets = []) {
+  const empty = {
+    recommended: false,
+    interveningLines: 0,
+    targetPresetId: null,
+    targetPresetName: null
+  };
+  const arrowType = (style.arrowType || "").toLowerCase();
+  if (!arrowType.includes("straight") || !arrowType.includes(BOX)) {
+    return empty;
+  }
+  const firstEnd = Math.min(source.to, target.to);
+  const secondStart = Math.max(source.from, target.from);
+  if (secondStart <= firstEnd || secondStart > docText.length || firstEnd < 0) {
+    return empty;
+  }
+  const between = docText.slice(firstEnd, secondStart);
+  if (!between.includes("\n") && !between.includes("\r")) {
+    return empty;
+  }
+  const betweenLines = between.split(/\r?\n/);
+  if (betweenLines.length <= 2) {
+    return empty;
+  }
+  const interveningLines = betweenLines.slice(1, -1).filter((line) => line.trim().length > 0).length;
+  if (interveningLines < 1) {
+    return empty;
+  }
+  const matchingPreset = Array.isArray(presets) ? presets.find((p) => {
+    const t = (p.arrowType || "").toLowerCase();
+    return t.includes("margin") && t.includes(BOX);
+  }) : void 0;
+  return {
+    recommended: true,
+    interveningLines,
+    targetPresetId: matchingPreset?.id ?? null,
+    targetPresetName: matchingPreset?.name ?? null
+  };
+}
+function computeMobileDockBottomOffset(params) {
+  const baseGap = params.baseGap ?? 12;
+  const hostHeight = Math.max(0, params.hostBottom - params.hostTop);
+  const visibleBottom = params.visualViewportOffsetTop + params.visualViewportHeight;
+  const occludedBottom = Math.max(0, params.hostBottom - visibleBottom);
+  const keyboardOccluded = occludedBottom > 20;
+  const rawBottom = keyboardOccluded ? occludedBottom + baseGap : baseGap;
+  const maxBottom = Math.max(baseGap, hostHeight - 48);
+  const bottomPx = Math.round(Math.max(baseGap, Math.min(rawBottom, maxBottom)));
+  return { bottomPx, keyboardOccluded };
+}
+function presetToConnectStyle(preset) {
+  return {
+    presetId: preset.id,
+    presetName: preset.name,
+    arrowType: preset.arrowType,
+    color: preset.color,
+    ...preset.boxColor ? { boxColor: preset.boxColor } : {},
+    lineStyle: preset.lineStyle ?? "solid",
+    arrowhead: preset.arrowhead === "double" ? "double" : "default",
+    ...preset.labelOrientation ? { labelOrientation: preset.labelOrientation } : {}
+  };
+}
+function resolveDefaultConnectStyle(settings) {
+  if (Array.isArray(settings.presets) && settings.presets.length > 0) {
+    return presetToConnectStyle(settings.presets[0]);
+  }
+  const fallbackColor = typeof settings.defaultArrowColor === "string" && settings.defaultArrowColor.trim().length > 0 ? settings.defaultArrowColor.trim() : "#1e90ff";
+  return {
+    presetId: null,
+    arrowType: "straight,box",
+    color: fallbackColor,
+    lineStyle: "solid",
+    arrowhead: "default"
+  };
+}
+function isBoxStyle(style) {
+  return Boolean(style.arrowType && style.arrowType.toLowerCase().includes(BOX));
+}
+function getDefaultOrientationForStyle(style, settings) {
+  if (style.arrowType === "margin" || style.arrowType === BOX) {
+    return settings?.marginLabelOrientation ?? "vertical";
+  }
+  return "horizontal";
+}
+var ConnectionStateMachine = class {
+  constructor() {
+    this.state = { status: "idle" };
+    this.nextSessionId = 1;
+  }
+  getState() {
+    return this.state;
+  }
+  start(params) {
+    if (!params.isLivePreview) {
+      return {
+        ok: false,
+        reason: "not-live-preview",
+        message: "Connect Mode only works in Live Preview mode."
+      };
+    }
+    if (!params.documentId) {
+      return {
+        ok: false,
+        reason: "no-document",
+        message: "Open a note in Live Preview before starting Connect Mode."
+      };
+    }
+    const isBox = isBoxStyle(params.style);
+    const validation = validateConnectRange(params.docText, { from: params.from, to: params.to }, { isBox, extraExcluded: params.sourceExcluded });
+    if (!validation.ok) {
+      return {
+        ok: false,
+        reason: validation.reason ?? "invalid-range",
+        message: validation.message ?? "Invalid source selection."
+      };
+    }
+    const sourceText = params.docText.slice(params.from, params.to);
+    const session = {
+      status: "source_selected",
+      sessionId: this.nextSessionId++,
+      documentId: params.documentId,
+      docRevision: 0,
+      sourceFrom: params.from,
+      sourceTo: params.to,
+      sourceText,
+      sourcePreview: summarizeSelectionPreview(sourceText),
+      targetFrom: null,
+      targetTo: null,
+      targetPreview: null,
+      targetValid: false,
+      targetReason: "empty-selection",
+      targetMessage: "Select destination text, then choose Connect Here.",
+      style: { ...params.style }
+    };
+    this.state = session;
+    return { ok: true, session };
+  }
+  selectStyle(style, docText, isRangeExcluded) {
+    if (this.state.status !== "source_selected") {
+      return {
+        ok: false,
+        reason: "not-active",
+        message: "Connect Mode is not active."
+      };
+    }
+    const nextIsBox = isBoxStyle(style);
+    const excludedRanges = getExcludedMarkdownRanges(docText);
+    const tokens = scanDocumentArrowTokens(docText);
+    const sourceCheck = validateConnectRange(docText, { from: this.state.sourceFrom, to: this.state.sourceTo }, {
+      isBox: nextIsBox,
+      extraExcluded: isRangeExcluded?.(this.state.sourceFrom, this.state.sourceTo),
+      tokens,
+      excludedRanges
+    });
+    if (!sourceCheck.ok) {
+      return {
+        ok: false,
+        reason: sourceCheck.reason ?? "invalid-range",
+        message: sourceCheck.message ?? "Selected style is incompatible with anchored source text."
+      };
+    }
+    this.state.style = { ...style };
+    if (this.state.targetFrom !== null && this.state.targetTo !== null) {
+      this.applyTargetValidation(docText, this.state.targetFrom, this.state.targetTo, isRangeExcluded?.(this.state.targetFrom, this.state.targetTo));
+    }
+    return { ok: true, session: this.state };
+  }
+  applyMarginBoxRecommendation(docText, presets = [], isRangeExcluded) {
+    if (this.state.status !== "source_selected") {
+      return {
+        ok: false,
+        reason: "not-active",
+        message: "Connect Mode is not active."
+      };
+    }
+    const matchingPreset = Array.isArray(presets) ? presets.find((p) => {
+      const t = (p.arrowType || "").toLowerCase();
+      return t.includes("margin") && t.includes(BOX);
+    }) : void 0;
+    const nextStyle = matchingPreset ? presetToConnectStyle(matchingPreset) : {
+      ...this.state.style,
+      presetId: null,
+      presetName: void 0,
+      arrowType: "margin,box"
+    };
+    return this.selectStyle(nextStyle, docText, isRangeExcluded);
+  }
+  handleDocumentChange(changeDesc, nextDocText, isRangeExcluded) {
+    if (this.state.status !== "source_selected") {
+      return { ok: true, changed: false, session: this.state };
+    }
+    const prevFrom = this.state.sourceFrom;
+    const prevTo = this.state.sourceTo;
+    let interiorModified = false;
+    changeDesc.iterChangedRanges((fromA, toA) => {
+      if (fromA < prevTo && toA > prevFrom) {
+        interiorModified = true;
+      }
+    });
+    if (interiorModified) {
+      this.cancel("source-modified");
+      return {
+        ok: false,
+        cancelled: true,
+        reason: "source-modified",
+        message: "Connect Mode cancelled because the source selection was modified or deleted."
+      };
+    }
+    const nextFrom = changeDesc.mapPos(prevFrom, 1);
+    const nextTo = changeDesc.mapPos(prevTo, -1);
+    if (nextFrom < 0 || nextTo > nextDocText.length || nextFrom >= nextTo || nextDocText.slice(nextFrom, nextTo) !== this.state.sourceText) {
+      this.cancel("source-stale");
+      return {
+        ok: false,
+        cancelled: true,
+        reason: "source-stale",
+        message: "Connect Mode cancelled because the source anchor is no longer valid."
+      };
+    }
+    const recheck = validateConnectRange(nextDocText, { from: nextFrom, to: nextTo }, {
+      isBox: isBoxStyle(this.state.style),
+      extraExcluded: isRangeExcluded?.(nextFrom, nextTo)
+    });
+    if (!recheck.ok) {
+      this.cancel("source-invalidated");
+      return {
+        ok: false,
+        cancelled: true,
+        reason: "source-invalidated",
+        message: `Connect Mode cancelled: ${recheck.message ?? "source anchor became invalid."}`
+      };
+    }
+    this.state.docRevision += 1;
+    this.state.sourceFrom = nextFrom;
+    this.state.sourceTo = nextTo;
+    this.state.targetFrom = null;
+    this.state.targetTo = null;
+    this.state.targetPreview = null;
+    this.state.targetValid = false;
+    this.state.targetReason = "empty-selection";
+    this.state.targetMessage = "Select destination text, then choose Connect Here.";
+    return { ok: true, changed: true, session: this.state };
+  }
+  updateTargetSelection(params) {
+    if (this.state.status !== "source_selected") {
+      return { ok: true, session: this.state };
+    }
+    if (!params.isLivePreview) {
+      this.cancel("left-live-preview");
+      return {
+        ok: false,
+        cancelled: true,
+        reason: "left-live-preview",
+        message: "Connect Mode cancelled after leaving Live Preview."
+      };
+    }
+    if (params.documentId !== this.state.documentId) {
+      this.cancel("document-switch");
+      return {
+        ok: false,
+        cancelled: true,
+        reason: "document-switch",
+        message: "Connect Mode cancelled after switching notes."
+      };
+    }
+    this.applyTargetValidation(params.docText, params.from, params.to, params.targetExcluded);
+    return { ok: true, session: this.state };
+  }
+  applyTargetValidation(docText, from, to, targetExcluded) {
+    if (this.state.status !== "source_selected")
+      return;
+    if (from === to) {
+      this.state.targetFrom = null;
+      this.state.targetTo = null;
+      this.state.targetPreview = null;
+      this.state.targetValid = false;
+      this.state.targetReason = "empty-selection";
+      this.state.targetMessage = "Select destination text, then choose Connect Here.";
+      return;
+    }
+    this.state.targetFrom = from;
+    this.state.targetTo = to;
+    this.state.targetPreview = summarizeSelectionPreview(docText.slice(from, to));
+    if (this.state.sourceFrom < to && from < this.state.sourceTo) {
+      this.state.targetValid = false;
+      this.state.targetReason = "source-target-overlap";
+      this.state.targetMessage = "Select text outside the anchored source.";
+      return;
+    }
+    const check = validateConnectRange(docText, { from, to }, {
+      isBox: isBoxStyle(this.state.style),
+      extraExcluded: targetExcluded
+    });
+    if (!check.ok) {
+      this.state.targetValid = false;
+      this.state.targetReason = check.reason ?? "invalid-range";
+      this.state.targetMessage = check.message ?? "Invalid destination selection.";
+      return;
+    }
+    this.state.targetValid = true;
+    this.state.targetReason = null;
+    this.state.targetMessage = `Ready \u2192 "${this.state.targetPreview}"`;
+  }
+  prepareCommit(params) {
+    if (this.state.status !== "source_selected") {
+      return {
+        ok: false,
+        cancelled: false,
+        reason: "not-active",
+        message: "Connect Mode is not active."
+      };
+    }
+    if (!params.isLivePreview) {
+      this.cancel("left-live-preview");
+      return {
+        ok: false,
+        cancelled: true,
+        reason: "left-live-preview",
+        message: "Connect Mode cancelled because the editor is not in Live Preview."
+      };
+    }
+    if (params.documentId !== this.state.documentId) {
+      this.cancel("document-switch");
+      return {
+        ok: false,
+        cancelled: true,
+        reason: "document-switch",
+        message: "Connect Mode cancelled because the active note changed."
+      };
+    }
+    if (params.expectedRevision !== void 0 && params.expectedRevision !== this.state.docRevision) {
+      return {
+        ok: false,
+        cancelled: false,
+        reason: "revision-mismatch",
+        message: "Document changed before Connect Here completed; re-select destination."
+      };
+    }
+    const { sourceFrom, sourceTo, sourceText } = this.state;
+    if (sourceFrom < 0 || sourceTo > params.docText.length || sourceFrom >= sourceTo || params.docText.slice(sourceFrom, sourceTo) !== sourceText) {
+      this.cancel("source-stale");
+      return {
+        ok: false,
+        cancelled: true,
+        reason: "source-stale",
+        message: "Connect Mode cancelled because the anchored source text is no longer intact."
+      };
+    }
+    const targetFrom = params.targetFrom ?? this.state.targetFrom;
+    const targetTo = params.targetTo ?? this.state.targetTo;
+    if (targetFrom === null || targetTo === null) {
+      return {
+        ok: false,
+        cancelled: false,
+        reason: "empty-selection",
+        message: "Select destination text before choosing Connect Here."
+      };
+    }
+    const sourceExcluded = Boolean(params.sourceExcluded) || isRangeInExcludedMarkdown(params.docText, sourceFrom, sourceTo);
+    const targetExcluded = Boolean(params.targetExcluded) || isRangeInExcludedMarkdown(params.docText, targetFrom, targetTo);
+    if (sourceExcluded) {
+      this.cancel("source-invalidated");
+      return {
+        ok: false,
+        cancelled: true,
+        reason: "source-invalidated",
+        message: "Connect Mode cancelled because the source moved into code or math."
+      };
+    }
+    const built = buildConnectArrowChanges(params.docText, {
+      source: { from: sourceFrom, to: sourceTo },
+      target: { from: targetFrom, to: targetTo },
+      style: {
+        arrowType: this.state.style.arrowType,
+        color: this.state.style.color,
+        boxColor: this.state.style.boxColor,
+        lineStyle: this.state.style.lineStyle,
+        arrowhead: this.state.style.arrowhead,
+        labelOrientation: this.state.style.labelOrientation,
+        defaultLabelOrientation: params.defaultLabelOrientation
+      },
+      sourceExcluded,
+      targetExcluded
+    });
+    if (!built.ok) {
+      return {
+        ok: false,
+        cancelled: false,
+        reason: built.reason,
+        message: built.message
+      };
+    }
+    return {
+      ok: true,
+      arrowId: built.arrowId,
+      isBox: built.isBox,
+      changes: built.changes
+    };
+  }
+  completeCommit() {
+    this.state = { status: "idle" };
+  }
+  cancel(_reason = "user-cancel") {
+    if (this.state.status === "idle") {
+      return false;
+    }
+    this.state = { status: "idle" };
+    return true;
+  }
+};
+function executeConnectCommit(machine, editor, params) {
+  const prepared = machine.prepareCommit(params);
+  if (!prepared.ok) {
+    return prepared;
+  }
+  const applied = applyAtomicTextChanges(editor, prepared.changes);
+  if (!applied) {
+    return {
+      ok: false,
+      cancelled: false,
+      reason: "atomic-unavailable",
+      message: "Cannot create arrow: atomic editor transaction is unavailable."
+    };
+  }
+  machine.completeCommit();
+  return {
+    ok: true,
+    arrowId: prepared.arrowId,
+    isBox: prepared.isBox
+  };
+}
+function commitWithLiveSelection(machine, editor, params) {
+  const currentState = machine.getState();
+  if (currentState.status !== "source_selected") {
+    return {
+      ok: false,
+      cancelled: false,
+      reason: "not-active",
+      message: "Connect Mode is not active."
+    };
+  }
+  const expectedRevision = currentState.docRevision;
+  const targetSync = machine.updateTargetSelection({
+    documentId: params.documentId,
+    docText: params.docText,
+    from: params.from,
+    to: params.to,
+    isLivePreview: params.isLivePreview,
+    targetExcluded: params.targetExcluded
+  });
+  if (!targetSync.ok) {
+    return {
+      ok: false,
+      cancelled: true,
+      reason: targetSync.reason,
+      message: targetSync.message
+    };
+  }
+  return executeConnectCommit(machine, editor, {
+    documentId: params.documentId,
+    docText: params.docText,
+    isLivePreview: params.isLivePreview,
+    targetFrom: params.from,
+    targetTo: params.to,
+    expectedRevision,
+    sourceExcluded: params.sourceExcluded,
+    targetExcluded: params.targetExcluded,
+    defaultLabelOrientation: params.defaultLabelOrientation
+  });
+}
+var setConnectHighlightEffect = import_state3.StateEffect.define();
+var connectHighlightField = import_state3.StateField.define({
+  create() {
+    return import_view3.Decoration.none;
+  },
+  update(decos, tr) {
+    let next = decos.map(tr.changes);
+    for (const effect of tr.effects) {
+      if (effect.is(setConnectHighlightEffect)) {
+        const val = effect.value;
+        if (val && val.from >= 0 && val.to > val.from && val.to <= tr.state.doc.length) {
+          next = import_view3.Decoration.set([
+            import_view3.Decoration.mark({
+              class: "more-arrows-connect-source"
+            }).range(val.from, val.to)
+          ]);
+        } else {
+          next = import_view3.Decoration.none;
+        }
+      }
+    }
+    return next;
+  },
+  provide: (field) => import_view3.EditorView.decorations.from(field)
+});
+var FloatingConnectToolbar = class {
+  constructor(hostEl, view, callbacks) {
+    this.presetButtons = /* @__PURE__ */ new Map();
+    this.latestPresetsById = /* @__PURE__ */ new Map();
+    this.lastPresetsSignature = "";
+    this.attachedVisualViewport = null;
+    this.preventFocusLoss = (ev) => {
+      ev.preventDefault();
+      this.callbacks.onToolbarPointerDown?.();
+    };
+    this.handleViewportChange = () => {
+      this.updateMobileDockPosition();
+    };
+    this.hostEl = hostEl;
+    this.currentView = view;
+    this.callbacks = callbacks;
+    this.pillEl = document.createElement("div");
+    this.pillEl.className = "more-arrows-connect-pill is-hidden";
+    this.pillEl.setAttribute("role", "toolbar");
+    this.pillEl.setAttribute("aria-label", "MoreArrows quick connect");
+    this.pillBtn = document.createElement("button");
+    this.pillBtn.type = "button";
+    this.pillBtn.className = "more-arrows-connect-btn";
+    this.pillBtn.textContent = "Connect";
+    this.pillBtn.addEventListener("pointerdown", this.preventFocusLoss);
+    this.pillBtn.addEventListener("mousedown", this.preventFocusLoss);
+    this.pillBtn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      this.callbacks.onStartConnect(this.currentView);
+    });
+    this.pillEl.appendChild(this.pillBtn);
+    this.dockEl = document.createElement("div");
+    this.dockEl.className = "more-arrows-connect-dock is-hidden";
+    this.dockEl.setAttribute("role", "region");
+    this.dockEl.setAttribute("aria-label", "MoreArrows Connect Mode");
+    this.statusEl = document.createElement("div");
+    this.statusEl.className = "more-arrows-connect-status";
+    this.sourceEl = document.createElement("span");
+    this.sourceEl.className = "more-arrows-connect-source-label";
+    this.hintEl = document.createElement("span");
+    this.hintEl.className = "more-arrows-connect-hint";
+    this.statusEl.appendChild(this.sourceEl);
+    this.statusEl.appendChild(this.hintEl);
+    this.presetsRowEl = document.createElement("div");
+    this.presetsRowEl.className = "more-arrows-connect-presets";
+    this.presetsRowEl.setAttribute("role", "group");
+    this.presetsRowEl.setAttribute("aria-label", "Arrow style presets");
+    this.fallbackBadgeEl = document.createElement("span");
+    this.fallbackBadgeEl.className = "more-arrows-connect-fallback is-hidden";
+    this.fallbackBadgeEl.textContent = "Default \xB7 straight,box";
+    this.routeHintEl = document.createElement("div");
+    this.routeHintEl.className = "more-arrows-connect-route-hint is-hidden";
+    this.routeHintTextEl = document.createElement("span");
+    this.routeHintTextEl.className = "more-arrows-connect-route-hint-text";
+    this.routeHintTextEl.textContent = "Crosses intervening text \u2014";
+    this.routeHintBtn = document.createElement("button");
+    this.routeHintBtn.type = "button";
+    this.routeHintBtn.className = "more-arrows-connect-route-hint-btn";
+    this.routeHintBtn.textContent = "Use Margin Box";
+    this.routeHintBtn.addEventListener("pointerdown", this.preventFocusLoss);
+    this.routeHintBtn.addEventListener("mousedown", this.preventFocusLoss);
+    this.routeHintBtn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      this.callbacks.onUseMarginBox();
+    });
+    this.routeHintEl.appendChild(this.routeHintTextEl);
+    this.routeHintEl.appendChild(this.routeHintBtn);
+    this.actionsEl = document.createElement("div");
+    this.actionsEl.className = "more-arrows-connect-actions";
+    this.commitBtn = document.createElement("button");
+    this.commitBtn.type = "button";
+    this.commitBtn.className = "more-arrows-connect-confirm mod-cta";
+    this.commitBtn.textContent = "Connect Here";
+    this.commitBtn.disabled = true;
+    this.commitBtn.addEventListener("pointerdown", this.preventFocusLoss);
+    this.commitBtn.addEventListener("mousedown", this.preventFocusLoss);
+    this.commitBtn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      this.callbacks.onCommitConnect();
+    });
+    this.cancelBtn = document.createElement("button");
+    this.cancelBtn.type = "button";
+    this.cancelBtn.className = "more-arrows-connect-cancel";
+    this.cancelBtn.textContent = "Cancel";
+    this.cancelBtn.addEventListener("pointerdown", this.preventFocusLoss);
+    this.cancelBtn.addEventListener("mousedown", this.preventFocusLoss);
+    this.cancelBtn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      this.callbacks.onCancelConnect();
+    });
+    this.actionsEl.appendChild(this.commitBtn);
+    this.actionsEl.appendChild(this.cancelBtn);
+    this.dockEl.appendChild(this.statusEl);
+    this.dockEl.appendChild(this.presetsRowEl);
+    this.dockEl.appendChild(this.fallbackBadgeEl);
+    this.dockEl.appendChild(this.routeHintEl);
+    this.dockEl.appendChild(this.actionsEl);
+    this.hostEl.appendChild(this.pillEl);
+    this.hostEl.appendChild(this.dockEl);
+    const vv = typeof window !== "undefined" ? window.visualViewport : void 0;
+    if (vv && typeof vv.addEventListener === "function") {
+      this.attachedVisualViewport = vv;
+      vv.addEventListener("resize", this.handleViewportChange);
+      vv.addEventListener("scroll", this.handleViewportChange);
+    }
+  }
+  setView(view) {
+    this.currentView = view;
+  }
+  containsTarget(target) {
+    if (!target)
+      return false;
+    const isInside = (root) => {
+      if (target === root)
+        return true;
+      if (typeof root.contains === "function" && typeof Node !== "undefined" && target instanceof Node && root.contains(target)) {
+        return true;
+      }
+      let cur = target?.parentElement ?? null;
+      while (cur) {
+        if (cur === root)
+          return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    };
+    return isInside(this.pillEl) || isInside(this.dockEl);
+  }
+  hideAll() {
+    this.pillEl.classList.add("is-hidden");
+    this.dockEl.classList.add("is-hidden");
+    this.routeHintEl.classList.add("is-hidden");
+    this.pillEl.style.bottom = "";
+    this.dockEl.style.bottom = "";
+  }
+  updateMobileDockPosition() {
+    if (!import_obsidian5.Platform.isMobile) {
+      this.pillEl.style.bottom = "";
+      this.dockEl.style.bottom = "";
+      return;
+    }
+    const vv = typeof window !== "undefined" ? window.visualViewport : void 0;
+    if (!vv || typeof vv.height !== "number" || typeof this.hostEl.getBoundingClientRect !== "function") {
+      return;
+    }
+    const hostRect = this.hostEl.getBoundingClientRect();
+    if (hostRect.height <= 0) {
+      return;
+    }
+    const { bottomPx, keyboardOccluded } = computeMobileDockBottomOffset({
+      hostTop: hostRect.top,
+      hostBottom: hostRect.bottom,
+      visualViewportHeight: vv.height,
+      visualViewportOffsetTop: vv.offsetTop ?? 0,
+      baseGap: 12
+    });
+    const nextBottom = keyboardOccluded ? `${bottomPx}px` : "";
+    this.pillEl.style.bottom = !this.pillEl.classList.contains("is-hidden") ? nextBottom : "";
+    this.dockEl.style.bottom = !this.dockEl.classList.contains("is-hidden") ? nextBottom : "";
+  }
+  getVisibilitySnapshot() {
+    const pillHidden = this.pillEl.classList.contains("is-hidden");
+    const dockHidden = this.dockEl.classList.contains("is-hidden");
+    let pillRect = null;
+    if (!pillHidden && typeof this.pillEl.getBoundingClientRect === "function") {
+      const r = this.pillEl.getBoundingClientRect();
+      pillRect = {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+        width: r.width,
+        height: r.height
+      };
+    }
+    return { pillHidden, dockHidden, pillRect };
+  }
+  showIdlePill(view, from, to) {
+    this.dockEl.classList.add("is-hidden");
+    this.routeHintEl.classList.add("is-hidden");
+    this.dockEl.style.bottom = "";
+    if (import_obsidian5.Platform.isMobile) {
+      this.pillEl.classList.add("is-mobile-dock");
+      this.pillEl.style.left = "";
+      this.pillEl.style.top = "";
+      this.pillEl.classList.remove("is-hidden");
+      this.updateMobileDockPosition();
+      return;
+    }
+    this.pillEl.classList.remove("is-mobile-dock");
+    this.pillEl.style.bottom = "";
+    const startCoords = view.coordsAtPos(from);
+    const endCoords = view.coordsAtPos(to);
+    if (!startCoords || !endCoords) {
+      this.pillEl.classList.add("is-hidden");
+      return;
+    }
+    const hostRect = this.hostEl.getBoundingClientRect();
+    if (hostRect.width <= 0 || hostRect.height <= 0) {
+      this.pillEl.classList.add("is-hidden");
+      return;
+    }
+    this.pillEl.classList.remove("is-hidden");
+    const pillRect = this.pillEl.getBoundingClientRect();
+    const pillW = pillRect.width || 86;
+    const pillH = pillRect.height || 30;
+    const anchorLeft = Math.min(startCoords.left, endCoords.left);
+    const anchorRight = Math.max(startCoords.right, endCoords.right);
+    const anchorMidX = (anchorLeft + anchorRight) / 2;
+    const rawLeft = anchorMidX - hostRect.left - pillW / 2;
+    const clampedLeft = Math.max(8, Math.min(rawLeft, Math.max(8, hostRect.width - pillW - 8)));
+    const topAbove = Math.min(startCoords.top, endCoords.top) - hostRect.top - pillH - 8;
+    const topBelow = Math.max(startCoords.bottom, endCoords.bottom) - hostRect.top + 8;
+    const rawTop = topAbove >= 8 ? topAbove : topBelow;
+    const clampedTop = Math.max(8, Math.min(rawTop, Math.max(8, hostRect.height - pillH - 8)));
+    this.pillEl.style.left = `${Math.round(clampedLeft)}px`;
+    this.pillEl.style.top = `${Math.round(clampedTop)}px`;
+  }
+  showConnectDock(session, presets, recommendation) {
+    this.pillEl.classList.add("is-hidden");
+    this.pillEl.style.bottom = "";
+    this.dockEl.classList.remove("is-hidden");
+    this.dockEl.classList.toggle("is-mobile-dock", Boolean(import_obsidian5.Platform.isMobile));
+    this.sourceEl.textContent = `From: "${session.sourcePreview}"`;
+    this.hintEl.textContent = session.targetMessage ?? "Select destination text";
+    this.hintEl.classList.toggle("is-ready", session.targetValid);
+    this.commitBtn.disabled = !session.targetValid;
+    if (recommendation?.recommended) {
+      this.routeHintEl.classList.remove("is-hidden");
+      this.routeHintTextEl.textContent = recommendation.interveningLines > 1 ? `Crosses ${recommendation.interveningLines} lines \u2014` : "Crosses intervening paragraph \u2014";
+      this.routeHintBtn.textContent = recommendation.targetPresetName ? `Use ${recommendation.targetPresetName}` : "Use Margin Box";
+    } else {
+      this.routeHintEl.classList.add("is-hidden");
+    }
+    this.syncPresets(presets, session.style.presetId);
+    this.updateMobileDockPosition();
+  }
+  clearPresetButtons() {
+    for (const chip of this.presetButtons.values()) {
+      chip.removeEventListener("pointerdown", this.preventFocusLoss);
+      chip.removeEventListener("mousedown", this.preventFocusLoss);
+    }
+    this.presetButtons.clear();
+    this.presetsRowEl.empty();
+  }
+  syncPresets(presets, activePresetId) {
+    if (!Array.isArray(presets) || presets.length === 0) {
+      this.lastPresetsSignature = "";
+      this.latestPresetsById.clear();
+      this.clearPresetButtons();
+      this.presetsRowEl.classList.add("is-hidden");
+      this.fallbackBadgeEl.classList.remove("is-hidden");
+      return;
+    }
+    this.presetsRowEl.classList.remove("is-hidden");
+    this.fallbackBadgeEl.classList.add("is-hidden");
+    this.latestPresetsById.clear();
+    for (const preset of presets) {
+      this.latestPresetsById.set(preset.id, { ...preset });
+    }
+    const signature = buildPresetsSignature(presets);
+    if (signature !== this.lastPresetsSignature) {
+      this.lastPresetsSignature = signature;
+      this.clearPresetButtons();
+      for (const preset of presets) {
+        const presetId = preset.id;
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "more-arrows-preset-chip";
+        chip.title = `${preset.name} (${preset.arrowType}, ${preset.lineStyle})`;
+        const dot = document.createElement("span");
+        dot.className = "more-arrows-preset-chip-dot";
+        dot.style.backgroundColor = preset.color;
+        const label = document.createElement("span");
+        label.textContent = preset.name;
+        chip.appendChild(dot);
+        chip.appendChild(label);
+        chip.addEventListener("pointerdown", this.preventFocusLoss);
+        chip.addEventListener("mousedown", this.preventFocusLoss);
+        chip.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          const latest = this.latestPresetsById.get(presetId);
+          if (latest) {
+            this.callbacks.onSelectPreset(latest);
+          }
+        });
+        this.presetsRowEl.appendChild(chip);
+        this.presetButtons.set(presetId, chip);
+      }
+    }
+    for (const [id, btn] of this.presetButtons.entries()) {
+      const isActive = id === activePresetId;
+      btn.classList.toggle("is-active", isActive);
+      btn.setAttribute("aria-pressed", String(isActive));
+    }
+  }
+  destroy() {
+    if (this.attachedVisualViewport && typeof this.attachedVisualViewport.removeEventListener === "function") {
+      this.attachedVisualViewport.removeEventListener("resize", this.handleViewportChange);
+      this.attachedVisualViewport.removeEventListener("scroll", this.handleViewportChange);
+      this.attachedVisualViewport = null;
+    }
+    this.pillBtn.removeEventListener("pointerdown", this.preventFocusLoss);
+    this.pillBtn.removeEventListener("mousedown", this.preventFocusLoss);
+    this.routeHintBtn.removeEventListener("pointerdown", this.preventFocusLoss);
+    this.routeHintBtn.removeEventListener("mousedown", this.preventFocusLoss);
+    this.commitBtn.removeEventListener("pointerdown", this.preventFocusLoss);
+    this.commitBtn.removeEventListener("mousedown", this.preventFocusLoss);
+    this.cancelBtn.removeEventListener("pointerdown", this.preventFocusLoss);
+    this.cancelBtn.removeEventListener("mousedown", this.preventFocusLoss);
+    this.clearPresetButtons();
+    this.latestPresetsById.clear();
+    this.pillEl.remove();
+    this.dockEl.remove();
+  }
+};
+var ConnectionController = class {
+  constructor(app, getSettings, onArrowInserted) {
+    this.machine = new ConnectionStateMachine();
+    this.activeView = null;
+    this.toolbarsByHost = /* @__PURE__ */ new Map();
+    this.draggingViews = /* @__PURE__ */ new WeakSet();
+    this.activeDragViews = /* @__PURE__ */ new Set();
+    this.debounceTimers = /* @__PURE__ */ new Map();
+    this.blurTimers = /* @__PURE__ */ new Map();
+    this.lastToolbarPointerDownAt = 0;
+    this.isDestroyed = false;
+    this.windowListenersAttached = false;
+    this.documentListenersAttached = false;
+    this.diagnosticEvents = [];
+    this.lastActiveSelection = null;
+    this.diagCounters = {
+      pointerDownCount: 0,
+      pointerUpCount: 0,
+      pointerCancelCount: 0,
+      lastPointerType: null,
+      selectionUpdateCount: 0,
+      focusCount: 0,
+      blurCount: 0,
+      toolbarTapCount: 0,
+      commandCount: 0,
+      lastEvent: null
+    };
+    this.handleWindowPointerEnd = (event) => {
+      if (this.isDestroyed || this.activeDragViews.size === 0)
+        return;
+      const eventName = event.type === "pointercancel" ? "window:pointercancel" : "window:pointerup";
+      this.diagCounters.lastPointerType = event?.pointerType ?? this.diagCounters.lastPointerType;
+      this.diagCounters.lastEvent = eventName;
+      const views = Array.from(this.activeDragViews);
+      for (const v of views) {
+        this.draggingViews.delete(v);
+        this.activeDragViews.delete(v);
+        if (v.dom.isConnected && (v.hasFocus || this.machine.getState().status === "source_selected")) {
+          this.scheduleSyncForView(v, 40);
+        }
+        this.recordDiagnosticEvent(eventName, v);
+      }
+    };
+    this.handleDocumentSelectionChange = () => {
+      if (this.isDestroyed)
+        return;
+      this.diagCounters.lastEvent = "doc:selectionchange";
+      const targetView = this.getDiagnosticTargetView();
+      if (import_obsidian5.Platform.isMobile && targetView && targetView.dom.isConnected) {
+        const cmSel = targetView.state?.selection?.main;
+        let hasNativeSel = false;
+        try {
+          const domSel = typeof window !== "undefined" && typeof window.getSelection === "function" ? window.getSelection() : null;
+          const root = targetView.contentDOM ?? targetView.dom;
+          hasNativeSel = Boolean(domSel && (domSel.rangeCount ?? 0) > 0 && !domSel.isCollapsed && typeof root?.contains === "function" && root.contains(domSel.anchorNode) && root.contains(domSel.focusNode));
+        } catch {
+        }
+        if (this.draggingViews.has(targetView) && (hasNativeSel || Boolean(cmSel && !cmSel.empty))) {
+          this.draggingViews.delete(targetView);
+          this.activeDragViews.delete(targetView);
+          this.scheduleSyncForView(targetView, 60);
+        } else if (cmSel && !cmSel.empty && (targetView.hasFocus || this.machine.getState().status === "source_selected")) {
+          this.scheduleSyncForView(targetView, 75);
+        }
+      }
+      this.recordDiagnosticEvent("doc:selectionchange", targetView ?? void 0);
+    };
+    this.app = app;
+    this.getSettings = getSettings;
+    this.onArrowInserted = onArrowInserted;
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      this.windowListenersAttached = true;
+      window.addEventListener("pointerup", this.handleWindowPointerEnd, true);
+      window.addEventListener("pointercancel", this.handleWindowPointerEnd, true);
+    }
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      this.documentListenersAttached = true;
+      document.addEventListener("selectionchange", this.handleDocumentSelectionChange);
+    }
+  }
+  getEditorExtensions() {
+    return [
+      connectHighlightField,
+      import_view3.keymap.of([
+        {
+          key: "Escape",
+          run: () => this.handleEscapeKey()
+        }
+      ]),
+      import_view3.EditorView.domEventHandlers({
+        pointerdown: (event, view) => {
+          this.diagCounters.pointerDownCount += 1;
+          this.diagCounters.lastPointerType = event?.pointerType ?? null;
+          this.diagCounters.lastEvent = "pointerdown";
+          this.clearBlurTimerForView(view);
+          this.draggingViews.add(view);
+          this.activeDragViews.add(view);
+          const host = this.findHostForView(view);
+          const toolbar = host ? this.toolbarsByHost.get(host) : void 0;
+          if (this.machine.getState().status === "idle") {
+            this.clearDebounceTimerForView(view);
+            toolbar?.hideAll();
+          }
+          this.recordDiagnosticEvent("pointerdown", view);
+          return false;
+        },
+        pointerup: (event, view) => {
+          this.diagCounters.pointerUpCount += 1;
+          this.diagCounters.lastPointerType = event?.pointerType ?? this.diagCounters.lastPointerType;
+          this.diagCounters.lastEvent = "pointerup";
+          this.draggingViews.delete(view);
+          this.activeDragViews.delete(view);
+          if (view.hasFocus || this.machine.getState().status === "source_selected") {
+            this.scheduleSyncForView(view, 40);
+          }
+          this.recordDiagnosticEvent("pointerup", view);
+          return false;
+        },
+        pointercancel: (event, view) => {
+          this.diagCounters.pointerCancelCount += 1;
+          this.diagCounters.lastPointerType = event?.pointerType ?? this.diagCounters.lastPointerType;
+          this.diagCounters.lastEvent = "pointercancel";
+          this.draggingViews.delete(view);
+          this.activeDragViews.delete(view);
+          if (view.hasFocus || this.machine.getState().status === "source_selected") {
+            this.scheduleSyncForView(view, 40);
+          }
+          this.recordDiagnosticEvent("pointercancel", view);
+          return false;
+        },
+        focus: (_event, view) => {
+          this.diagCounters.focusCount += 1;
+          this.diagCounters.lastEvent = "focus";
+          this.clearBlurTimerForView(view);
+          if (this.machine.getState().status === "idle" && !view.state.selection.main.empty) {
+            this.scheduleSyncForView(view, 40);
+          }
+          this.recordDiagnosticEvent("focus", view);
+          return false;
+        },
+        blur: (event, view) => {
+          this.diagCounters.blurCount += 1;
+          this.diagCounters.lastEvent = "blur";
+          this.draggingViews.delete(view);
+          this.activeDragViews.delete(view);
+          const host = this.findHostForView(view);
+          const toolbar = host ? this.toolbarsByHost.get(host) : void 0;
+          if (this.machine.getState().status === "idle") {
+            this.clearDebounceTimerForView(view);
+            const related = event?.relatedTarget ?? null;
+            const tapInToolbar = Boolean(toolbar?.containsTarget(related)) || Boolean(import_obsidian5.Platform.isMobile) && Date.now() - this.lastToolbarPointerDownAt < 250;
+            if (tapInToolbar) {
+              this.clearBlurTimerForView(view);
+              const timerId = window.setTimeout(() => {
+                this.blurTimers.delete(view);
+                if (!this.isDestroyed && view.dom.isConnected && this.machine.getState().status === "idle" && !view.hasFocus) {
+                  const h = this.findHostForView(view);
+                  h && this.toolbarsByHost.get(h)?.hideAll();
+                }
+              }, 250);
+              this.blurTimers.set(view, timerId);
+            } else {
+              this.clearBlurTimerForView(view);
+              toolbar?.hideAll();
+            }
+          }
+          this.recordDiagnosticEvent("blur", view);
+          return false;
+        }
+      }),
+      import_view3.EditorView.updateListener.of((update) => {
+        this.handleEditorUpdate(update);
+      })
+    ];
+  }
+  handleEscapeKey() {
+    if (this.machine.getState().status !== "source_selected") {
+      return false;
+    }
+    this.cancel("escape-key", true);
+    return true;
+  }
+  handleConnectCommand(editor) {
+    if (this.isDestroyed)
+      return;
+    this.diagCounters.commandCount += 1;
+    this.diagCounters.lastEvent = "command:connect";
+    const cm = editor.cm;
+    this.recordDiagnosticEvent("command:connect", cm ?? void 0);
+    if (!cm) {
+      new import_obsidian5.Notice("Connect Mode is only available inside Live Preview.");
+      return;
+    }
+    const info = this.resolveViewInfo(cm);
+    if (!info.markdownView || !info.documentId || !info.isLivePreview) {
+      new import_obsidian5.Notice("Switch to Live Preview mode to use Connect Mode.");
+      return;
+    }
+    const state = this.machine.getState();
+    const sel = cm.state.selection.main;
+    const docText = cm.state.doc.toString();
+    if (state.status === "idle") {
+      this.startFromView(cm, info.documentId, docText, sel.from, sel.to, true);
+      return;
+    }
+    if (cm !== this.activeView || info.documentId !== state.documentId) {
+      this.cancel("document-switch", true);
+      return;
+    }
+    this.commitOnActiveView(true);
+  }
+  handleWorkspaceChange(reason) {
+    if (this.isDestroyed)
+      return;
+    const state = this.machine.getState();
+    if (state.status !== "source_selected") {
+      if (reason !== "layout-change") {
+        this.clearAllDebounceTimers();
+        this.hideAllToolbars();
+      }
+      return;
+    }
+    if (!this.activeView || !this.activeView.dom.isConnected) {
+      this.cancel(reason === "file-open" ? "document-switch" : "left-live-preview", false);
+      return;
+    }
+    const info = this.resolveViewInfo(this.activeView);
+    const activeMarkdown = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    if (!info.markdownView || !info.isLivePreview || info.documentId !== state.documentId || reason === "active-leaf-change" && activeMarkdown !== info.markdownView) {
+      this.cancel(info.documentId !== state.documentId ? "document-switch" : "left-live-preview", false);
+      return;
+    }
+    this.syncToolbarForView(this.activeView);
+  }
+  handleSettingsChanged() {
+    if (this.isDestroyed)
+      return;
+    const state = this.machine.getState();
+    if (state.status === "source_selected" && this.activeView) {
+      const presets = this.getSettings().presets ?? [];
+      if (state.style.presetId) {
+        const matching = presets.find((p) => p.id === state.style.presetId);
+        const nextStyle = matching ? presetToConnectStyle(matching) : resolveDefaultConnectStyle(this.getSettings());
+        const docText = this.activeView.state.doc.toString();
+        this.machine.selectStyle(nextStyle, docText, (f, t) => this.activeView ? rangeWithinExcludedContext(f, t, this.activeView.state) : false);
+      }
+      this.syncToolbarForView(this.activeView);
+    }
+  }
+  cancel(reason = "user-cancel", notify = false) {
+    const prevView = this.activeView;
+    if (prevView) {
+      this.clearDebounceTimerForView(prevView);
+    }
+    const cancelled = this.machine.cancel(reason);
+    this.activeView = null;
+    if (prevView) {
+      this.scheduleHighlightSync(prevView);
+    }
+    this.hideAllToolbars();
+    if (cancelled && notify) {
+      const msg = reason === "command" || reason === "escape-key" || reason === "user-cancel" ? "Connect Mode cancelled." : reason === "document-switch" ? "Connect Mode cancelled after switching notes." : "Connect Mode cancelled.";
+      new import_obsidian5.Notice(msg);
+    }
+  }
+  getDebugSnapshot() {
+    const state = this.machine.getState();
+    if (state.status !== "source_selected") {
+      return {
+        status: "idle",
+        documentId: null,
+        docRevision: null,
+        sourceRange: null,
+        targetRange: null,
+        targetValid: false,
+        style: null
+      };
+    }
+    return {
+      status: "source_selected",
+      documentId: state.documentId,
+      docRevision: state.docRevision,
+      sourceRange: { from: state.sourceFrom, to: state.sourceTo },
+      targetRange: state.targetFrom !== null && state.targetTo !== null ? { from: state.targetFrom, to: state.targetTo } : null,
+      targetValid: state.targetValid,
+      style: { ...state.style }
+    };
+  }
+  getDiagnosticTargetView() {
+    const activeMarkdown = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    return activeMarkdown?.editor?.cm ?? this.activeView ?? null;
+  }
+  buildDiagnosticPointSnapshot(viewOverride) {
+    const state = this.machine.getState();
+    const activeMarkdown = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    const view = viewOverride !== void 0 ? viewOverride : activeMarkdown?.editor?.cm ?? this.activeView ?? null;
+    const info = view ? this.resolveViewInfo(view) : { markdownView: activeMarkdown ?? null, documentId: activeMarkdown?.file?.path ?? null, isLivePreview: false };
+    let domHasSelection = false;
+    let domRangeCount = 0;
+    let domCollapsed = true;
+    let domTextLength = 0;
+    let domInActiveEditor = null;
+    try {
+      const domSel = typeof window !== "undefined" && typeof window.getSelection === "function" ? window.getSelection() : null;
+      if (domSel) {
+        domRangeCount = domSel.rangeCount ?? 0;
+        domCollapsed = Boolean(domSel.isCollapsed);
+        const text = typeof domSel.toString === "function" ? domSel.toString() : "";
+        domTextLength = text.length;
+        domHasSelection = domRangeCount > 0 && !domCollapsed && domTextLength > 0;
+        const contentRoot = view?.contentDOM ?? view?.dom;
+        if (domRangeCount > 0 && contentRoot && typeof contentRoot.contains === "function") {
+          domInActiveEditor = contentRoot.contains(domSel.anchorNode) && contentRoot.contains(domSel.focusNode);
+        }
+      }
+    } catch {
+    }
+    const sel = view?.state?.selection?.main ?? null;
+    const cmFrom = sel ? sel.from : null;
+    const cmTo = sel ? sel.to : null;
+    const cmEmpty = sel ? sel.empty : null;
+    const cmTextLength = sel ? Math.max(0, sel.to - sel.from) : null;
+    const cmMatchesDomLength = cmTextLength !== null ? cmTextLength === domTextLength : null;
+    const isActiveLeaf = info.markdownView !== null && info.markdownView === activeMarkdown;
+    const hasFocus = Boolean(view?.hasFocus);
+    const isDragging = Boolean(view && this.draggingViews.has(view));
+    const idleEligible = shouldShowIdleToolbar({
+      hasDocument: Boolean(info.markdownView && info.documentId),
+      isLivePreview: info.isLivePreview,
+      isActiveLeaf,
+      hasFocus,
+      isDragging,
+      selectionEmpty: sel ? sel.empty : true
+    });
+    let validationOk = null;
+    let validationReason = null;
+    let validationMessage = null;
+    if (view && sel && !sel.empty) {
+      const defaultStyle = resolveDefaultConnectStyle(this.getSettings());
+      const check = validateConnectRange(view.state.doc.toString(), { from: sel.from, to: sel.to }, {
+        isBox: isBoxStyle(defaultStyle),
+        extraExcluded: rangeWithinExcludedContext(sel.from, sel.to, view.state)
+      });
+      validationOk = check.ok;
+      validationReason = check.reason ?? null;
+      validationMessage = check.message ?? null;
+    } else if (sel) {
+      validationOk = false;
+      validationReason = "empty-selection";
+      validationMessage = "No CM6 selection range.";
+    }
+    const host = view ? this.findHostForView(view) : null;
+    const toolbar = host ? this.toolbarsByHost.get(host) ?? null : null;
+    const visibility = toolbar?.getVisibilitySnapshot() ?? null;
+    let visualViewport = null;
+    try {
+      const vv = typeof window !== "undefined" ? window.visualViewport : void 0;
+      if (vv && typeof vv.width === "number" && typeof vv.height === "number") {
+        visualViewport = {
+          width: vv.width,
+          height: vv.height,
+          offsetTop: vv.offsetTop ?? 0,
+          offsetLeft: vv.offsetLeft ?? 0
+        };
+      }
+    } catch {
+    }
+    let pillInVisualViewport = null;
+    if (visibility && !visibility.pillHidden && visibility.pillRect) {
+      const r = visibility.pillRect;
+      const vpWidth = visualViewport?.width ?? (typeof window !== "undefined" ? window.innerWidth : void 0);
+      const vpHeight = visualViewport?.height ?? (typeof window !== "undefined" ? window.innerHeight : void 0);
+      const vpTop = visualViewport?.offsetTop ?? 0;
+      const vpLeft = visualViewport?.offsetLeft ?? 0;
+      if (typeof vpWidth === "number" && typeof vpHeight === "number") {
+        pillInVisualViewport = r.width > 0 && r.height > 0 && r.bottom > vpTop && r.top < vpTop + vpHeight && r.right > vpLeft && r.left < vpLeft + vpWidth;
+      }
+    }
+    return {
+      timestamp: new Date().toISOString(),
+      stage1NativeSelection: {
+        domHasSelection,
+        domRangeCount,
+        domCollapsed,
+        domTextLength,
+        domInActiveEditor
+      },
+      stage2Cm6Sync: {
+        hasEditorView: Boolean(view),
+        cmFrom,
+        cmTo,
+        cmEmpty,
+        cmTextLength,
+        cmMatchesDomLength
+      },
+      stage3ToolbarEligibility: {
+        platformIsMobile: Boolean(import_obsidian5.Platform.isMobile),
+        documentId: info.documentId,
+        viewMode: info.markdownView ? info.markdownView.getMode() : null,
+        isLivePreview: info.isLivePreview,
+        isActiveLeaf,
+        hasFocus,
+        isDragging,
+        idleEligible,
+        validationOk,
+        validationReason,
+        validationMessage,
+        pillHidden: visibility?.pillHidden ?? null,
+        dockHidden: visibility?.dockHidden ?? null,
+        pillRect: visibility?.pillRect ?? null,
+        visualViewport,
+        pillInVisualViewport
+      },
+      stage4InteractionCounters: {
+        sessionStatus: state.status,
+        activeSessionDocId: state.status === "source_selected" ? state.documentId : null,
+        pointerDownCount: this.diagCounters.pointerDownCount,
+        pointerUpCount: this.diagCounters.pointerUpCount,
+        pointerCancelCount: this.diagCounters.pointerCancelCount,
+        lastPointerType: this.diagCounters.lastPointerType,
+        selectionUpdateCount: this.diagCounters.selectionUpdateCount,
+        focusCount: this.diagCounters.focusCount,
+        blurCount: this.diagCounters.blurCount,
+        toolbarTapCount: this.diagCounters.toolbarTapCount,
+        commandCount: this.diagCounters.commandCount,
+        lastEvent: this.diagCounters.lastEvent
+      }
+    };
+  }
+  recordDiagnosticEvent(event, viewOverride) {
+    if (this.isDestroyed)
+      return;
+    const point = this.buildDiagnosticPointSnapshot(viewOverride);
+    const entry = {
+      timestamp: point.timestamp,
+      event,
+      pointerType: point.stage4InteractionCounters.lastPointerType,
+      domRangeCount: point.stage1NativeSelection.domRangeCount,
+      domCollapsed: point.stage1NativeSelection.domCollapsed,
+      domTextLength: point.stage1NativeSelection.domTextLength,
+      domInActiveEditor: point.stage1NativeSelection.domInActiveEditor,
+      cmFrom: point.stage2Cm6Sync.cmFrom,
+      cmTo: point.stage2Cm6Sync.cmTo,
+      cmTextLength: point.stage2Cm6Sync.cmTextLength,
+      hasFocus: point.stage3ToolbarEligibility.hasFocus,
+      isDragging: point.stage3ToolbarEligibility.isDragging,
+      idleEligible: point.stage3ToolbarEligibility.idleEligible,
+      pillHidden: point.stage3ToolbarEligibility.pillHidden,
+      dockHidden: point.stage3ToolbarEligibility.dockHidden,
+      pillInVisualViewport: point.stage3ToolbarEligibility.pillInVisualViewport,
+      validationReason: point.stage3ToolbarEligibility.validationReason,
+      sessionStatus: point.stage4InteractionCounters.sessionStatus
+    };
+    this.diagnosticEvents.push(entry);
+    if (this.diagnosticEvents.length > MAX_DIAGNOSTIC_EVENTS) {
+      this.diagnosticEvents.shift();
+    }
+    if (point.stage1NativeSelection.domHasSelection || point.stage2Cm6Sync.cmEmpty === false) {
+      this.lastActiveSelection = {
+        ...point,
+        stage3ToolbarEligibility: {
+          ...point.stage3ToolbarEligibility,
+          validationMessage: null
+        }
+      };
+    }
+  }
+  getDiagnosticsSnapshot() {
+    const livePoint = this.buildDiagnosticPointSnapshot();
+    if (livePoint.stage1NativeSelection.domHasSelection || livePoint.stage2Cm6Sync.cmEmpty === false) {
+      this.lastActiveSelection = {
+        ...livePoint,
+        stage3ToolbarEligibility: {
+          ...livePoint.stage3ToolbarEligibility,
+          validationMessage: null
+        }
+      };
+    }
+    return {
+      ...livePoint,
+      lastActiveSelection: this.lastActiveSelection,
+      recentEvents: this.diagnosticEvents.slice()
+    };
+  }
+  destroy() {
+    this.isDestroyed = true;
+    if (this.windowListenersAttached && typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+      window.removeEventListener("pointerup", this.handleWindowPointerEnd, true);
+      window.removeEventListener("pointercancel", this.handleWindowPointerEnd, true);
+      this.windowListenersAttached = false;
+    }
+    if (this.documentListenersAttached && typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+      document.removeEventListener("selectionchange", this.handleDocumentSelectionChange);
+      this.documentListenersAttached = false;
+    }
+    this.activeDragViews.clear();
+    this.diagnosticEvents = [];
+    this.lastActiveSelection = null;
+    this.clearAllDebounceTimers();
+    this.cancel("unload", false);
+    for (const toolbar of this.toolbarsByHost.values()) {
+      toolbar.destroy();
+    }
+    this.toolbarsByHost.clear();
+  }
+  handleEditorUpdate(update) {
+    if (this.isDestroyed)
+      return;
+    const view = update.view;
+    const state = this.machine.getState();
+    if (update.selectionSet) {
+      this.diagCounters.selectionUpdateCount += 1;
+      this.diagCounters.lastEvent = "selectionSet";
+      if (import_obsidian5.Platform.isMobile && !update.state.selection.main.empty && this.draggingViews.has(view) && this.diagCounters.lastPointerType === "touch") {
+        this.draggingViews.delete(view);
+        this.activeDragViews.delete(view);
+      }
+      if (!update.state.selection.main.empty || state.status === "source_selected") {
+        this.recordDiagnosticEvent("selectionSet", view);
+      }
+    }
+    if (state.status === "idle" && update.state.selection.main.empty) {
+      this.clearDebounceTimerForView(view);
+      this.clearBlurTimerForView(view);
+      const host = this.findHostForView(view);
+      if (host) {
+        this.toolbarsByHost.get(host)?.hideAll();
+      }
+      return;
+    }
+    const info = this.resolveViewInfo(view);
+    if (state.status === "source_selected" && view === this.activeView) {
+      if (!info.markdownView || !info.isLivePreview || info.documentId !== state.documentId) {
+        this.cancel(info.documentId !== state.documentId ? "document-switch" : "left-live-preview", true);
+        return;
+      }
+      if (update.docChanged) {
+        const docText = update.state.doc.toString();
+        const mapped = this.machine.handleDocumentChange(update.changes, docText, (f, t) => rangeWithinExcludedContext(f, t, update.state));
+        if (!mapped.ok) {
+          this.clearDebounceTimerForView(view);
+          this.activeView = null;
+          this.scheduleHighlightSync(view);
+          this.hideAllToolbars();
+          new import_obsidian5.Notice(mapped.message);
+          return;
+        }
+        if (mapped.session.status === "source_selected") {
+          this.scheduleHighlightSync(view);
+        }
+      }
+    }
+    if (state.status === "idle" && !view.hasFocus && !this.blurTimers.has(view)) {
+      this.clearDebounceTimerForView(view);
+      const host = this.findHostForView(view);
+      if (host) {
+        this.toolbarsByHost.get(host)?.hideAll();
+      }
+      return;
+    }
+    if (update.selectionSet || update.docChanged || update.viewportChanged || update.geometryChanged) {
+      this.scheduleSyncForView(view, 75);
+    }
+  }
+  clearAllDebounceTimers() {
+    for (const timerId of this.debounceTimers.values()) {
+      window.clearTimeout(timerId);
+    }
+    this.debounceTimers.clear();
+    for (const timerId of this.blurTimers.values()) {
+      window.clearTimeout(timerId);
+    }
+    this.blurTimers.clear();
+  }
+  clearDebounceTimerForView(view) {
+    const existing = this.debounceTimers.get(view);
+    if (existing !== void 0) {
+      window.clearTimeout(existing);
+      this.debounceTimers.delete(view);
+    }
+  }
+  clearBlurTimerForView(view) {
+    const existing = this.blurTimers.get(view);
+    if (existing !== void 0) {
+      window.clearTimeout(existing);
+      this.blurTimers.delete(view);
+    }
+  }
+  scheduleSyncForView(view, delayMs) {
+    this.clearDebounceTimerForView(view);
+    const timerId = window.setTimeout(() => {
+      this.debounceTimers.delete(view);
+      if (!this.isDestroyed && view.dom.isConnected) {
+        this.syncToolbarForView(view);
+      }
+    }, delayMs);
+    this.debounceTimers.set(view, timerId);
+  }
+  buildRecommendationForSession(session, docText, presets) {
+    if (!session.targetValid || session.targetFrom === null || session.targetTo === null) {
+      return null;
+    }
+    return evaluateMarginBoxRecommendation(docText, { from: session.sourceFrom, to: session.sourceTo }, { from: session.targetFrom, to: session.targetTo }, session.style, presets);
+  }
+  syncToolbarForView(view) {
+    if (this.isDestroyed)
+      return;
+    const info = this.resolveViewInfo(view);
+    const state = this.machine.getState();
+    if (state.status === "source_selected") {
+      if (view !== this.activeView) {
+        return;
+      }
+      if (!info.markdownView || !info.isLivePreview || info.documentId !== state.documentId) {
+        this.cancel(info.documentId !== state.documentId ? "document-switch" : "left-live-preview", false);
+        return;
+      }
+      const sel2 = view.state.selection.main;
+      const docText2 = view.state.doc.toString();
+      const targetExcluded = sel2.from < sel2.to ? rangeWithinExcludedContext(sel2.from, sel2.to, view.state) : false;
+      const res = this.machine.updateTargetSelection({
+        documentId: info.documentId,
+        docText: docText2,
+        from: sel2.from,
+        to: sel2.to,
+        isLivePreview: info.isLivePreview,
+        targetExcluded
+      });
+      if (!res.ok) {
+        this.clearHighlight(view);
+        this.activeView = null;
+        this.hideAllToolbars();
+        return;
+      }
+      const current = this.machine.getState();
+      if (current.status === "source_selected") {
+        const presets = this.getSettings().presets ?? [];
+        const toolbar2 = this.ensureToolbarForView(view);
+        toolbar2?.showConnectDock(current, presets, this.buildRecommendationForSession(current, docText2, presets));
+      }
+      return;
+    }
+    const host = this.findHostForView(view);
+    const existingToolbar = host ? this.toolbarsByHost.get(host) : void 0;
+    const activeMarkdown = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    const sel = view.state.selection.main;
+    if (!shouldShowIdleToolbar({
+      hasDocument: Boolean(info.markdownView && info.documentId),
+      isLivePreview: info.isLivePreview,
+      isActiveLeaf: info.markdownView !== null && info.markdownView === activeMarkdown,
+      hasFocus: Boolean(view.hasFocus),
+      isDragging: this.draggingViews.has(view),
+      selectionEmpty: sel.empty
+    })) {
+      existingToolbar?.hideAll();
+      if (!sel.empty) {
+        this.recordDiagnosticEvent("syncToolbar:hidden", view);
+      }
+      return;
+    }
+    const defaultStyle = resolveDefaultConnectStyle(this.getSettings());
+    const docText = view.state.doc.toString();
+    const check = validateConnectRange(docText, { from: sel.from, to: sel.to }, {
+      isBox: isBoxStyle(defaultStyle),
+      extraExcluded: rangeWithinExcludedContext(sel.from, sel.to, view.state)
+    });
+    if (!check.ok) {
+      existingToolbar?.hideAll();
+      this.recordDiagnosticEvent("syncToolbar:invalid", view);
+      return;
+    }
+    const toolbar = this.ensureToolbarForView(view);
+    toolbar?.showIdlePill(view, sel.from, sel.to);
+    this.recordDiagnosticEvent("syncToolbar:shown", view);
+  }
+  startFromView(view, documentId, docText, from, to, notifyOnFailure) {
+    const style = resolveDefaultConnectStyle(this.getSettings());
+    const excluded = from < to ? rangeWithinExcludedContext(from, to, view.state) : false;
+    const res = this.machine.start({
+      documentId,
+      docText,
+      from,
+      to,
+      isLivePreview: this.resolveViewInfo(view).isLivePreview,
+      style,
+      sourceExcluded: excluded
+    });
+    if (!res.ok) {
+      if (notifyOnFailure) {
+        new import_obsidian5.Notice(res.message);
+      }
+      return;
+    }
+    this.clearBlurTimerForView(view);
+    if (this.activeView && this.activeView !== view) {
+      const prev = this.activeView;
+      this.activeView = view;
+      this.scheduleHighlightSync(prev);
+    } else {
+      this.activeView = view;
+    }
+    view.dispatch({
+      selection: { anchor: to, head: to },
+      effects: setConnectHighlightEffect.of({ from, to })
+    });
+    const presets = this.getSettings().presets ?? [];
+    const toolbar = this.ensureToolbarForView(view);
+    toolbar?.showConnectDock(res.session, presets, null);
+  }
+  handleStartFromToolbar(view) {
+    this.diagCounters.toolbarTapCount += 1;
+    this.diagCounters.lastEvent = "toolbar:start";
+    this.recordDiagnosticEvent("toolbar:start", view);
+    const info = this.resolveViewInfo(view);
+    if (!info.markdownView || !info.documentId || !info.isLivePreview) {
+      new import_obsidian5.Notice("Connect Mode only works in Live Preview mode.");
+      return;
+    }
+    const sel = view.state.selection.main;
+    const docText = view.state.doc.toString();
+    this.startFromView(view, info.documentId, docText, sel.from, sel.to, true);
+  }
+  handlePresetSelect(preset) {
+    const state = this.machine.getState();
+    if (state.status !== "source_selected" || !this.activeView)
+      return;
+    const view = this.activeView;
+    const info = this.resolveViewInfo(view);
+    if (!info.markdownView || !info.isLivePreview || info.documentId !== state.documentId) {
+      this.cancel(info.documentId !== state.documentId ? "document-switch" : "left-live-preview", true);
+      return;
+    }
+    const docText = view.state.doc.toString();
+    const sel = view.state.selection.main;
+    this.machine.updateTargetSelection({
+      documentId: info.documentId,
+      docText,
+      from: sel.from,
+      to: sel.to,
+      isLivePreview: info.isLivePreview,
+      targetExcluded: sel.from < sel.to ? rangeWithinExcludedContext(sel.from, sel.to, view.state) : false
+    });
+    const res = this.machine.selectStyle(presetToConnectStyle(preset), docText, (f, t) => rangeWithinExcludedContext(f, t, view.state));
+    if (!res.ok) {
+      new import_obsidian5.Notice(res.message);
+      return;
+    }
+    const presets = this.getSettings().presets ?? [];
+    const toolbar = this.ensureToolbarForView(view);
+    toolbar?.showConnectDock(res.session, presets, this.buildRecommendationForSession(res.session, docText, presets));
+  }
+  handleUseMarginBox() {
+    const state = this.machine.getState();
+    if (state.status !== "source_selected" || !this.activeView)
+      return;
+    const view = this.activeView;
+    const info = this.resolveViewInfo(view);
+    if (!info.markdownView || !info.isLivePreview || info.documentId !== state.documentId) {
+      this.cancel(info.documentId !== state.documentId ? "document-switch" : "left-live-preview", true);
+      return;
+    }
+    this.diagCounters.toolbarTapCount += 1;
+    this.diagCounters.lastEvent = "toolbar:use-margin-box";
+    this.recordDiagnosticEvent("toolbar:use-margin-box", view);
+    const docText = view.state.doc.toString();
+    const sel = view.state.selection.main;
+    this.machine.updateTargetSelection({
+      documentId: info.documentId,
+      docText,
+      from: sel.from,
+      to: sel.to,
+      isLivePreview: info.isLivePreview,
+      targetExcluded: sel.from < sel.to ? rangeWithinExcludedContext(sel.from, sel.to, view.state) : false
+    });
+    const presets = this.getSettings().presets ?? [];
+    const res = this.machine.applyMarginBoxRecommendation(docText, presets, (f, t) => rangeWithinExcludedContext(f, t, view.state));
+    if (!res.ok) {
+      new import_obsidian5.Notice(res.message);
+      return;
+    }
+    const toolbar = this.ensureToolbarForView(view);
+    toolbar?.showConnectDock(res.session, presets, this.buildRecommendationForSession(res.session, docText, presets));
+  }
+  commitOnActiveView(notifySuccess) {
+    this.diagCounters.toolbarTapCount += 1;
+    this.diagCounters.lastEvent = "toolbar:commit";
+    const view = this.activeView;
+    const state = this.machine.getState();
+    if (!view || state.status !== "source_selected")
+      return;
+    this.clearDebounceTimerForView(view);
+    const info = this.resolveViewInfo(view);
+    if (!info.markdownView || !info.documentId || !info.isLivePreview) {
+      this.cancel("left-live-preview", true);
+      return;
+    }
+    const sel = view.state.selection.main;
+    const docText = view.state.doc.toString();
+    const sourceExcluded = rangeWithinExcludedContext(state.sourceFrom, state.sourceTo, view.state);
+    const targetExcluded = sel.from < sel.to ? rangeWithinExcludedContext(sel.from, sel.to, view.state) : false;
+    const result = commitWithLiveSelection(this.machine, info.markdownView.editor, {
+      documentId: info.documentId,
+      docText,
+      from: sel.from,
+      to: sel.to,
+      isLivePreview: info.isLivePreview,
+      sourceExcluded,
+      targetExcluded,
+      defaultLabelOrientation: getDefaultOrientationForStyle(state.style, this.getSettings())
+    });
+    if (!result.ok) {
+      if (result.cancelled) {
+        this.clearHighlight(view);
+        this.activeView = null;
+        this.hideAllToolbars();
+      } else {
+        this.syncToolbarForView(view);
+      }
+      new import_obsidian5.Notice(result.message);
+      return;
+    }
+    this.clearHighlight(view);
+    this.activeView = null;
+    this.hideAllToolbars();
+    this.onArrowInserted({ id: result.arrowId, isBox: result.isBox });
+    if (notifySuccess) {
+      new import_obsidian5.Notice(`Connected arrow: ${result.arrowId}`);
+    }
+  }
+  resolveViewInfo(editorView) {
+    const cmLivePreview = Boolean(editorView.state.field(import_obsidian5.editorLivePreviewField, false));
+    let matchedView = null;
+    const active = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    if (active && active.editor?.cm === editorView) {
+      matchedView = active;
+    } else {
+      this.app.workspace.iterateAllLeaves((leaf) => {
+        if (matchedView)
+          return;
+        if (leaf?.view instanceof import_obsidian5.MarkdownView) {
+          const cm = leaf.view.editor?.cm;
+          if (cm === editorView) {
+            matchedView = leaf.view;
+          }
+        }
+      });
+    }
+    if (!matchedView) {
+      return { markdownView: null, documentId: null, isLivePreview: false };
+    }
+    const isSourceMode = matchedView.getMode() === "source";
+    const leafId = matchedView.leaf?.id ?? "leaf";
+    const documentId = matchedView.file?.path ?? `untitled:${leafId}`;
+    return {
+      markdownView: matchedView,
+      documentId,
+      isLivePreview: cmLivePreview && isSourceMode
+    };
+  }
+  findHostForView(view) {
+    const sourceView = view.dom.closest(".markdown-source-view");
+    if (sourceView instanceof HTMLElement) {
+      return sourceView;
+    }
+    return view.dom.parentElement instanceof HTMLElement ? view.dom.parentElement : null;
+  }
+  ensureToolbarForView(view) {
+    const host = this.findHostForView(view);
+    if (!host || !host.isConnected)
+      return null;
+    for (const [el, tb] of Array.from(this.toolbarsByHost.entries())) {
+      if (!el.isConnected) {
+        tb.destroy();
+        this.toolbarsByHost.delete(el);
+      }
+    }
+    let toolbar = this.toolbarsByHost.get(host);
+    if (!toolbar) {
+      toolbar = new FloatingConnectToolbar(host, view, {
+        onStartConnect: (targetView) => this.handleStartFromToolbar(targetView),
+        onSelectPreset: (preset) => this.handlePresetSelect(preset),
+        onUseMarginBox: () => this.handleUseMarginBox(),
+        onCommitConnect: () => this.commitOnActiveView(true),
+        onCancelConnect: () => this.cancel("user-cancel", false),
+        onToolbarPointerDown: () => {
+          this.lastToolbarPointerDownAt = Date.now();
+          this.diagCounters.lastEvent = "toolbar:pointerdown";
+          this.recordDiagnosticEvent("toolbar:pointerdown", this.getDiagnosticTargetView());
+        }
+      });
+      this.toolbarsByHost.set(host, toolbar);
+    } else {
+      toolbar.setView(view);
+    }
+    for (const [el, tb] of this.toolbarsByHost.entries()) {
+      if (el !== host) {
+        tb.hideAll();
+      }
+    }
+    return toolbar;
+  }
+  hideAllToolbars() {
+    for (const toolbar of this.toolbarsByHost.values()) {
+      toolbar.hideAll();
+    }
+  }
+  scheduleHighlightSync(view) {
+    queueMicrotask(() => {
+      if (this.isDestroyed || !view.dom.isConnected)
+        return;
+      const state = this.machine.getState();
+      const effectVal = state.status === "source_selected" && this.activeView === view && state.sourceFrom < state.sourceTo && state.sourceTo <= view.state.doc.length ? { from: state.sourceFrom, to: state.sourceTo } : null;
+      view.dispatch({
+        effects: setConnectHighlightEffect.of(effectVal)
+      });
+    });
+  }
+  clearHighlight(view) {
+    this.scheduleHighlightSync(view);
+  }
+};
+
 // src/main.ts
-var ArrowsPlugin = class extends import_obsidian5.Plugin {
+var ConnectDiagnosticsModal = class extends import_obsidian6.Modal {
+  constructor(app, reportText) {
+    super(app);
+    this.reportText = reportText;
+  }
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.addClass("more-arrows-diagnostics-modal");
+    contentEl.createEl("h3", { text: "MoreArrows \u2014 Connect Mode Diagnostics" });
+    contentEl.createEl("p", {
+      text: "Includes live state plus the last non-empty selection snapshot and bounded event timeline (offsets/lengths/metadata only \u2014 no note content)."
+    });
+    contentEl.createEl("pre", {
+      text: this.reportText,
+      cls: "more-arrows-diagnostics-pre"
+    });
+    new import_obsidian6.Setting(contentEl).addButton((btn) => btn.setButtonText("Copy Report").setCta().onClick(async () => {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(this.reportText);
+        new import_obsidian6.Notice("Diagnostics copied to clipboard.");
+      }
+    })).addButton((btn) => btn.setButtonText("Close").onClick(() => this.close()));
+  }
+  onClose() {
+    this.contentEl.empty();
+  }
+};
+var ArrowsPlugin = class extends import_obsidian6.Plugin {
   constructor() {
     super(...arguments);
     this.lastInsertedArrow = null;
@@ -5083,9 +7570,13 @@ var ArrowsPlugin = class extends import_obsidian5.Plugin {
   async onload() {
     await this.loadSettings();
     this.addSettingTab(new ArrowsSettingTab(this.app, this));
+    this.connectionController = new ConnectionController(this.app, () => this.settings, (info) => {
+      this.lastInsertedArrow = info;
+    });
     this.extensions = [
       getArrowsConfigExtension(this.settings),
-      arrowsViewPlugin.extension
+      arrowsViewPlugin.extension,
+      ...this.connectionController.getEditorExtensions()
     ];
     this.registerEditorExtension(this.extensions);
     this.readingViewManager = new ReadingViewArrowsManager(this.app.workspace, () => this.settings);
@@ -5094,12 +7585,15 @@ var ArrowsPlugin = class extends import_obsidian5.Plugin {
     });
     this.registerEvent(this.app.workspace.on("layout-change", () => {
       this.readingViewManager.scheduleRefreshAll();
+      this.connectionController.handleWorkspaceChange("layout-change");
     }));
     this.registerEvent(this.app.workspace.on("active-leaf-change", () => {
       this.readingViewManager.scheduleRefreshAll();
+      this.connectionController.handleWorkspaceChange("active-leaf-change");
     }));
     this.registerEvent(this.app.workspace.on("file-open", () => {
       this.readingViewManager.handleFileOpen();
+      this.connectionController.handleWorkspaceChange("file-open");
     }));
     this.registerEvent(this.app.workspace.on("editor-change", () => {
       this.readingViewManager.invalidateCaches(this.app.workspace.getActiveFile()?.path);
@@ -5163,6 +7657,28 @@ var ArrowsPlugin = class extends import_obsidian5.Plugin {
         }
       }
     });
+    this.addCommand({
+      id: "connect-mode-action",
+      name: "Connect selection (Connect Mode)",
+      editorCallback: (editor) => {
+        this.connectionController.handleConnectCommand(editor);
+      }
+    });
+    this.addCommand({
+      id: "cancel-connect-mode",
+      name: "Cancel Connect Mode",
+      callback: () => {
+        this.connectionController.cancel("command", true);
+      }
+    });
+    this.addCommand({
+      id: "show-connect-diagnostics",
+      name: "Show Connect Mode diagnostics",
+      callback: () => {
+        const snapshot = this.connectionController.getDiagnosticsSnapshot();
+        new ConnectDiagnosticsModal(this.app, formatConnectDiagnostics(snapshot)).open();
+      }
+    });
     window.__moreArrowsDebug = () => {
       const livePreview = [];
       iterateCM6(this.app.workspace, (view) => {
@@ -5174,12 +7690,17 @@ var ArrowsPlugin = class extends import_obsidian5.Plugin {
       return {
         readingView: this.readingViewManager.getDebugSnapshots(),
         livePreview,
+        connection: this.connectionController?.getDebugSnapshot() ?? null,
+        connectionDiagnostics: this.connectionController?.getDiagnosticsSnapshot() ?? null,
         settings: { ...this.settings }
       };
     };
   }
   onunload() {
     delete window.__moreArrowsDebug;
+    if (this.connectionController) {
+      this.connectionController.destroy();
+    }
     if (this.readingViewManager) {
       this.readingViewManager.destroyAll();
     }
@@ -5190,6 +7711,9 @@ var ArrowsPlugin = class extends import_obsidian5.Plugin {
   }
   async saveSettings() {
     await this.saveData(this.settings);
+    if (this.connectionController) {
+      this.connectionController.handleSettingsChanged();
+    }
   }
   reconfigureArrowsConfig() {
     iterateCM6(this.app.workspace, (view) => {
@@ -5199,6 +7723,9 @@ var ArrowsPlugin = class extends import_obsidian5.Plugin {
     });
     if (this.readingViewManager) {
       this.readingViewManager.refreshAll();
+    }
+    if (this.connectionController) {
+      this.connectionController.handleSettingsChanged();
     }
   }
   reloadArrowsViewPlugin() {

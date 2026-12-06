@@ -26,6 +26,69 @@ export function scanLivePreviewArrowPosData(state: EditorState): ArrowIdentifier
     return arrowIdentifierPosData;
 }
 
+export interface PairedBoxDecoration {
+    open: ArrowIdentifierPosData;
+    close: ArrowIdentifierPosData;
+    isStart: boolean;
+}
+
+/**
+ * Pairs box opening tags (`start` and box `ends`) with their `{/id}` closing tags
+ * in document order so backward and adjacent box arrows never produce inverted spans.
+ */
+export function pairBoxDecorationsInDocumentOrder(
+    collection: ArrowIdentifierCollection
+): PairedBoxDecoration[] {
+    if (collection.boxClosings.length === 0) return [];
+
+    const events: Array<{
+        kind: "open" | "close";
+        token: ArrowIdentifierPosData;
+        isStart: boolean;
+    }> = [];
+
+    if (collection.start && collection.start.arrowData.isBox) {
+        events.push({ kind: "open", token: collection.start, isStart: true });
+    }
+    for (const end of collection.ends) {
+        if (end.arrowData.isBox) {
+            events.push({ kind: "open", token: end, isStart: false });
+        }
+    }
+    for (const close of collection.boxClosings) {
+        events.push({ kind: "close", token: close, isStart: false });
+    }
+
+    events.sort((a, b) => {
+        if (a.token.from !== b.token.from) {
+            return a.token.from - b.token.from;
+        }
+        if (a.kind === b.kind) return 0;
+        return a.kind === "close" ? -1 : 1;
+    });
+
+    const stack: Array<{ token: ArrowIdentifierPosData; isStart: boolean }> = [];
+    const pairs: PairedBoxDecoration[] = [];
+
+    for (const ev of events) {
+        if (ev.kind === "open") {
+            stack.push({ token: ev.token, isStart: ev.isStart });
+        } else {
+            const top = stack.pop();
+            if (top && top.token.to <= ev.token.from) {
+                pairs.push({
+                    open: top.token,
+                    close: ev.token,
+                    isStart: top.isStart
+                });
+            }
+        }
+    }
+
+    pairs.sort((a, b) => a.open.from - b.open.from);
+    return pairs;
+}
+
 export function collectArrowIdentifierPosData(arrowIdentifierPosData: ArrowIdentifierPosData[]): ArrowIdentifierCollection[] {
     const result: {[identifier: string]: ArrowIdentifierCollection} = {};
 
@@ -207,55 +270,31 @@ export class ArrowsViewPlugin {
                 const startBoxColor = start.arrowData.boxColor;
                 if (startBoxColor) boxColor = startBoxColor;
                 
-                // Handle box decorations - associate box closings with box identifiers in order
+                // Handle box decorations - associate box closings with box identifiers in document order
                 if (arrowIdentifierCollection.boxClosings.length > 0) {
-                    let closingIndex = 0;
-                    
-                    // First, handle start if it's a box
-                    if (start.arrowData.isBox && closingIndex < arrowIdentifierCollection.boxClosings.length) {
-                        const boxClosing = arrowIdentifierCollection.boxClosings[closingIndex];
-                        const effectiveBoxColor = boxColor ? colorToEffectiveColor(boxColor, getArrowConfigFromView(view)) : colorToEffectiveColor(color, getArrowConfigFromView(view));
-                        
-                        // Create a box decoration from the end of start tag to the beginning of closing tag
+                    const pairedBoxes = pairBoxDecorationsInDocumentOrder(arrowIdentifierCollection);
+                    for (const pair of pairedBoxes) {
+                        const effectiveBoxColor = pair.isStart
+                            ? (boxColor
+                                ? colorToEffectiveColor(boxColor, getArrowConfigFromView(view))
+                                : colorToEffectiveColor(color, getArrowConfigFromView(view)))
+                            : (pair.open.arrowData.boxColor
+                                ? colorToEffectiveColor(pair.open.arrowData.boxColor, getArrowConfigFromView(view))
+                                : (boxColor
+                                    ? colorToEffectiveColor(boxColor, getArrowConfigFromView(view))
+                                    : (color ? colorToEffectiveColor(color, getArrowConfigFromView(view)) : "var(--text-normal)")));
+
                         const boxDeco = Decoration.mark({
                             tagName: "span",
                             class: constants.ARROW_BOX_CLASS,
                             attributes: {
-                                style: `border-color: ${effectiveBoxColor}; --ma-box-color: ${effectiveBoxColor};`,
-                                "data-arrow-box-for": String(start.from),
+                                style: `--ma-box-color: ${effectiveBoxColor};`,
+                                "data-arrow-box-for": String(pair.open.from),
                                 "data-arrow-id": arrowIdentifierCollection.identifier
                             }
-                        }).range(start.to, boxClosing.from);
-                        
+                        }).range(pair.open.to, pair.close.from);
+
                         decos.push(boxDeco);
-                        closingIndex++;
-                    }
-                    
-                    // Then, handle ends that are boxes
-                    for (const end of arrowIdentifierCollection.ends) {
-                        if (end.arrowData.isBox && closingIndex < arrowIdentifierCollection.boxClosings.length) {
-                            const boxClosing = arrowIdentifierCollection.boxClosings[closingIndex];
-                            // Use the end's boxColor if available, otherwise use the start's boxColor, then arrow color as fallback
-                            const endBoxColor = end.arrowData.boxColor;
-                            const effectiveBoxColor = endBoxColor 
-                                ? colorToEffectiveColor(endBoxColor, getArrowConfigFromView(view))
-                                : (boxColor ? colorToEffectiveColor(boxColor, getArrowConfigFromView(view)) 
-                                    : (color ? colorToEffectiveColor(color, getArrowConfigFromView(view)) : "var(--text-normal)"));
-                            
-                            // Create a box decoration from the end of end tag to the beginning of closing tag
-                            const boxDeco = Decoration.mark({
-                                tagName: "span",
-                                class: constants.ARROW_BOX_CLASS,
-                                attributes: {
-                                    style: `border-color: ${effectiveBoxColor}; --ma-box-color: ${effectiveBoxColor};`,
-                                    "data-arrow-box-for": String(end.from),
-                                    "data-arrow-id": arrowIdentifierCollection.identifier
-                                }
-                            }).range(end.to, boxClosing.from);
-                            
-                            decos.push(boxDeco);
-                            closingIndex++;
-                        }
                     }
                 }
             }

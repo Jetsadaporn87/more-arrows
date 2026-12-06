@@ -1,16 +1,19 @@
 import { MarkdownPostProcessorContext, MarkdownRenderChild, MarkdownView, Workspace } from "obsidian";
 import * as constants from "./consts";
 import { ArrowsPluginSettings, LabelOrientation } from "./settings";
-import { ArrowRenderSpec, LabelLayoutHint, SvgOverlayRenderer } from "./svgOverlayRenderer";
+import { ArrowRenderSpec, BoxRenderSpec, LabelLayoutHint, SvgOverlayRenderer } from "./svgOverlayRenderer";
 import {
 	GeneratedArrowPath,
+	LogicalBoxGeometry,
 	MarginTrackItem,
 	Point,
 	Rect,
 	assignMarginTracks,
 	buildDiagonalArrowPath,
 	buildMarginArrowPath,
-	buildStraightArrowPath
+	buildStraightArrowPath,
+	computeLogicalBoxGeometry,
+	resolveBoxAnchorRect
 } from "./svgPathGenerator";
 import { scanDocumentArrowTokens, scanPlainTextArrowTokens } from "./arrowDocumentOps";
 import {
@@ -276,7 +279,7 @@ export function parseDocArrowMeta(docText: string): Map<string, DocArrowMeta> {
 	return result;
 }
 
-class ReadingViewInstance {
+export class ReadingViewInstance {
 	private previewView: HTMLElement;
 	private svgHost: HTMLElement;
 	private svg: SVGSVGElement;
@@ -651,6 +654,7 @@ class ReadingViewInstance {
 			const visibleBottom = previewRect.bottom - origin.top;
 			const hostHeight = this.svgHost.scrollHeight;
 			const specs: ArrowRenderSpec[] = [];
+			const boxSpecs: BoxRenderSpec[] = [];
 			const pendingMargins: PendingRvMarginDraw[] = [];
 			const marginTrackGroups = new Map<string, MarginTrackItem>();
 			let minAnchorX = Infinity;
@@ -667,25 +671,52 @@ class ReadingViewInstance {
 				const docMeta = this.docState.docArrowMeta.get(id);
 
 				let liveStartRect: Rect | null = null;
+				let liveStartBoxGeom: LogicalBoxGeometry | null = null;
 				let liveStartBlockLeft: number | null = null;
 				if (domCol?.start) {
-					const r = this.domRectToSvgRect(domCol.start.el.getBoundingClientRect(), origin);
-					if (r.width > 0 || r.height > 0) {
-						liveStartRect = r;
-						liveStartBlockLeft = this.getBlockLeft(domCol.start.el, origin);
+					if (domCol.start.isBoxElement) {
+						liveStartBoxGeom = this.measureBoxGeometry(domCol.start.el, origin);
+						if (liveStartBoxGeom) {
+							liveStartRect = liveStartBoxGeom.boundsRect;
+							liveStartBlockLeft = this.getBlockLeft(domCol.start.el, origin);
+						}
+					} else {
+						const r = this.domRectToSvgRect(domCol.start.el.getBoundingClientRect(), origin);
+						if (r.width > 0 || r.height > 0) {
+							liveStartRect = r;
+							liveStartBlockLeft = this.getBlockLeft(domCol.start.el, origin);
+						}
 					}
 				}
 
-				const liveEnds: Array<{ item: RvAnchorItem; rect: Rect; blockLeft: number | null }> = [];
+				const liveEnds: Array<{
+					item: RvAnchorItem;
+					rect: Rect;
+					boxGeom: LogicalBoxGeometry | null;
+					blockLeft: number | null;
+				}> = [];
 				if (domCol) {
 					for (const endItem of domCol.ends) {
-						const r = this.domRectToSvgRect(endItem.el.getBoundingClientRect(), origin);
-						if (r.width > 0 || r.height > 0) {
-							liveEnds.push({
-								item: endItem,
-								rect: r,
-								blockLeft: this.getBlockLeft(endItem.el, origin)
-							});
+						if (endItem.isBoxElement) {
+							const boxGeom = this.measureBoxGeometry(endItem.el, origin);
+							if (boxGeom) {
+								liveEnds.push({
+									item: endItem,
+									rect: boxGeom.boundsRect,
+									boxGeom,
+									blockLeft: this.getBlockLeft(endItem.el, origin)
+								});
+							}
+						} else {
+							const r = this.domRectToSvgRect(endItem.el.getBoundingClientRect(), origin);
+							if (r.width > 0 || r.height > 0) {
+								liveEnds.push({
+									item: endItem,
+									rect: r,
+									boxGeom: null,
+									blockLeft: this.getBlockLeft(endItem.el, origin)
+								});
+							}
 						}
 					}
 				}
@@ -785,7 +816,7 @@ class ReadingViewInstance {
 								? colorToEffectiveColor(item.arrowData.boxColor, settings)
 								: startBoxColor;
 							item.el.classList.add(constants.ARROW_BOX_CLASS);
-							item.el.style.borderColor = itemBoxColor;
+							item.el.style.borderColor = "";
 							item.el.style.setProperty("--ma-box-color", itemBoxColor);
 						} else {
 							item.el.classList.add(constants.ARROW_IDENTIFIER_PRETTIFIED_CIRCLE_CLASS);
@@ -816,6 +847,37 @@ class ReadingViewInstance {
 					for (const closing of domCol.closings) {
 						closing.el.style.display = "none";
 					}
+
+					const opacityStr = effectiveStartData.opacity.toString();
+					if (domCol.start?.isBoxElement && liveStartBoxGeom) {
+						const sBoxColor = domCol.start.arrowData.boxColor
+							? colorToEffectiveColor(domCol.start.arrowData.boxColor, settings)
+							: startBoxColor;
+						liveStartBoxGeom.lineRects.forEach((rect, lineIdx) => {
+							boxSpecs.push({
+								key: `rv-box::${id}::start::${lineIdx}`,
+								arrowId: id,
+								rect,
+								color: sBoxColor,
+								opacity: opacityStr
+							});
+						});
+					}
+					liveEnds.forEach((le, endIdx) => {
+						if (!le.item.isBoxElement || !le.boxGeom) return;
+						const eBoxColor = le.item.arrowData.boxColor
+							? colorToEffectiveColor(le.item.arrowData.boxColor, settings)
+							: startBoxColor;
+						le.boxGeom.lineRects.forEach((rect, lineIdx) => {
+							boxSpecs.push({
+								key: `rv-box::${id}::end-${endIdx}::${lineIdx}`,
+								arrowId: id,
+								rect,
+								color: eBoxColor,
+								opacity: opacityStr
+							});
+						});
+					});
 				}
 
 				const multiCount = Math.max(
@@ -980,13 +1042,33 @@ class ReadingViewInstance {
 					let labelHint: LabelLayoutHint | undefined;
 
 					if (arrowType === constants.STRAIGHT) {
+						const startRefY = edgeEndRect ? (edgeEndRect.top + edgeEndRect.bottom) / 2 : null;
+						const endRefY = edgeStartRect ? (edgeStartRect.top + edgeStartRect.bottom) / 2 : null;
+						const resolvedStartRect =
+							startIsLive && liveStartBoxGeom
+								? resolveBoxAnchorRect(liveStartBoxGeom, startRefY)
+								: edgeStartRect;
+						const resolvedEndRect =
+							endIsLive && liveEnd?.boxGeom
+								? resolveBoxAnchorRect(liveEnd.boxGeom, endRefY)
+								: edgeEndRect;
 						generated = buildStraightArrowPath(
-							edgeStartRect,
-							edgeEndRect,
+							resolvedStartRect,
+							resolvedEndRect,
 							Boolean(effectiveStartData.isBox),
 							Boolean(endArrowData.isBox)
 						);
 					} else if (arrowType === constants.DIAGONAL) {
+						const startRefY = edgeEndRect ? (edgeEndRect.top + edgeEndRect.bottom) / 2 : null;
+						const endRefY = edgeStartRect ? (edgeStartRect.top + edgeStartRect.bottom) / 2 : null;
+						const resolvedStartRect =
+							startIsLive && liveStartBoxGeom
+								? resolveBoxAnchorRect(liveStartBoxGeom, startRefY)
+								: edgeStartRect;
+						const resolvedEndRect =
+							endIsLive && liveEnd?.boxGeom
+								? resolveBoxAnchorRect(liveEnd.boxGeom, endRefY)
+								: edgeEndRect;
 						const startLineRect = edgeStartEl ? this.getBlockRect(edgeStartEl, origin) : null;
 						const endLineRect = edgeEndEl ? this.getBlockRect(edgeEndEl, origin) : null;
 						const hasInterveningLine =
@@ -994,14 +1076,22 @@ class ReadingViewInstance {
 								? this.hasInterveningContentBlock(edgeStartEl, edgeEndEl)
 								: undefined;
 						const startHasTextToRight = edgeStartEl
-							? this.hasTextToRightOnSameVisualLine(edgeStartEl)
+							? this.hasTextToRightOnSameVisualLine(
+									edgeStartEl,
+									startIsLive && liveStartBoxGeom ? resolvedStartRect : undefined,
+									startIsLive && liveStartBoxGeom ? origin : undefined
+								)
 							: undefined;
 						const endHasTextToRight = edgeEndEl
-							? this.hasTextToRightOnSameVisualLine(edgeEndEl)
+							? this.hasTextToRightOnSameVisualLine(
+									edgeEndEl,
+									endIsLive && liveEnd?.boxGeom ? resolvedEndRect : undefined,
+									endIsLive && liveEnd?.boxGeom ? origin : undefined
+								)
 							: undefined;
 						generated = buildDiagonalArrowPath({
-							startRect: edgeStartRect,
-							endRect: edgeEndRect,
+							startRect: resolvedStartRect,
+							endRect: resolvedEndRect,
 							startLineRect,
 							endLineRect,
 							contentRight: origin.contentRight,
@@ -1142,6 +1232,7 @@ class ReadingViewInstance {
 				}
 			}
 
+			this.renderer.syncBoxes(boxSpecs);
 			this.renderer.syncArrows(specs, {
 				minSafeX: origin.minSafeX,
 				maxSafeX: origin.maxSafeX
@@ -1303,6 +1394,40 @@ class ReadingViewInstance {
 		return measureSet(plainBlocks) ?? measureSet(allBlocks);
 	}
 
+	private getCheckboxAvoidRects(el: HTMLElement, origin: RvHostOrigin): Rect[] {
+		const li = el.closest("li.task-list-item");
+		if (!(li instanceof HTMLElement)) return [];
+
+		const avoidRects: Rect[] = [];
+		const checkboxes = Array.from(li.querySelectorAll("input.task-list-item-checkbox, input[type='checkbox']"));
+		for (const cb of checkboxes) {
+			if (!(cb instanceof HTMLElement) || cb.closest("li") !== li) continue;
+			const rect = cb.getBoundingClientRect();
+			if (rect.width > 0 && rect.height > 0) {
+				avoidRects.push(this.domRectToSvgRect(rect, origin));
+			}
+		}
+		return avoidRects;
+	}
+
+	private measureBoxGeometry(el: HTMLElement, origin: RvHostOrigin): LogicalBoxGeometry | null {
+		const svgRects: Rect[] = [];
+		const clientRects = Array.from(el.getClientRects());
+		if (clientRects.length > 0) {
+			for (const r of clientRects) {
+				svgRects.push(this.domRectToSvgRect(r, origin));
+			}
+		} else {
+			svgRects.push(this.domRectToSvgRect(el.getBoundingClientRect(), origin));
+		}
+
+		const avoidRects = this.getCheckboxAvoidRects(el, origin);
+		return computeLogicalBoxGeometry(svgRects, {
+			maxRight: origin.maxSafeX,
+			avoidRects
+		});
+	}
+
 	private domRectToSvgRect(rect: DOMRect, origin: RvHostOrigin): Rect {
 		return {
 			left: rect.left - origin.left,
@@ -1369,13 +1494,26 @@ class ReadingViewInstance {
 		return false;
 	}
 
-	private hasTextToRightOnSameVisualLine(targetEl: HTMLElement): boolean | undefined {
+	private hasTextToRightOnSameVisualLine(
+		targetEl: HTMLElement,
+		anchorRect?: Rect,
+		origin?: RvHostOrigin
+	): boolean | undefined {
 		const block = this.getBlockElement(targetEl);
 		if (!block) return undefined;
-		const targetRect = targetEl.getBoundingClientRect();
-		if (targetRect.width === 0 && targetRect.height === 0) return undefined;
 
-		const targetMidY = targetRect.top + targetRect.height / 2;
+		let targetMidY: number;
+		let targetRight: number;
+		if (anchorRect && origin) {
+			targetMidY = origin.top + anchorRect.top + anchorRect.height / 2;
+			targetRight = origin.left + anchorRect.right;
+		} else {
+			const targetRect = targetEl.getBoundingClientRect();
+			if (targetRect.width === 0 && targetRect.height === 0) return undefined;
+			targetMidY = targetRect.top + targetRect.height / 2;
+			targetRight = targetRect.right;
+		}
+
 		const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
 		const range = document.createRange();
 		let node: Node | null;
@@ -1398,7 +1536,7 @@ class ReadingViewInstance {
 				const rects = range.getClientRects();
 				for (const r of Array.from(rects)) {
 					if (r.width < 1 || r.height < 1) continue;
-					if (r.top <= targetMidY + 2 && r.bottom >= targetMidY - 2 && r.left >= targetRect.right - 2) {
+					if (r.top <= targetMidY + 2 && r.bottom >= targetMidY - 2 && r.left >= targetRight - 5) {
 						return true;
 					}
 				}

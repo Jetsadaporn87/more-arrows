@@ -673,3 +673,180 @@ export function buildDiagonalArrowPath(input: DiagonalRouteInput): GeneratedArro
 		}
 	};
 }
+
+export interface LogicalBoxGeometryOptions {
+	padX?: number;
+	padY?: number;
+	minLeft?: number;
+	maxRight?: number;
+	avoidRects?: Rect[];
+}
+
+export interface LogicalBoxGeometry {
+	/** One merged, padded box per visual line (with vertical collision prevention). */
+	lineRects: Rect[];
+	/** Union bounding rect across all merged visual line rects. */
+	boundsRect: Rect;
+}
+
+/**
+ * Merges fragmented inline DOM client rects belonging to a single logical box endpoint
+ * into one unified box per visual line, separating visual line wraps cleanly and avoiding
+ * overlap with task-list checkboxes (`minLeft`) or consecutive wrapped-line strokes.
+ */
+export function computeLogicalBoxGeometry(
+	fragmentRects: Rect[],
+	options?: LogicalBoxGeometryOptions
+): LogicalBoxGeometry | null {
+	const valid = fragmentRects.filter(
+		(r) =>
+			Number.isFinite(r.left) &&
+			Number.isFinite(r.top) &&
+			Number.isFinite(r.right) &&
+			Number.isFinite(r.bottom) &&
+			r.width >= 0.5 &&
+			r.height >= 0.5
+	);
+	if (valid.length === 0) return null;
+
+	const sorted = [...valid].sort((a, b) => a.top - b.top || a.left - b.left);
+	const rawLines: Rect[] = [];
+
+	for (const r of sorted) {
+		const rHeight = r.bottom - r.top;
+		const rMidY = (r.top + r.bottom) / 2;
+		let matched: Rect | null = null;
+
+		for (const g of rawLines) {
+			const gHeight = g.bottom - g.top;
+			const gMidY = (g.top + g.bottom) / 2;
+			const overlapY = Math.min(g.bottom, r.bottom) - Math.max(g.top, r.top);
+			const minHeight = Math.min(gHeight, rHeight);
+			if (
+				overlapY >= minHeight * 0.35 ||
+				Math.abs(gMidY - rMidY) <= Math.max(4, minHeight * 0.45)
+			) {
+				matched = g;
+				break;
+			}
+		}
+
+		if (matched) {
+			matched.left = Math.min(matched.left, r.left);
+			matched.top = Math.min(matched.top, r.top);
+			matched.right = Math.max(matched.right, r.right);
+			matched.bottom = Math.max(matched.bottom, r.bottom);
+			matched.width = matched.right - matched.left;
+			matched.height = matched.bottom - matched.top;
+		} else {
+			rawLines.push({
+				left: r.left,
+				top: r.top,
+				right: r.right,
+				bottom: r.bottom,
+				width: r.right - r.left,
+				height: rHeight
+			});
+		}
+	}
+
+	rawLines.sort((a, b) => a.top - b.top || a.left - b.left);
+
+	const padX = options?.padX ?? 2.5;
+	const padY = options?.padY ?? 1.5;
+
+	const lineRects: Rect[] = rawLines.map((g) => {
+		const top = g.top - padY;
+		const bottom = g.bottom + padY;
+		const rawLeft = g.left - padX;
+		const rawRight = g.right + padX;
+		let left = options?.minLeft !== undefined ? Math.max(options.minLeft, rawLeft) : rawLeft;
+		let right = options?.maxRight !== undefined ? Math.min(options.maxRight, rawRight) : rawRight;
+
+		if (options?.avoidRects) {
+			for (const avoid of options.avoidRects) {
+				if (top < avoid.bottom && bottom > avoid.top && left < avoid.right + 2 && right > avoid.left) {
+					left = Math.max(left, avoid.right + 2);
+				}
+			}
+		}
+
+		if (right < left + 2) {
+			left = Math.min(g.left, options?.maxRight !== undefined ? options.maxRight - 2 : g.left);
+			right = Math.max(left + 2, options?.maxRight !== undefined ? Math.min(options.maxRight, g.right) : g.right);
+		}
+
+		return {
+			left,
+			top,
+			right,
+			bottom,
+			width: Math.max(2, right - left),
+			height: Math.max(2, bottom - top)
+		};
+	});
+
+	for (let i = 1; i < lineRects.length; i++) {
+		const prev = lineRects[i - 1];
+		const curr = lineRects[i];
+		if (prev.bottom > curr.top - 1) {
+			const mid = (prev.bottom + curr.top) / 2;
+			prev.bottom = Math.max(prev.top + 1, mid - 0.5);
+			prev.height = prev.bottom - prev.top;
+			curr.top = Math.min(curr.bottom - 1, mid + 0.5);
+			curr.height = curr.bottom - curr.top;
+		}
+	}
+
+	let minLeft = Infinity;
+	let minTop = Infinity;
+	let maxRight = -Infinity;
+	let maxBottom = -Infinity;
+	for (const r of lineRects) {
+		if (r.left < minLeft) minLeft = r.left;
+		if (r.top < minTop) minTop = r.top;
+		if (r.right > maxRight) maxRight = r.right;
+		if (r.bottom > maxBottom) maxBottom = r.bottom;
+	}
+
+	return {
+		lineRects,
+		boundsRect: {
+			left: minLeft,
+			top: minTop,
+			right: maxRight,
+			bottom: maxBottom,
+			width: Math.max(0, maxRight - minLeft),
+			height: Math.max(0, maxBottom - minTop)
+		}
+	};
+}
+
+/**
+ * Selects the best anchor rect for a potentially multi-line logical box endpoint.
+ * For directional straight/diagonal routes, selects the visual line closest to `referenceY`;
+ * otherwise returns the union bounds rect.
+ */
+export function resolveBoxAnchorRect(
+	geometry: LogicalBoxGeometry,
+	referenceY?: number | null
+): Rect {
+	if (geometry.lineRects.length === 1) {
+		return geometry.lineRects[0];
+	}
+	if (referenceY === undefined || referenceY === null || !Number.isFinite(referenceY)) {
+		return geometry.boundsRect;
+	}
+
+	let best = geometry.lineRects[0];
+	let bestDist = Infinity;
+	for (const rect of geometry.lineRects) {
+		const midY = (rect.top + rect.bottom) / 2;
+		const dist = Math.abs(midY - referenceY);
+		if (dist < bestDist) {
+			bestDist = dist;
+			best = rect;
+		}
+	}
+	return best;
+}

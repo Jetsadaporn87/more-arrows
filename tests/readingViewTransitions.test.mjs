@@ -4,8 +4,10 @@ import { loadTsModule } from "./helpers/loadTsModule.mjs";
 
 const {
 	ReadingViewDocumentState,
+	ReadingViewInstance,
 	parseDocArrowMeta
 } = await loadTsModule("src/readingViewArrows.ts");
+const { DEFAULT_SETTINGS } = await loadTsModule("src/settings.ts");
 
 function makeCachedAnchor(y, color = "#1e90ff") {
 	return {
@@ -180,5 +182,242 @@ describe("ReadingViewDocumentState — cross-note ghost arrow prevention", () =>
 		assert.equal(leaf2.anchorCache.has("b1"), true);
 		assert.deepEqual(leaf2.getRenderableArrowIds([]), ["b1"]);
 		assert.deepEqual(Array.from(parseDocArrowMeta(noteB).keys()), ["b1"]);
+	});
+});
+
+describe("ReadingViewInstance — P1-01/P1-02 logical box & fold parity", () => {
+	test("renders unified visual-line SVG boxes avoiding checkboxes and suppresses folded endpoints", () => {
+		const prev = {
+			HTMLElement: globalThis.HTMLElement,
+			Element: globalThis.Element,
+			document: globalThis.document,
+			window: globalThis.window,
+			requestAnimationFrame: globalThis.requestAnimationFrame,
+			cancelAnimationFrame: globalThis.cancelAnimationFrame
+		};
+
+		const makeRect = (left, top, width, height) => ({
+			left,
+			top,
+			width,
+			height,
+			right: left + width,
+			bottom: top + height
+		});
+
+		class RvSimNode {
+			constructor(tag, attrs = {}, cls = "") {
+				this.tagName = tag.toUpperCase();
+				this._cls = new Set(cls.split(/\s+/).filter(Boolean));
+				this.attrs = { ...attrs };
+				this.dataset = {};
+				this.children = [];
+				this.parentElement = null;
+				this.style = {
+					setProperty() {},
+					removeProperty() {}
+				};
+				this.rect = makeRect(0, 0, 10, 10);
+				this.clientRects = null;
+				this.textContent = "";
+				this.scrollHeight = 600;
+				this.scrollLeft = 0;
+				this.scrollTop = 0;
+				this.clientHeight = 500;
+				this.classList = {
+					add: (...c) => c.forEach((x) => this._cls.add(x)),
+					remove: (...c) => c.forEach((x) => this._cls.delete(x)),
+					contains: (x) => this._cls.has(x)
+				};
+			}
+			get className() {
+				return Array.from(this._cls).join(" ");
+			}
+			get isConnected() {
+				return true;
+			}
+			appendChild(c) {
+				c.parentElement = this;
+				this.children.push(c);
+				return c;
+			}
+			replaceChildren() {
+				this.children = [];
+			}
+			remove() {
+				if (this.parentElement) {
+					this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+					this.parentElement = null;
+				}
+			}
+			setAttribute(k, v) {
+				this.attrs[k] = String(v);
+			}
+			removeAttribute(k) {
+				delete this.attrs[k];
+			}
+			getAttribute(k) {
+				return k in this.attrs ? this.attrs[k] : null;
+			}
+			addEventListener() {}
+			removeEventListener() {}
+			contains(target) {
+				return this === target || this.children.some((c) => c.contains(target));
+			}
+			getBoundingClientRect() {
+				return this.rect;
+			}
+			getClientRects() {
+				return this.clientRects ?? [this.rect];
+			}
+			matches(selector) {
+				const parts = selector.split(",").map((s) => s.trim().toLowerCase());
+				return parts.includes(this.tagName.toLowerCase());
+			}
+			closest(selector) {
+				const selectors = selector.split(",").map((s) => s.trim());
+				let cur = this;
+				while (cur) {
+					for (const s of selectors) {
+						const [tagPart, clsPart] = s.split(".");
+						const tagMatch = !tagPart || cur.tagName.toLowerCase() === tagPart.toLowerCase();
+						const clsMatch = !clsPart || cur._cls.has(clsPart);
+						if (tagMatch && clsMatch) return cur;
+					}
+					cur = cur.parentElement;
+				}
+				return null;
+			}
+			querySelector(sel) {
+				return this.querySelectorAll(sel)[0] ?? null;
+			}
+			querySelectorAll(sel) {
+				const parts = sel.split(",").map((s) => s.trim());
+				const out = [];
+				const matchesOne = (node, rawSel) => {
+					if (rawSel.startsWith(".")) {
+						return node._cls.has(rawSel.slice(1));
+					}
+					if (rawSel.includes(".")) {
+						const [tag, cls] = rawSel.split(".");
+						return node.tagName.toLowerCase() === tag.toLowerCase() && node._cls.has(cls);
+					}
+					if (rawSel.startsWith("input[type='checkbox']")) {
+						return node.tagName === "INPUT" && node.attrs.type === "checkbox";
+					}
+					return node.tagName.toLowerCase() === rawSel.toLowerCase();
+				};
+				const walk = (n) => {
+					for (const c of n.children) {
+						if (parts.some((p) => matchesOne(c, p))) out.push(c);
+						walk(c);
+					}
+				};
+				walk(this);
+				return out;
+			}
+		}
+
+		globalThis.HTMLElement = RvSimNode;
+		globalThis.Element = RvSimNode;
+		globalThis.document = {
+			createElementNS: (_ns, tag) => new RvSimNode(tag)
+		};
+		globalThis.window = {
+			getComputedStyle: () => ({ paddingLeft: "0", paddingRight: "0" }),
+			setTimeout: () => 1,
+			clearTimeout() {}
+		};
+		let scheduled = [];
+		globalThis.requestAnimationFrame = (cb) => {
+			scheduled.push(cb);
+			return scheduled.length;
+		};
+		globalThis.cancelAnimationFrame = () => {};
+
+		try {
+			const previewView = new RvSimNode("div", {}, "markdown-preview-view");
+			previewView.rect = makeRect(0, 0, 700, 600);
+			const sizer = new RvSimNode("div", {}, "markdown-preview-sizer");
+			sizer.rect = makeRect(0, 0, 700, 600);
+			previewView.appendChild(sizer);
+
+			const section = new RvSimNode("div", {}, "markdown-preview-section");
+			section.rect = makeRect(20, 0, 660, 600);
+			sizer.appendChild(section);
+
+			const taskLi = new RvSimNode("li", {}, "task-list-item");
+			taskLi.rect = makeRect(20, 100, 600, 48);
+			section.appendChild(taskLi);
+
+			const checkbox = new RvSimNode("input", { type: "checkbox" }, "task-list-item-checkbox");
+			checkbox.rect = makeRect(22, 102, 16, 16);
+			taskLi.appendChild(checkbox);
+
+			// Single RV box element containing mixed plain/bold text wrapped across 2 visual lines
+			const startBox = new RvSimNode("span", {}, "more-arrows-rv-box");
+			startBox.dataset.maSource = "b1|#1e90ff|straight,box";
+			startBox.clientRects = [
+				makeRect(39, 100, 80, 18),
+				makeRect(119, 99, 60, 20),
+				makeRect(179, 100, 70, 18),
+				makeRect(24, 126, 130, 18)
+			];
+			startBox.rect = makeRect(24, 99, 225, 45);
+			taskLi.appendChild(startBox);
+
+			const endP = new RvSimNode("p");
+			endP.rect = makeRect(20, 220, 600, 24);
+			section.appendChild(endP);
+
+			const endDot = new RvSimNode("span", {}, "more-arrows-rv-token");
+			endDot.dataset.maSource = "b1";
+			endDot.rect = makeRect(160, 222, 10, 18);
+			endP.appendChild(endDot);
+
+			const docText = "{b1|#1e90ff|straight,box}Mixed **Bold** Wrapped{/b1}\n\nTarget {b1}";
+			const rv = new ReadingViewInstance(
+				previewView,
+				() => ({ ...DEFAULT_SETTINGS }),
+				undefined,
+				() => ({ documentId: "Test.md", docText })
+			);
+
+			rv.scheduleRender();
+			while (scheduled.length > 0) {
+				const cbs = scheduled.splice(0, scheduled.length);
+				cbs.forEach((cb) => cb());
+			}
+
+			const svg = previewView.querySelector(".more-arrows-svg");
+			const boxes = svg.querySelectorAll(".more-arrows-box");
+			// 4 inline fragments across 2 visual lines -> exactly 2 unified SVG boxes
+			assert.equal(boxes.length, 2);
+			// Line 1 box must clamp away from checkbox (checkbox right=38 + 2 = 40)
+			assert.ok(Number(boxes[0].attrs.x) >= 40, `Expected line 1 box left >= 40, got ${boxes[0].attrs.x}`);
+			// Line 2 box keeps natural indent left (24 - 2.5 = 21.5)
+			assert.equal(Number(boxes[1].attrs.x), 21.5);
+			assert.equal(svg.querySelectorAll(".more-arrows-path").length, 1);
+
+			// Folded end (0x0 rect in DOM) must suppress arrow path and start boxes
+			endDot.rect = makeRect(0, 0, 0, 0);
+			endDot.clientRects = [makeRect(0, 0, 0, 0)];
+			rv.scheduleRender();
+			while (scheduled.length > 0) {
+				const cbs = scheduled.splice(0, scheduled.length);
+				cbs.forEach((cb) => cb());
+			}
+			assert.equal(svg.querySelectorAll(".more-arrows-box").length, 0);
+			assert.equal(svg.querySelectorAll(".more-arrows-path").length, 0);
+
+			rv.destroy();
+		} finally {
+			globalThis.HTMLElement = prev.HTMLElement;
+			globalThis.Element = prev.Element;
+			globalThis.document = prev.document;
+			globalThis.window = prev.window;
+			globalThis.requestAnimationFrame = prev.requestAnimationFrame;
+			globalThis.cancelAnimationFrame = prev.cancelAnimationFrame;
+		}
 	});
 });

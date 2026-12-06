@@ -41,8 +41,15 @@
         "src/arrowDocumentOps.ts",
         "src/utils.ts",
         "src/arrowsViewPlugin.ts",
+        "src/arrowsManager.ts",
         "src/readingViewArrows.ts",
-        "styles.css"
+        "src/svgPathGenerator.ts",
+        "src/svgOverlayRenderer.ts",
+        "styles.css",
+        "tests/helpers/loadTsModule.mjs",
+        "tests/connectionController.test.mjs",
+        "tests/svgPathGenerator.test.mjs",
+        "tests/readingViewTransitions.test.mjs"
       ]
     },
     "phase-2": {

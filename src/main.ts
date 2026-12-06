@@ -1,4 +1,4 @@
-import { Editor, Plugin } from 'obsidian';
+import { Editor, Modal, Notice, Plugin, Setting } from 'obsidian';
 import { Extension } from '@codemirror/state';
 import {
 	ArrowsSettingTab,
@@ -18,21 +18,74 @@ import {
 	insertMatchingArrowEnd
 } from "./quickInsertModal";
 import { findArrowIdAtOffset, getArrowEditInitialState } from "./arrowDocumentOps";
+import { ConnectionController, formatConnectDiagnostics } from "./connectionController";
+
+class ConnectDiagnosticsModal extends Modal {
+	private reportText: string;
+
+	constructor(app: Plugin["app"], reportText: string) {
+		super(app);
+		this.reportText = reportText;
+	}
+
+	onOpen() {
+		const { contentEl } = this;
+		contentEl.empty();
+		contentEl.addClass("more-arrows-diagnostics-modal");
+		contentEl.createEl("h3", { text: "MoreArrows — Connect Mode Diagnostics" });
+		contentEl.createEl("p", {
+			text: "Includes live state plus the last non-empty selection snapshot and bounded event timeline (offsets/lengths/metadata only — no note content)."
+		});
+		contentEl.createEl("pre", {
+			text: this.reportText,
+			cls: "more-arrows-diagnostics-pre"
+		});
+		new Setting(contentEl)
+			.addButton((btn) =>
+				btn
+					.setButtonText("Copy Report")
+					.setCta()
+					.onClick(async () => {
+						if (navigator.clipboard?.writeText) {
+							await navigator.clipboard.writeText(this.reportText);
+							new Notice("Diagnostics copied to clipboard.");
+						}
+					})
+			)
+			.addButton((btn) =>
+				btn.setButtonText("Close").onClick(() => this.close())
+			);
+	}
+
+	onClose() {
+		this.contentEl.empty();
+	}
+}
 
 export default class ArrowsPlugin extends Plugin {
 	settings: ArrowsPluginSettings;
 	extensions: Extension[];
 	userDefinedColorsDict: {[colorName: string]: string};
 	readingViewManager: ReadingViewArrowsManager;
+	connectionController: ConnectionController;
 	lastInsertedArrow: LastInsertedArrowInfo | null = null;
 
 	async onload() {
 		await this.loadSettings();
 		this.addSettingTab(new ArrowsSettingTab(this.app, this));
 
+		this.connectionController = new ConnectionController(
+			this.app,
+			() => this.settings,
+			(info) => {
+				this.lastInsertedArrow = info;
+			}
+		);
+
 		this.extensions = [
 			getArrowsConfigExtension(this.settings),
-			arrowsViewPlugin.extension
+			arrowsViewPlugin.extension,
+			...this.connectionController.getEditorExtensions()
 		];
 		this.registerEditorExtension(this.extensions);
 
@@ -48,18 +101,21 @@ export default class ArrowsPlugin extends Plugin {
 		this.registerEvent(
 			this.app.workspace.on("layout-change", () => {
 				this.readingViewManager.scheduleRefreshAll();
+				this.connectionController.handleWorkspaceChange("layout-change");
 			})
 		);
 
 		this.registerEvent(
 			this.app.workspace.on("active-leaf-change", () => {
 				this.readingViewManager.scheduleRefreshAll();
+				this.connectionController.handleWorkspaceChange("active-leaf-change");
 			})
 		);
 
 		this.registerEvent(
 			this.app.workspace.on("file-open", () => {
 				this.readingViewManager.handleFileOpen();
+				this.connectionController.handleWorkspaceChange("file-open");
 			})
 		);
 
@@ -137,6 +193,31 @@ export default class ArrowsPlugin extends Plugin {
 			}
 		});
 
+		this.addCommand({
+			id: "connect-mode-action",
+			name: "Connect selection (Connect Mode)",
+			editorCallback: (editor: Editor) => {
+				this.connectionController.handleConnectCommand(editor);
+			}
+		});
+
+		this.addCommand({
+			id: "cancel-connect-mode",
+			name: "Cancel Connect Mode",
+			callback: () => {
+				this.connectionController.cancel("command", true);
+			}
+		});
+
+		this.addCommand({
+			id: "show-connect-diagnostics",
+			name: "Show Connect Mode diagnostics",
+			callback: () => {
+				const snapshot = this.connectionController.getDiagnosticsSnapshot();
+				new ConnectDiagnosticsModal(this.app, formatConnectDiagnostics(snapshot)).open();
+			}
+		});
+
 		(window as any).__moreArrowsDebug = () => {
 			const livePreview: ArrowsDebugSnapshot[] = [];
 			iterateCM6(this.app.workspace, (view) => {
@@ -148,6 +229,8 @@ export default class ArrowsPlugin extends Plugin {
 			return {
 				readingView: this.readingViewManager.getDebugSnapshots(),
 				livePreview,
+				connection: this.connectionController?.getDebugSnapshot() ?? null,
+				connectionDiagnostics: this.connectionController?.getDiagnosticsSnapshot() ?? null,
 				settings: { ...this.settings }
 			};
 		};
@@ -155,6 +238,9 @@ export default class ArrowsPlugin extends Plugin {
 
 	onunload() {
 		delete (window as any).__moreArrowsDebug;
+		if (this.connectionController) {
+			this.connectionController.destroy();
+		}
 		if (this.readingViewManager) {
 			this.readingViewManager.destroyAll();
 		}
@@ -167,6 +253,9 @@ export default class ArrowsPlugin extends Plugin {
 
 	async saveSettings() {
 		await this.saveData(this.settings);
+		if (this.connectionController) {
+			this.connectionController.handleSettingsChanged();
+		}
 	}
 
 	reconfigureArrowsConfig() {
@@ -177,6 +266,9 @@ export default class ArrowsPlugin extends Plugin {
 		});
 		if (this.readingViewManager) {
 			this.readingViewManager.refreshAll();
+		}
+		if (this.connectionController) {
+			this.connectionController.handleSettingsChanged();
 		}
 	}
 

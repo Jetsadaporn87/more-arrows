@@ -183,6 +183,8 @@ export function buildReviewContext(root, phase, candidate) {
     scope:phase.scope, dependencyState:status(root,phases,phase,candidate).dependencies,
     automatedEvidence:current.checks.filter(c=>c.role==='tool').map(c=>({id:c.id,status:c.status,evidence:c.evidence})),
     checks:checks.map(c=>({id:c.id,criteria:c.criteria,entrypoints:mapped[c.id].map(describe)})),
+    ownerChecks:phase.checks.filter(c=>c.role==='owner').map(c=>({id:c.id,criteria:c.criteria})),
+    verificationBoundary:'Reviewer checks evaluate implementation correctness, coding standards, and automated evidence in this repository. Separate ownerChecks (such as runtime-parity) evaluate actual Obsidian desktop/mobile behavior and usability and are not prerequisites for independent code review; note live-app limits as remaining uncertainty rather than blocking code review when code and automated evidence satisfy the assigned reviewer criterion.',
     changedPaths:reviewChanged, changedOutsideEntrypoints:reviewChanged.filter(p=>!entrypoints.includes(p)),
     excludedGeneratedPaths:changed.filter(p=>generated.has(p)),
     navigation:'Read only named entrypoints and relevant changed paths first. Missing required artifacts are findings, not an invitation to scan the entire repository. For extra files, follow concrete dependencies or changed paths and explain why. No recursive full-repo reads, node_modules, vault notes, or unrelated projects. Use git diff '+base+' -- <specific-path> for tracked changes; read untracked files directly. Do not use a full unfiltered diff. Do not infer runtime outcomes. Review only assigned criteria; distinguish a missing artifact from a confirmed defect.'

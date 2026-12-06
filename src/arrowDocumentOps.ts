@@ -23,6 +23,65 @@ export interface TextChangeSpec {
 	insert: string;
 }
 
+export interface ExcludedMarkdownRange {
+	from: number;
+	to: number;
+}
+
+export interface ConnectTextRange {
+	from: number;
+	to: number;
+}
+
+export type ConnectValidationReason =
+	| "invalid-range"
+	| "empty-selection"
+	| "multiline-box"
+	| "contains-reserved-braces"
+	| "excluded-context"
+	| "overlaps-existing-token"
+	| "source-target-overlap"
+	| "invalid-id"
+	| "duplicate-id";
+
+export interface ConnectValidationResult {
+	ok: boolean;
+	reason?: ConnectValidationReason;
+	message?: string;
+}
+
+export interface ConnectArrowStyleOptions {
+	arrowType: string;
+	color: string;
+	boxColor?: string;
+	lineStyle?: ArrowLineStyle;
+	arrowhead?: "default" | "double";
+	labelOrientation?: LabelOrientation;
+	defaultLabelOrientation?: LabelOrientation;
+}
+
+export interface ConnectArrowParams {
+	source: ConnectTextRange;
+	target: ConnectTextRange;
+	style: ConnectArrowStyleOptions;
+	identifier?: string;
+	sourceExcluded?: boolean;
+	targetExcluded?: boolean;
+}
+
+export type BuildConnectArrowResult =
+	| {
+			ok: true;
+			arrowId: string;
+			isBox: boolean;
+			changes: TextChangeSpec[];
+	  }
+	| {
+			ok: false;
+			reason: ConnectValidationReason;
+			message: string;
+	  };
+
 export interface ArrowEditInitialState {
 	identifier: string;
 	color: string;
@@ -343,12 +402,23 @@ function isSetextHeadingUnderline(docText: string, pos: number, lineEnd: number)
  * block math `$$...$$`, and inline math `$...$`) with spaces while preserving exact
  * string length and line breaks so character offsets match `docText` 1:1.
  */
-function maskExcludedMarkdown(docText: string): string {
+function analyzeExcludedMarkdown(docText: string): {
+	masked: string;
+	excludedRanges: ExcludedMarkdownRange[];
+} {
 	const n = docText.length;
 	const chunks: string[] = [];
+	const excludedRanges: ExcludedMarkdownRange[] = [];
 	const containers: BlockContainer[] = [];
 	let inParagraph = false;
 	let i = 0;
+
+	const pushExcludedRange = (start: number, end: number) => {
+		if (end > start) {
+			excludedRanges.push({ from: start, to: end });
+		}
+		chunks.push(maskRangePreservingNewlines(docText, start, end));
+	};
 
 	while (i < n) {
 		const atLineStart = i === 0 || docText[i - 1] === "\n";
@@ -381,7 +451,7 @@ function maskExcludedMarkdown(docText: string): string {
 			// 1a. CommonMark §4.4 indented code block (4+ spaces relative to active container,
 			// cannot interrupt an active paragraph).
 			if (!inParagraph && relIndent >= 4) {
-				chunks.push(maskRangePreservingNewlines(docText, i, nextLineStart));
+				pushExcludedRange(i, nextLineStart);
 				i = nextLineStart;
 				continue;
 			}
@@ -457,7 +527,7 @@ function maskExcludedMarkdown(docText: string): string {
 						}
 
 						inParagraph = false;
-						chunks.push(maskRangePreservingNewlines(docText, i, blockEnd));
+						pushExcludedRange(i, blockEnd);
 						i = blockEnd;
 						continue;
 					}
@@ -519,7 +589,7 @@ function maskExcludedMarkdown(docText: string): string {
 			}
 
 			if (closeEnd !== -1) {
-				chunks.push(maskRangePreservingNewlines(docText, i, closeEnd));
+				pushExcludedRange(i, closeEnd);
 				i = closeEnd;
 			} else {
 				chunks.push(docText.slice(i, tickEnd));
@@ -545,7 +615,7 @@ function maskExcludedMarkdown(docText: string): string {
 			}
 
 			if (closeEnd !== -1) {
-				chunks.push(maskRangePreservingNewlines(docText, i, closeEnd));
+				pushExcludedRange(i, closeEnd);
 				let tail = closeEnd;
 				while (tail < n && (isSpaceOrTab(docText[tail]) || docText[tail] === "\r")) {
 					tail += 1;
@@ -583,7 +653,7 @@ function maskExcludedMarkdown(docText: string): string {
 			}
 
 			if (closeEnd !== -1) {
-				chunks.push(maskRangePreservingNewlines(docText, i, closeEnd));
+				pushExcludedRange(i, closeEnd);
 				i = closeEnd;
 			} else {
 				chunks.push("$");
@@ -596,7 +666,34 @@ function maskExcludedMarkdown(docText: string): string {
 		i++;
 	}
 
-	return chunks.join("");
+	return {
+		masked: chunks.join(""),
+		excludedRanges
+	};
+}
+
+function maskExcludedMarkdown(docText: string): string {
+	return analyzeExcludedMarkdown(docText).masked;
+}
+
+export function getExcludedMarkdownRanges(docText: string): ExcludedMarkdownRange[] {
+	return analyzeExcludedMarkdown(docText).excludedRanges;
+}
+
+export function isRangeInExcludedMarkdown(
+	docText: string,
+	from: number,
+	to: number,
+	excludedRanges?: ExcludedMarkdownRange[]
+): boolean {
+	if (from < 0 || to < from || to > docText.length) {
+		return false;
+	}
+	const ranges = excludedRanges ?? getExcludedMarkdownRanges(docText);
+	if (from === to) {
+		return ranges.some((r) => from > r.from && from < r.to);
+	}
+	return ranges.some((r) => from < r.to && to > r.from);
 }
 
 /**
@@ -944,4 +1041,235 @@ export function buildDeleteArrowChanges(
 	}
 
 	return merged.map(({ from, to }) => ({ from, to, insert: "" }));
+}
+
+function collectArrowIdSet(tokens: DocumentArrowToken[]): Set<string> {
+	const ids = new Set<string>();
+	for (const token of tokens) {
+		if (token.data.identifier) {
+			ids.add(token.data.identifier);
+		}
+	}
+	return ids;
+}
+
+function allocateNextArrowIdFromTokens(tokens: DocumentArrowToken[]): string {
+	const ids = collectArrowIdSet(tokens);
+	let n = 1;
+	while (ids.has(`a${n}`)) {
+		n++;
+	}
+	return `a${n}`;
+}
+
+export function allocateNextArrowId(docText: string): string {
+	return allocateNextArrowIdFromTokens(scanDocumentArrowTokens(docText));
+}
+
+export function validateConnectRange(
+	docText: string,
+	range: ConnectTextRange,
+	options: {
+		isBox: boolean;
+		extraExcluded?: boolean;
+		tokens?: DocumentArrowToken[];
+		excludedRanges?: ExcludedMarkdownRange[];
+	}
+): ConnectValidationResult {
+	const { from, to } = range;
+	if (
+		!Number.isInteger(from) ||
+		!Number.isInteger(to) ||
+		from < 0 ||
+		to < from ||
+		to > docText.length
+	) {
+		return {
+			ok: false,
+			reason: "invalid-range",
+			message: "Selection range is out of bounds."
+		};
+	}
+
+	const selected = docText.slice(from, to);
+	if (from === to || selected.trim().length === 0) {
+		return {
+			ok: false,
+			reason: "empty-selection",
+			message: "Select non-empty text before connecting."
+		};
+	}
+
+	if (options.isBox && (selected.includes("\n") || selected.includes("\r"))) {
+		return {
+			ok: false,
+			reason: "multiline-box",
+			message: "Box connections cannot span multiple lines. Choose a single-line span or non-box preset."
+		};
+	}
+
+	if (
+		Boolean(options.extraExcluded) ||
+		isRangeInExcludedMarkdown(docText, from, to, options.excludedRanges)
+	) {
+		return {
+			ok: false,
+			reason: "excluded-context",
+			message: "Cannot create arrows inside code blocks, inline code, or math."
+		};
+	}
+
+	const tokens = options.tokens ?? scanDocumentArrowTokens(docText);
+	for (const token of tokens) {
+		if (from < token.to && to > token.from) {
+			return {
+				ok: false,
+				reason: "overlaps-existing-token",
+				message: "Selection overlaps an existing arrow tag."
+			};
+		}
+	}
+
+	if (options.isBox && (selected.includes("{") || selected.includes("}"))) {
+		return {
+			ok: false,
+			reason: "contains-reserved-braces",
+			message: "Box selection cannot contain literal '{' or '}' characters."
+		};
+	}
+
+	return { ok: true };
+}
+
+export function buildConnectArrowChanges(
+	docText: string,
+	params: ConnectArrowParams
+): BuildConnectArrowResult {
+	const { source, target, style } = params;
+	const isBox = Boolean(style.arrowType && style.arrowType.toLowerCase().includes(BOX));
+	const { masked, excludedRanges } = analyzeExcludedMarkdown(docText);
+	const tokens = scanPlainTextArrowTokens(masked, docText);
+
+	const sourceValidation = validateConnectRange(docText, source, {
+		isBox,
+		extraExcluded: params.sourceExcluded,
+		tokens,
+		excludedRanges
+	});
+	if (!sourceValidation.ok) {
+		return {
+			ok: false,
+			reason: sourceValidation.reason ?? "invalid-range",
+			message: sourceValidation.message ?? "Invalid source selection."
+		};
+	}
+
+	const targetValidation = validateConnectRange(docText, target, {
+		isBox,
+		extraExcluded: params.targetExcluded,
+		tokens,
+		excludedRanges
+	});
+	if (!targetValidation.ok) {
+		return {
+			ok: false,
+			reason: targetValidation.reason ?? "invalid-range",
+			message: targetValidation.message ?? "Invalid target selection."
+		};
+	}
+
+	if (source.from < target.to && target.from < source.to) {
+		return {
+			ok: false,
+			reason: "source-target-overlap",
+			message: "Target selection overlaps the source selection."
+		};
+	}
+
+	let arrowId: string;
+	const existingIds = collectArrowIdSet(tokens);
+	if (params.identifier !== undefined) {
+		const trimmed = params.identifier.trim();
+		if (!trimmed || trimmed.includes("{") || trimmed.includes("}") || trimmed.includes("|")) {
+			return {
+				ok: false,
+				reason: "invalid-id",
+				message: "Arrow ID cannot be empty or contain '{', '}', or '|'."
+			};
+		}
+		if (existingIds.has(trimmed)) {
+			return {
+				ok: false,
+				reason: "duplicate-id",
+				message: `Arrow ID "${trimmed}" already exists in this note.`
+			};
+		}
+		arrowId = trimmed;
+	} else {
+		arrowId = allocateNextArrowIdFromTokens(tokens);
+	}
+
+	const startTag = serializeArrowStartTag(
+		{
+			identifier: arrowId,
+			color: style.color,
+			boxColor: isBox ? style.boxColor : undefined,
+			type: style.arrowType,
+			isBox,
+			lineStyle: style.lineStyle,
+			arrowArrowhead: style.arrowhead === "double" ? ARROW : undefined,
+			labelOrientation: style.labelOrientation
+		},
+		style.defaultLabelOrientation
+	);
+
+	const endTag = serializeArrowEndTag({
+		identifier: arrowId,
+		isBox
+	});
+
+	if (isBox) {
+		const closeTag = serializeArrowBoxClosingTag(arrowId);
+		const insertions: Array<{ pos: number; order: number; text: string }> = [
+			{ pos: source.from, order: 1, text: startTag },
+			{ pos: source.to, order: 0, text: closeTag },
+			{ pos: target.from, order: 1, text: endTag },
+			{ pos: target.to, order: 0, text: closeTag }
+		];
+
+		insertions.sort((a, b) => a.pos - b.pos || a.order - b.order);
+
+		const merged: TextChangeSpec[] = [];
+		for (const item of insertions) {
+			const prev = merged[merged.length - 1];
+			if (prev && prev.from === item.pos) {
+				prev.insert += item.text;
+			} else {
+				merged.push({
+					from: item.pos,
+					to: item.pos,
+					insert: item.text
+				});
+			}
+		}
+
+		return {
+			ok: true,
+			arrowId,
+			isBox: true,
+			changes: merged
+		};
+	}
+
+	const changes: TextChangeSpec[] = [
+		{ from: source.to, to: source.to, insert: ` ${startTag}` },
+		{ from: target.to, to: target.to, insert: ` ${endTag}` }
+	].sort((a, b) => a.from - b.from);
+
+	return {
+		ok: true,
+		arrowId,
+		isBox: false,
+		changes
+	};
 }

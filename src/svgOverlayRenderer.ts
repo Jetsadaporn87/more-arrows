@@ -1,6 +1,6 @@
 import * as constants from "./consts";
 import { LabelOrientation } from "./settings";
-import { Point } from "./svgPathGenerator";
+import { Point, Rect } from "./svgPathGenerator";
 import { ArrowLineStyle, MarkerKind } from "./utils";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -11,6 +11,20 @@ export interface SvgArrowEntry {
 	pathEl: SVGPathElement;
 	hitboxEl: SVGPathElement;
 	labelEl?: SVGGElement;
+	signature: string;
+}
+
+export interface BoxRenderSpec {
+	key: string;
+	arrowId: string;
+	rect: Rect;
+	color: string;
+	opacity: string;
+}
+
+interface SvgBoxEntry {
+	arrowId: string;
+	rectEl: SVGRectElement;
 	signature: string;
 }
 
@@ -53,10 +67,12 @@ export interface OverlayHorizontalBounds {
 export class SvgOverlayRenderer {
 	private svg: SVGSVGElement;
 	private defs: SVGDefsElement;
+	private boxesLayer: SVGGElement;
 	private pathsLayer: SVGGElement;
 	private hitboxesLayer: SVGGElement;
 	private labelsLayer: SVGGElement;
 	private arrows: Map<string, SvgArrowEntry>;
+	private boxes: Map<string, SvgBoxEntry>;
 	private markerCache: Map<string, string>;
 	private instanceId: number;
 	private markerCounter: number;
@@ -134,11 +150,15 @@ export class SvgOverlayRenderer {
 	constructor(svg: SVGSVGElement) {
 		this.svg = svg;
 		this.arrows = new Map();
+		this.boxes = new Map();
 		this.markerCache = new Map();
 		this.instanceId = nextSvgInstanceId++;
 		this.markerCounter = 0;
 
 		this.defs = document.createElementNS(SVG_NS, "defs");
+		this.boxesLayer = document.createElementNS(SVG_NS, "g");
+		this.boxesLayer.classList.add("more-arrows-boxes-layer");
+
 		this.pathsLayer = document.createElementNS(SVG_NS, "g");
 		this.pathsLayer.classList.add("more-arrows-layer");
 
@@ -149,6 +169,7 @@ export class SvgOverlayRenderer {
 		this.labelsLayer.classList.add("more-arrows-labels-layer");
 
 		svg.appendChild(this.defs);
+		svg.appendChild(this.boxesLayer);
 		svg.appendChild(this.pathsLayer);
 		svg.appendChild(this.hitboxesLayer);
 		svg.appendChild(this.labelsLayer);
@@ -401,6 +422,49 @@ export class SvgOverlayRenderer {
 		}
 	}
 
+	syncBoxes(specs: BoxRenderSpec[]) {
+		const oldBoxes = this.boxes;
+		const newBoxes = new Map<string, SvgBoxEntry>();
+
+		for (const spec of specs) {
+			const x = spec.rect.left.toFixed(2);
+			const y = spec.rect.top.toFixed(2);
+			const width = Math.max(0, spec.rect.width).toFixed(2);
+			const height = Math.max(0, spec.rect.height).toFixed(2);
+			const signature = [spec.arrowId, x, y, width, height, spec.color, spec.opacity].join("|");
+
+			const existing = oldBoxes.get(spec.key);
+			if (existing) {
+				oldBoxes.delete(spec.key);
+				if (existing.signature !== signature) {
+					existing.arrowId = spec.arrowId;
+					this.applyBoxAttributes(existing.rectEl, spec.arrowId, x, y, width, height, spec.color, spec.opacity);
+					existing.signature = signature;
+				}
+				newBoxes.set(spec.key, existing);
+			} else {
+				const rectEl = document.createElementNS(SVG_NS, "rect");
+				rectEl.classList.add("more-arrows-box");
+				this.applyBoxAttributes(rectEl, spec.arrowId, x, y, width, height, spec.color, spec.opacity);
+				this.boxesLayer.appendChild(rectEl);
+				newBoxes.set(spec.key, {
+					arrowId: spec.arrowId,
+					rectEl,
+					signature
+				});
+			}
+		}
+
+		for (const leftover of oldBoxes.values()) {
+			leftover.rectEl.remove();
+		}
+		this.boxes = newBoxes;
+
+		if (this.focusedArrowId !== null && this.hasRenderedArrow(this.focusedArrowId)) {
+			this.applyFocusClasses();
+		}
+	}
+
 	removeAllArrows(arrows?: Map<string, SvgArrowEntry>) {
 		const target = arrows ?? this.arrows;
 		target.forEach((entry, key) => {
@@ -413,12 +477,42 @@ export class SvgOverlayRenderer {
 		});
 
 		if (!arrows) {
+			this.removeAllBoxes();
 			this.defs.replaceChildren();
 			this.markerCache.clear();
 			if (this.focusedArrowId !== null) {
 				this.setFocusedArrow(null);
 			}
 		}
+	}
+
+	removeAllBoxes() {
+		this.boxes.forEach((entry) => {
+			entry.rectEl.remove();
+		});
+		this.boxes.clear();
+	}
+
+	private applyBoxAttributes(
+		rectEl: SVGRectElement,
+		arrowId: string,
+		x: string,
+		y: string,
+		width: string,
+		height: string,
+		color: string,
+		opacity: string
+	) {
+		rectEl.setAttribute("data-arrow-id", arrowId);
+		rectEl.setAttribute("x", x);
+		rectEl.setAttribute("y", y);
+		rectEl.setAttribute("width", width);
+		rectEl.setAttribute("height", height);
+		rectEl.setAttribute("rx", "4");
+		rectEl.setAttribute("ry", "4");
+		rectEl.setAttribute("fill", "none");
+		rectEl.setAttribute("stroke", color);
+		rectEl.style.opacity = opacity;
 	}
 
 	private applyPathAttributes(

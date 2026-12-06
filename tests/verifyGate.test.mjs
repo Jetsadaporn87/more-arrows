@@ -165,6 +165,8 @@ test('review context routes by criterion and identifies missing and changed path
   assert.deepEqual(context.checks[0].entrypoints,[{path:'source.txt',exists:true,changed:true},{path:'missing.md',exists:false,changed:false}]);
   assert.ok(context.changedOutsideEntrypoints.includes('new-source.txt'));
   assert.equal(context.automatedEvidence[0].status,'pending');
+  assert.deepEqual(context.ownerChecks,[{id:'device',criteria:'Check device'}]);
+  assert.equal(typeof context.verificationBoundary,'string');
 });
 
 test('review runtime uses configured platform binary with a portable PATH fallback',t=>{
