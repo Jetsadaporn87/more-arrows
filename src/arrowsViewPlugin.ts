@@ -1,18 +1,59 @@
-import { EditorState, StateEffect } from "@codemirror/state";
+import { EditorState, StateEffect, Text } from "@codemirror/state";
 import { EditorView, ViewUpdate, Decoration, DecorationSet, ViewPlugin, WidgetType } from "@codemirror/view";
 import { ArrowsManager } from "./arrowsManager";
 import { ArrowIdentifierData, ArrowIdentifierPosData, ArrowIdentifierCollection, arrowIdentifierCollectionIsResolved, rangeWithinExcludedContext, colorToEffectiveColor } from './utils';
 import * as constants from "./consts";
-import { scanDocumentArrowTokens } from "./arrowDocumentOps";
+import {
+    DocumentAnalysisSnapshot,
+    DocumentArrowToken,
+    MarkdownBlockInfo,
+    ResolvedConnectionGroup,
+    analyzeDocumentSnapshot,
+    pairBoxTokensWithinBlocks
+} from "./arrowDocumentOps";
 import { getArrowConfigFromView } from "./arrowsConfig";
 
 export const refreshAllArrows = StateEffect.define();
 
+export interface CachedLivePreviewScan {
+    tokens: DocumentArrowToken[];
+    blockInfo: MarkdownBlockInfo;
+    snapshot: DocumentAnalysisSnapshot;
+    scanMs: number;
+}
+
+const GLOBAL_SCAN_CACHE_KEY = "__maLivePreviewScanCache";
+const livePreviewScanCache: WeakMap<Text, CachedLivePreviewScan> =
+    ((globalThis as unknown as Record<string, WeakMap<Text, CachedLivePreviewScan>>)[GLOBAL_SCAN_CACHE_KEY]) ??
+    ((globalThis as unknown as Record<string, WeakMap<Text, CachedLivePreviewScan>>)[GLOBAL_SCAN_CACHE_KEY] = new WeakMap<Text, CachedLivePreviewScan>());
+
+export function getCachedLivePreviewScan(state: EditorState): CachedLivePreviewScan | null {
+    return livePreviewScanCache.get(state.doc) ?? null;
+}
+
+export function getOrComputeLivePreviewScan(state: EditorState): CachedLivePreviewScan {
+    let cached = livePreviewScanCache.get(state.doc);
+    if (!cached) {
+        const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+        const snapshot = analyzeDocumentSnapshot(state.doc.toString());
+        const endedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+        cached = {
+            tokens: snapshot.tokens,
+            blockInfo: snapshot.blockInfo,
+            snapshot,
+            scanMs: Math.max(0, endedAt - startedAt)
+        };
+        livePreviewScanCache.set(state.doc, cached);
+    }
+    return cached;
+}
+
 export function scanLivePreviewArrowPosData(state: EditorState): ArrowIdentifierPosData[] {
-    const tokens = scanDocumentArrowTokens(state.doc.toString());
+    const cached = getOrComputeLivePreviewScan(state);
+
     const arrowIdentifierPosData: ArrowIdentifierPosData[] = [];
 
-    for (const token of tokens) {
+    for (const token of cached.tokens) {
         if (rangeWithinExcludedContext(token.from, token.to, state)) {
             continue;
         }
@@ -37,9 +78,54 @@ export interface PairedBoxDecoration {
  * in document order so backward and adjacent box arrows never produce inverted spans.
  */
 export function pairBoxDecorationsInDocumentOrder(
-    collection: ArrowIdentifierCollection
+    collection: ArrowIdentifierCollection,
+    docText?: string,
+    blockInfo?: MarkdownBlockInfo
 ): PairedBoxDecoration[] {
     if (collection.boxClosings.length === 0) return [];
+
+    if (docText !== undefined) {
+        const posByDocToken = new Map<DocumentArrowToken, { posData: ArrowIdentifierPosData; isStart: boolean }>();
+        const tokens: DocumentArrowToken[] = [];
+        const makeDocToken = (posData: ArrowIdentifierPosData, isStart: boolean) => {
+            const tok: DocumentArrowToken = {
+                from: posData.from,
+                to: posData.to,
+                raw: docText.slice(posData.from, posData.to),
+                data: posData.arrowData
+            };
+            posByDocToken.set(tok, { posData, isStart });
+            tokens.push(tok);
+        };
+
+        if (collection.start && collection.start.arrowData.isBox) {
+            makeDocToken(collection.start, true);
+        }
+        for (const end of collection.ends) {
+            if (end.arrowData.isBox) {
+                makeDocToken(end, false);
+            }
+        }
+        for (const close of collection.boxClosings) {
+            makeDocToken(close, false);
+        }
+
+        tokens.sort((a, b) => a.from - b.from);
+        const pairing = pairBoxTokensWithinBlocks(tokens, docText, blockInfo);
+        const pairs: PairedBoxDecoration[] = [];
+        for (const [openTok, closeTok] of pairing.pairs.entries()) {
+            const openEntry = posByDocToken.get(openTok);
+            const closeEntry = posByDocToken.get(closeTok);
+            if (!openEntry || !closeEntry) continue;
+            pairs.push({
+                open: openEntry.posData,
+                close: closeEntry.posData,
+                isStart: openEntry.isStart
+            });
+        }
+        pairs.sort((a, b) => a.open.from - b.open.from);
+        return pairs;
+    }
 
     const events: Array<{
         kind: "open" | "close";
@@ -248,6 +334,16 @@ export class ArrowsViewPlugin {
 
     arrowIdentifierCollectionsToDecos(arrowIdentifierCollections: ArrowIdentifierCollection[], view: EditorView): DecorationSet {
         const decos = [];
+        const docText = view.state.doc.toString();
+        const cachedScan = getCachedLivePreviewScan(view.state);
+        const blockInfo = cachedScan?.blockInfo;
+        let snapshotGroupById: Map<string, ResolvedConnectionGroup> | null = null;
+        if (cachedScan?.snapshot?.diagnosticsReport) {
+            snapshotGroupById = new Map();
+            for (const g of cachedScan.snapshot.diagnosticsReport.groups) {
+                snapshotGroupById.set(g.arrowId, g);
+            }
+        }
 
         for (const arrowIdentifierCollection of arrowIdentifierCollections) {
             const isResolved = arrowIdentifierCollectionIsResolved(arrowIdentifierCollection);
@@ -270,9 +366,50 @@ export class ArrowsViewPlugin {
                 const startBoxColor = start.arrowData.boxColor;
                 if (startBoxColor) boxColor = startBoxColor;
                 
-                // Handle box decorations - associate box closings with box identifiers in document order
+                // Handle box decorations - reuse precomputed snapshot pairing inside WorkBudget when available
                 if (arrowIdentifierCollection.boxClosings.length > 0) {
-                    const pairedBoxes = pairBoxDecorationsInDocumentOrder(arrowIdentifierCollection);
+                    const snapGroup = snapshotGroupById?.get(arrowIdentifierCollection.identifier);
+                    let pairedBoxes: PairedBoxDecoration[];
+                    if (snapGroup) {
+                        const posByFrom = new Map<number, ArrowIdentifierPosData>();
+                        if (arrowIdentifierCollection.start) {
+                            posByFrom.set(arrowIdentifierCollection.start.from, arrowIdentifierCollection.start);
+                        }
+                        for (const end of arrowIdentifierCollection.ends) {
+                            posByFrom.set(end.from, end);
+                        }
+                        for (const close of arrowIdentifierCollection.boxClosings) {
+                            posByFrom.set(close.from, close);
+                        }
+                        pairedBoxes = [];
+                        if (snapGroup.start && snapGroup.startClose) {
+                            const openPos = posByFrom.get(snapGroup.start.from);
+                            const closePos = posByFrom.get(snapGroup.startClose.from);
+                            if (openPos && closePos && openPos.arrowData.isBox) {
+                                pairedBoxes.push({ open: openPos, close: closePos, isStart: true });
+                            }
+                        }
+                        for (const branch of snapGroup.ends) {
+                            if (!branch.close) continue;
+                            const openPos = posByFrom.get(branch.open.from);
+                            const closePos = posByFrom.get(branch.close.from);
+                            if (openPos && closePos && openPos.arrowData.isBox) {
+                                pairedBoxes.push({ open: openPos, close: closePos, isStart: false });
+                            }
+                        }
+                        if (pairedBoxes.length > 1) {
+                            pairedBoxes.sort((a, b) => a.open.from - b.open.from);
+                        }
+                    } else if (snapshotGroupById !== null) {
+                        // Authoritative cached snapshot had no valid group (e.g. suppressed/incomplete) -> never fall back to unbudgeted re-pairing
+                        pairedBoxes = [];
+                    } else {
+                        pairedBoxes = pairBoxDecorationsInDocumentOrder(
+                            arrowIdentifierCollection,
+                            docText,
+                            blockInfo
+                        );
+                    }
                     for (const pair of pairedBoxes) {
                         const effectiveBoxColor = pair.isStart
                             ? (boxColor
@@ -334,6 +471,12 @@ export class ArrowsViewPlugin {
                 }
 
                 let deco;
+                const role: "start" | "end" =
+                    arrowIdentifier === arrowIdentifierCollection.start ? "start" : "end";
+                const endBranchOrdinal =
+                    role === "end" ? arrowIdentifierCollection.ends.indexOf(arrowIdentifier) : -1;
+                const branchAttr = role === "start" ? "start" : String(Math.max(0, endBranchOrdinal));
+
                 if (isResolved && !shouldUnravel) {
                     const nextArrowIdentifier = allArrowIdentifiers[(index+1) % allArrowIdentifiers.length];
                     const scrollTo = nextArrowIdentifier?.from;
@@ -341,7 +484,7 @@ export class ArrowsViewPlugin {
                     // If this identifier has isBox, use an invisible circle that can still be a target for arrows
                     if (arrowIdentifier.arrowData.isBox) {
                         deco = Decoration.replace({
-                            widget: new InvisibleCircle(arrowIdentifier.arrowData, arrowIdentifier.from),
+                            widget: new InvisibleCircle(arrowIdentifier.arrowData, arrowIdentifier.from, role, branchAttr),
                             inclusive: false,
                             block: false,
                             arrowIdentifierPosData: arrowIdentifier,
@@ -350,11 +493,13 @@ export class ArrowsViewPlugin {
                     }
                     else {
                         deco = Decoration.replace({
-                            widget: new PrettifiedCircle(color, arrowIdentifier.arrowData, arrowIdentifier.from),
+                            widget: new PrettifiedCircle(color, arrowIdentifier.arrowData, arrowIdentifier.from, role, branchAttr),
                             inclusive: false,
                             block: false,
                             arrowIdentifierPosData: arrowIdentifier,
-                            scrollTo: scrollTo
+                            scrollTo: scrollTo,
+                            arrowRole: role,
+                            branchOrdinal: role === "end" ? Math.max(0, endBranchOrdinal) : null
                         }).range(arrowIdentifier.from, arrowIdentifier.to);
                     }
                 }
@@ -364,7 +509,9 @@ export class ArrowsViewPlugin {
                         class: constants.ARROW_IDENTIFIER_CLASS,
                         attributes: {
                             "data-arrow-pos": String(arrowIdentifier.from),
-                            "data-arrow-id": arrowIdentifier.arrowData.identifier
+                            "data-arrow-id": arrowIdentifier.arrowData.identifier,
+                            "data-arrow-role": role,
+                            "data-arrow-branch": branchAttr
                         },
                         arrowIdentifierPosData: arrowIdentifier
                     }).range(arrowIdentifier.from, arrowIdentifier.to);
@@ -384,15 +531,13 @@ export const arrowsViewPlugin = ViewPlugin.fromClass(
     {
         decorations: v => v.decorations,
         eventHandlers: {
-            // When a prettified arrow identifier is clicked, scroll the editor to the next arrow identifier
+            // D01: Single click/tap on ● selects the connection; Alt+Click on desktop navigates immediately.
             mousedown: function (this, event, view) {
                 const target = event.target;
                 if (!(target instanceof HTMLElement)) return;
                 if (!target.hasClass(constants.ARROW_IDENTIFIER_PRETTIFIED_CIRCLE_CLASS)) return;
 
-                // Go through all decorations, searching for the decoration corresponding to
-                // this element
-                const decos:DecorationSet = this.decorations;
+                const decos: DecorationSet = this.decorations;
                 const rangeCursor = decos.iter();
                 const pos = view.posAtDOM(target);
 
@@ -404,13 +549,48 @@ export const arrowsViewPlugin = ViewPlugin.fromClass(
                 const deco = rangeCursor.value;
                 if (deco == null) return;
 
-                // Fetch the scrollTo attribute from the decoration and scroll to that position
-                const scrollTo = deco.spec.scrollTo;
-                view.dispatch({
-                    effects: EditorView.scrollIntoView(scrollTo, {y: "center"})
-                });
+                if (event.altKey) {
+                    const scrollTo = deco.spec.scrollTo;
+                    if (typeof scrollTo === "number") {
+                        view.dispatch({
+                            effects: EditorView.scrollIntoView(scrollTo, { y: "center" })
+                        });
+                    }
+                    event.preventDefault();
+                    return;
+                }
 
-                event.preventDefault();
+                // D-M2 (B): Plain dot clicks/taps only select in Connection Browse mode;
+                // never hijack editing or cursor placement in Normal Mode.
+                if (!view.dom.closest(".more-arrows-connection-mode")) {
+                    return;
+                }
+
+                const arrowId = target.getAttribute("data-arrow-id");
+                const roleAttr = target.getAttribute("data-arrow-role");
+                const branchAttr = target.getAttribute("data-arrow-branch");
+                const parsedBranch =
+                    roleAttr === "end" && branchAttr !== null && branchAttr !== "start"
+                        ? Number(branchAttr)
+                        : null;
+
+                if (arrowId) {
+                    view.dom.dispatchEvent(
+                        new CustomEvent("more-arrows-dot-select", {
+                            bubbles: true,
+                            detail: {
+                                arrowId,
+                                role: roleAttr === "start" ? "start" : "end",
+                                branchOrdinal: Number.isFinite(parsedBranch) ? parsedBranch : null,
+                                clientX: event.clientX,
+                                clientY: event.clientY,
+                                pos
+                            }
+                        })
+                    );
+                    event.preventDefault();
+                    event.stopPropagation();
+                }
             }
         }
     }
@@ -421,19 +601,31 @@ class PrettifiedCircle extends WidgetType {
     private readonly color: string;
     private readonly arrowIdentifierData: ArrowIdentifierData;
     private readonly pos: number;
+    private readonly role: "start" | "end";
+    private readonly branchAttr: string;
 
-    constructor(color: string, arrowIdentifierData: ArrowIdentifierData, pos: number) {
+    constructor(
+        color: string,
+        arrowIdentifierData: ArrowIdentifierData,
+        pos: number,
+        role: "start" | "end" = "end",
+        branchAttr: string = "0"
+    ) {
         super();
 
         this.color = color;
         this.arrowIdentifierData = arrowIdentifierData;
         this.pos = pos;
+        this.role = role;
+        this.branchAttr = branchAttr;
     }
 
     eq(other: PrettifiedCircle) {
         return (
             other.color === this.color &&
             other.pos === this.pos &&
+            other.role === this.role &&
+            other.branchAttr === this.branchAttr &&
             other.arrowIdentifierData.identifier === this.arrowIdentifierData.identifier
         );
     }
@@ -444,6 +636,8 @@ class PrettifiedCircle extends WidgetType {
         span.className = constants.ARROW_IDENTIFIER_PRETTIFIED_CIRCLE_CLASS;
         span.setAttribute("data-arrow-pos", String(this.pos));
         span.setAttribute("data-arrow-id", this.arrowIdentifierData.identifier);
+        span.setAttribute("data-arrow-role", this.role);
+        span.setAttribute("data-arrow-branch", this.branchAttr);
 
         span.textContent = "●" // •
         return span;
@@ -477,16 +671,27 @@ class EmptyWidget extends WidgetType {
 class InvisibleCircle extends WidgetType {
     private readonly arrowIdentifierData: ArrowIdentifierData;
     private readonly pos: number;
+    private readonly role: "start" | "end";
+    private readonly branchAttr: string;
 
-    constructor(arrowIdentifierData: ArrowIdentifierData, pos: number) {
+    constructor(
+        arrowIdentifierData: ArrowIdentifierData,
+        pos: number,
+        role: "start" | "end" = "end",
+        branchAttr: string = "0"
+    ) {
         super();
         this.arrowIdentifierData = arrowIdentifierData;
         this.pos = pos;
+        this.role = role;
+        this.branchAttr = branchAttr;
     }
 
     eq(other: InvisibleCircle) {
         return (
             other.pos === this.pos &&
+            other.role === this.role &&
+            other.branchAttr === this.branchAttr &&
             other.arrowIdentifierData.identifier === this.arrowIdentifierData.identifier
         );
     }
@@ -496,6 +701,8 @@ class InvisibleCircle extends WidgetType {
         span.className = constants.ARROW_IDENTIFIER_PRETTIFIED_CIRCLE_CLASS;
         span.setAttribute("data-arrow-pos", String(this.pos));
         span.setAttribute("data-arrow-id", this.arrowIdentifierData.identifier);
+        span.setAttribute("data-arrow-role", this.role);
+        span.setAttribute("data-arrow-branch", this.branchAttr);
         span.style.opacity = "0";
         span.style.width = "0";
         span.style.height = "0";

@@ -34,9 +34,9 @@
 
 ### 2.2 คำสั่ง Quick Insert (เหมาะสำหรับ MacBook & iPhone Mobile Toolbar)
 เรียกได้จาก **Command Palette** (`Cmd + P`) หรือปักหมุดไว้บน **Mobile Toolbar** ของ Obsidian iPhone (**Settings → Mobile → Manage toolbar options**):
-1. **MoreArrows: Insert arrow (Quick Insert)** — เปิดหน้าต่างเลือกชนิดเส้น, สี (ปุ่มวงกลมแตะง่าย), ป้ายกำกับ และรัน ID (`a1`, `a2`...) ให้อัตโนมัติ (ถ้าคลุมข้อความไว้จะตั้งเป็นโหมด `box` ให้ทันที)
-2. **MoreArrows: Insert matching arrow end** — แตะครั้งเดียวเพื่อวางแท็กปลายทาง `{id}` (หรือครอบ `{id|box}...{/id}`) ให้ตรงกับต้นทางล่าสุดในโน้ตโดยไม่ต้องเปิดหน้าต่าง
-3. **MoreArrows: Wrap selection as arrow box** — เปิด Quick Insert ในโหมดสร้างกล่องทันที
+1. **MoreArrows Studio: Insert arrow (Quick Insert)** — เปิดหน้าต่างเลือกชนิดเส้น, สี (ปุ่มวงกลมแตะง่าย), ป้ายกำกับ และรัน ID (`a1`, `a2`...) ให้อัตโนมัติ (ถ้าคลุมข้อความไว้จะตั้งเป็นโหมด `box` ให้ทันที)
+2. **MoreArrows Studio: Insert matching arrow end** — แตะครั้งเดียวเพื่อวางแท็กปลายทาง `{id}` (หรือครอบ `{id|box}...{/id}`) ให้ตรงกับต้นทางล่าสุดในโน้ตโดยไม่ต้องเปิดหน้าต่าง
+3. **MoreArrows Studio: Wrap selection as arrow box** — เปิด Quick Insert ในโหมดสร้างกล่องทันที
 
 ### 2.3 รองรับ Reading View
 สลับระหว่าง **Live Preview** และ **Reading View** ได้ทั้งบน MacBook และ iPhone โดยลูกศร, กล่อง `box`, ป้ายกำกับ `label` และฟีเจอร์แตะจุด `●` เพื่อเลื่อนไปหาอีกปลายหนึ่งทำงานเหมือนกันทั้งสองโหมด
@@ -69,9 +69,9 @@ npm run dev    # Watch mode (Build อัตโนมัติเมื่อแ
 ## 4. ขั้นตอนอัปเดตบน MacBook และ iPhone ผ่าน iCloud Drive
 
 1. หลังรัน `npm run deploy` ไฟล์ `main.js`, `manifest.json`, `styles.css` จะถูกคัดลอกไปที่:
-   `~/Library/Mobile Documents/iCloud~md~obsidian/Documents/Engineering Work library/.obsidian/plugins/more-arrows/`
-2. **บน MacBook**: ไปที่ **Settings → Community plugins** → ปิด–เปิดสวิตช์ **MoreArrows** ใหม่ (หรือ `Reload app without saving`)
-3. **บน iPhone**: รอ iCloud Drive ซิงก์ไฟล์เสร็จ → ปิด–เปิดสวิตช์ **MoreArrows** ใหม่ → ทดสอบทั้ง **Live Preview** และ **Reading View** บนโน้ต `MoreArrows-Baseline-Test.md`
+   `~/Library/Mobile Documents/iCloud~md~obsidian/Documents/Engineering Work library/.obsidian/plugins/more-arrows-studio/`
+2. **บน MacBook**: ไปที่ **Settings → Community plugins** → ปิด–เปิดสวิตช์ **MoreArrows Studio** ใหม่ (หรือ `Reload app without saving`)
+3. **บน iPhone**: รอ iCloud Drive ซิงก์ไฟล์เสร็จ → ปิด–เปิดสวิตช์ **MoreArrows Studio** ใหม่ → ทดสอบทั้ง **Live Preview** และ **Reading View** บนโน้ต `MoreArrows-Baseline-Test.md`
 
 ---
 

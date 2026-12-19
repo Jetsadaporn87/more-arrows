@@ -117,15 +117,38 @@ body.is-mobile .more-arrows-segmented-btn {
     width: 20em;
 }
 
-/* Phase 3A: Hover / Tap-to-Focus */
+/* Phase 3A & Explicit Connection Mode: Scoped Hover / Tap-to-Focus */
 .more-arrows-svg .more-arrows-hitbox {
-    pointer-events: stroke;
-    cursor: pointer;
+    pointer-events: none;
+    cursor: default;
 }
 
 .more-arrows-svg .more-arrows-label {
+    pointer-events: none;
+    cursor: default;
+}
+
+.more-arrows-connection-mode .more-arrows-svg .more-arrows-hitbox {
+    pointer-events: stroke;
+    cursor: pointer;
+    stroke-width: 20px;
+}
+
+body.is-mobile .more-arrows-connection-mode .more-arrows-svg .more-arrows-hitbox {
+    stroke-width: 26px;
+}
+
+.more-arrows-connection-mode .more-arrows-svg .more-arrows-label {
     pointer-events: all;
     cursor: pointer;
+}
+
+.more-arrows-connection-mode .more-arrows-svg:not(.has-active-focus) .more-arrows-path {
+    stroke-width: 2.5px;
+}
+
+.more-arrows-connection-mode .more-arrows-svg:not(.has-active-focus) .more-arrows-box {
+    stroke-width: 2.2px;
 }
 
 .more-arrows-path,
@@ -236,7 +259,8 @@ body.is-mobile .more-arrows-preset-chip {
 }
 
 /* Phase 1: Connect Mode Source Highlight & Contextual Toolbar */
-.markdown-source-view.mod-cm6 {
+.markdown-source-view.mod-cm6,
+.markdown-reading-view {
     position: relative;
 }
 
@@ -250,7 +274,8 @@ body.is-mobile .more-arrows-preset-chip {
 .more-arrows-connect-dock.is-hidden,
 .more-arrows-connect-presets.is-hidden,
 .more-arrows-connect-fallback.is-hidden,
-.more-arrows-connect-route-hint.is-hidden {
+.more-arrows-connect-route-hint.is-hidden,
+.more-arrows-connect-actions.is-hidden {
     display: none !important;
 }
 
@@ -443,4 +468,170 @@ body.is-mobile .more-arrows-connect-presets .more-arrows-preset-chip {
     border-radius: 8px;
     background: var(--background-secondary);
     border: 1px solid var(--background-modifier-border);
+}
+
+/* Phase 2: Selection Dock, Reconnect Mode, Diagnostics & Connection Manager Modal */
+.more-arrows-svg .more-arrows-path.more-arrows-reconnect-origin {
+    stroke-dasharray: 6 4;
+    opacity: 0.72 !important;
+}
+
+.more-arrows-selected-actions.is-hidden,
+.more-arrows-selected-btn.is-hidden,
+.more-arrows-manager-panel.is-hidden,
+.more-arrows-repair-confirm.is-hidden,
+.more-arrows-status-bar.is-hidden {
+    display: none !important;
+}
+
+.more-arrows-selected-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    pointer-events: none;
+}
+
+.more-arrows-selected-btn {
+    min-height: 30px;
+    padding: 4px 10px;
+    border-radius: 8px;
+    font-size: var(--font-ui-small);
+    font-weight: 600;
+    cursor: pointer;
+    pointer-events: auto;
+}
+
+body.is-mobile .more-arrows-selected-btn {
+    min-height: 36px;
+    padding: 6px 12px;
+}
+
+.more-arrows-status-bar {
+    color: var(--text-warning);
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.more-arrows-mode-toggle.is-active {
+    color: var(--interactive-accent);
+    background: color-mix(in srgb, var(--interactive-accent) 14%, transparent);
+    border-radius: 6px;
+}
+
+.more-arrows-mode-toggle.more-arrows-mode-release-pending {
+    color: var(--text-warning);
+}
+
+.more-arrows-header-action.is-warning {
+    color: var(--text-warning);
+}
+
+.more-arrows-manager-tabs {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 12px;
+    border-bottom: 1px solid var(--background-modifier-border);
+    padding-bottom: 8px;
+}
+
+.more-arrows-manager-tab {
+    min-height: 32px;
+    padding: 4px 12px;
+    border-radius: 8px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.more-arrows-manager-tab.is-active {
+    background: var(--interactive-accent);
+    color: var(--text-on-accent);
+}
+
+.more-arrows-manager-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-height: 55vh;
+    overflow-y: auto;
+}
+
+.more-arrows-manager-empty {
+    color: var(--text-muted);
+    font-size: var(--font-ui-small);
+    padding: 12px 0;
+}
+
+.more-arrows-diag-card {
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--background-modifier-border);
+    background: var(--background-secondary);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.more-arrows-diag-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.more-arrows-diag-badge {
+    font-size: var(--font-ui-smaller);
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 999px;
+    text-transform: uppercase;
+}
+
+.more-arrows-diag-badge.is-error {
+    background: color-mix(in srgb, var(--text-error) 20%, transparent);
+    color: var(--text-error);
+}
+
+.more-arrows-diag-badge.is-warning {
+    background: color-mix(in srgb, var(--text-warning) 20%, transparent);
+    color: var(--text-warning);
+}
+
+.more-arrows-diag-title {
+    font-weight: 600;
+    font-size: var(--font-ui-small);
+}
+
+.more-arrows-diag-message {
+    font-size: var(--font-ui-small);
+    color: var(--text-muted);
+}
+
+.more-arrows-diag-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-top: 2px;
+}
+
+.more-arrows-diag-ro-hint {
+    font-size: var(--font-ui-smaller);
+    color: var(--text-muted);
+}
+
+.more-arrows-repair-confirm {
+    padding: 10px 12px;
+    margin-bottom: 10px;
+    border-radius: 8px;
+    border: 1px solid var(--text-warning);
+    background: color-mix(in srgb, var(--text-warning) 12%, transparent);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.more-arrows-repair-confirm-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
 }

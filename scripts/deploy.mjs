@@ -18,7 +18,8 @@ const defaultVault = path.join(
 const vaultPath = process.env.OBSIDIAN_VAULT || defaultVault;
 const manifestPath = path.join(projectRoot, "manifest.json");
 const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-const pluginId = manifest.id || "more-arrows";
+const pluginId = manifest.id;
+if (pluginId !== "more-arrows-studio") throw new Error("Refusing deploy: unexpected plugin ID");
 const targetDir = path.join(vaultPath, ".obsidian", "plugins", pluginId);
 
 if (!fs.existsSync(vaultPath)) {

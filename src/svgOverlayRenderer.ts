@@ -40,9 +40,24 @@ export interface LabelLayoutHint {
 	orientation?: LabelOrientation;
 }
 
+export interface OverlayHitCandidate {
+	arrowId: string;
+	branchIndex: number | null;
+}
+
+export interface OverlaySelectionHandlers {
+	onSelectionMatches?: (
+		matches: OverlayHitCandidate[],
+		clientX: number,
+		clientY: number
+	) => void;
+	onClearSelection?: () => void;
+}
+
 export interface ArrowRenderSpec {
 	key: string;
 	arrowId: string;
+	branchIndex?: number;
 	pathD: string;
 	color: string;
 	opacity: string;
@@ -81,9 +96,34 @@ export class SvgOverlayRenderer {
 	private svgHasSeparateListeners = false;
 	private focusedArrowId: string | null = null;
 	private pinnedArrowId: string | null = null;
+	private selectionHandlers: OverlaySelectionHandlers | null = null;
+	private interactiveGate: (() => boolean) | null = null;
+	private reconnectOrigin: { arrowId: string; branchIndex: number | null } | null = null;
+	private touchGesture: {
+		identifier: number;
+		startX: number;
+		startY: number;
+		startedAt: number;
+		moved: boolean;
+	} | null = null;
+	private lastTouchHandledAt = 0;
+
+	private isInteractionAllowed(): boolean {
+		if (this.interactiveGate) {
+			return Boolean(this.interactiveGate());
+		}
+		const rootContainer =
+			typeof this.interactionRoot?.closest === "function"
+				? this.interactionRoot.closest(".markdown-source-view, .markdown-reading-view")
+				: null;
+		if (rootContainer) {
+			return Boolean(rootContainer.classList?.contains("more-arrows-connection-mode"));
+		}
+		return true;
+	}
 
 	private readonly handlePointerOver = (event: PointerEvent) => {
-		if (event.pointerType === "touch") return;
+		if (event.pointerType === "touch" || !this.isInteractionAllowed()) return;
 		const target = event.target instanceof Element ? event.target.closest("[data-arrow-id]") : null;
 		const arrowId = target?.getAttribute("data-arrow-id");
 		if (!arrowId || !this.hasRenderedArrow(arrowId)) return;
@@ -91,7 +131,7 @@ export class SvgOverlayRenderer {
 	};
 
 	private readonly handlePointerOut = (event: PointerEvent) => {
-		if (event.pointerType === "touch") return;
+		if (event.pointerType === "touch" || !this.isInteractionAllowed()) return;
 		const fromEl = event.target instanceof Element ? event.target.closest("[data-arrow-id]") : null;
 		if (!fromEl) return;
 
@@ -122,28 +162,188 @@ export class SvgOverlayRenderer {
 		}
 	};
 
-	private readonly handleClick = (event: MouseEvent) => {
-		const target = event.target instanceof Element ? event.target : null;
-		const svgInteractive = target?.closest(".more-arrows-hitbox, .more-arrows-label");
-		if (svgInteractive) {
-			const arrowId = svgInteractive.getAttribute("data-arrow-id");
-			if (arrowId && this.hasRenderedArrow(arrowId)) {
-				// On desktop, pointerover may already have focused arrowId without pinning it:
-				// first click pins it; clicking again toggles focus off.
-				if (this.focusedArrowId === arrowId && this.pinnedArrowId !== arrowId) {
-					this.pinnedArrowId = arrowId;
-					this.applyFocusClasses();
-				} else {
-					this.toggleFocusedArrow(arrowId);
-				}
+	private collectHitCandidatesAtPoint(event: MouseEvent): OverlayHitCandidate[] {
+		const rawElements: Element[] = [];
+		const hasElementCtor = typeof Element !== "undefined";
+		if (
+			typeof document !== "undefined" &&
+			typeof document.elementsFromPoint === "function" &&
+			Number.isFinite(event.clientX) &&
+			Number.isFinite(event.clientY)
+		) {
+			try {
+				rawElements.push(...document.elementsFromPoint(event.clientX, event.clientY));
+			} catch {
+				// Ignore synthetic environment failures
 			}
+		}
+		if (
+			event.target &&
+			(hasElementCtor ? event.target instanceof Element : typeof (event.target as Element).closest === "function") &&
+			!rawElements.includes(event.target as Element)
+		) {
+			rawElements.unshift(event.target as Element);
+		}
+
+		const matches: OverlayHitCandidate[] = [];
+		const seen = new Set<string>();
+		for (const raw of rawElements) {
+			const interactive = raw.closest(".more-arrows-hitbox, .more-arrows-label, .more-arrows-path");
+			if (!interactive || !this.svg.contains(interactive)) continue;
+			const arrowId = interactive.getAttribute("data-arrow-id");
+			if (!arrowId || !this.hasRenderedArrow(arrowId)) continue;
+			const branchAttr = interactive.getAttribute("data-arrow-branch");
+			const parsedBranch =
+				branchAttr !== null && branchAttr !== "" ? Number(branchAttr) : null;
+			const branchIndex =
+				parsedBranch !== null && Number.isInteger(parsedBranch) && parsedBranch >= 0
+					? parsedBranch
+					: null;
+			const dedupeKey = `${arrowId}::${branchIndex ?? "all"}`;
+			if (seen.has(dedupeKey)) continue;
+			seen.add(dedupeKey);
+			matches.push({ arrowId, branchIndex });
+		}
+
+		return matches;
+	}
+
+	private dispatchSelectionMatches(
+		matches: OverlayHitCandidate[],
+		clientX: number,
+		clientY: number
+	) {
+		if (this.selectionHandlers?.onSelectionMatches) {
+			this.selectionHandlers.onSelectionMatches(matches, clientX, clientY);
+			return;
+		}
+		const custom = new CustomEvent("more-arrows-overlay-select", {
+			bubbles: true,
+			cancelable: true,
+			detail: {
+				matches,
+				clientX,
+				clientY
+			}
+		});
+		this.svg.dispatchEvent(custom);
+		if (custom.defaultPrevented) {
+			return;
+		}
+
+		const primaryId = matches[0].arrowId;
+		if (this.focusedArrowId === primaryId && this.pinnedArrowId !== primaryId) {
+			this.pinnedArrowId = primaryId;
+			this.applyFocusClasses();
+		} else {
+			this.toggleFocusedArrow(primaryId);
+		}
+	}
+
+	private readonly handleTouchStart = (event: TouchEvent) => {
+		// NEVER preventDefault on touchstart so native scrolling & gestures remain untouched.
+		if (!this.isInteractionAllowed() || !event.touches || event.touches.length !== 1) {
+			this.touchGesture = null;
+			return;
+		}
+		const t = event.touches[0];
+		this.touchGesture = {
+			identifier: t.identifier,
+			startX: t.clientX,
+			startY: t.clientY,
+			startedAt: Date.now(),
+			moved: false
+		};
+	};
+
+	private readonly handleTouchMove = (event: TouchEvent) => {
+		if (!this.touchGesture) return;
+		if (!event.touches || event.touches.length !== 1) {
+			this.touchGesture = null;
+			return;
+		}
+		const t = Array.from(event.touches).find((item) => item.identifier === this.touchGesture?.identifier) ?? event.touches[0];
+		if (Math.hypot(t.clientX - this.touchGesture.startX, t.clientY - this.touchGesture.startY) > 10) {
+			this.touchGesture.moved = true;
+		}
+	};
+
+	private readonly handleTouchCancel = () => {
+		this.touchGesture = null;
+	};
+
+	private readonly handleTouchEnd = (event: TouchEvent) => {
+		const gesture = this.touchGesture;
+		this.touchGesture = null;
+		if (!gesture || gesture.moved || Date.now() - gesture.startedAt >= 350 || !this.isInteractionAllowed()) {
+			return;
+		}
+		const changed = event.changedTouches;
+		if (!changed || changed.length === 0) return;
+		const touch =
+			Array.from(changed).find((item) => item.identifier === gesture.identifier) ?? changed[0];
+		const matches = this.collectHitCandidatesAtPoint({
+			target: event.target,
+			clientX: touch.clientX,
+			clientY: touch.clientY
+		} as unknown as MouseEvent);
+		if (matches.length === 0) {
+			return;
+		}
+		event.preventDefault?.();
+		event.stopPropagation?.();
+		this.lastTouchHandledAt = Date.now();
+		this.dispatchSelectionMatches(matches, touch.clientX, touch.clientY);
+	};
+
+	private readonly handleMouseDown = (event: MouseEvent) => {
+		if (!this.isInteractionAllowed() || event.button !== 0) return;
+		if (this.lastTouchHandledAt > 0 && Date.now() - this.lastTouchHandledAt < 450) return;
+		const matches = this.collectHitCandidatesAtPoint(event);
+		if (matches.length > 0) {
+			event.preventDefault?.();
+			event.stopPropagation?.();
+		}
+	};
+
+	private readonly handleClick = (event: MouseEvent) => {
+		if (!this.isInteractionAllowed()) {
+			return;
+		}
+		const hasElementCtor = typeof Element !== "undefined";
+		const target =
+			event.target &&
+			(hasElementCtor ? event.target instanceof Element : typeof (event.target as Element).closest === "function")
+				? (event.target as Element)
+				: null;
+		const matches = this.collectHitCandidatesAtPoint(event);
+		if (this.lastTouchHandledAt > 0 && Date.now() - this.lastTouchHandledAt < 450 && matches.length > 0) {
+			event.preventDefault?.();
+			event.stopPropagation?.();
+			return;
+		}
+		if (matches.length > 0) {
+			event.preventDefault?.();
+			event.stopPropagation?.();
+			this.dispatchSelectionMatches(matches, event.clientX, event.clientY);
 			return;
 		}
 
 		// Tapping/clicking empty space (not on any arrow element) clears active focus
-		if (this.focusedArrowId !== null && !target?.closest("[data-arrow-id]")) {
-			this.pinnedArrowId = null;
-			this.setFocusedArrow(null);
+		if (!target?.closest("[data-arrow-id]")) {
+			if (this.selectionHandlers?.onClearSelection) {
+				this.selectionHandlers.onClearSelection();
+				return;
+			}
+			const clearEv = new CustomEvent("more-arrows-overlay-clear", {
+				bubbles: true,
+				cancelable: true
+			});
+			this.svg.dispatchEvent(clearEv);
+			if (this.focusedArrowId !== null) {
+				this.pinnedArrowId = null;
+				this.setFocusedArrow(null);
+			}
 		}
 	};
 
@@ -183,12 +383,22 @@ export class SvgOverlayRenderer {
 		rootEl.addEventListener("pointerover", this.handlePointerOver);
 		rootEl.addEventListener("pointerout", this.handlePointerOut);
 		rootEl.addEventListener("pointerleave", this.handlePointerLeaveRoot);
+		rootEl.addEventListener("touchstart", this.handleTouchStart, { passive: true });
+		rootEl.addEventListener("touchmove", this.handleTouchMove, { passive: true });
+		rootEl.addEventListener("touchend", this.handleTouchEnd);
+		rootEl.addEventListener("touchcancel", this.handleTouchCancel);
+		rootEl.addEventListener("mousedown", this.handleMouseDown);
 		rootEl.addEventListener("click", this.handleClick);
 
 		if (!rootEl.contains(this.svg)) {
 			this.svgHasSeparateListeners = true;
 			this.svg.addEventListener("pointerover", this.handlePointerOver);
 			this.svg.addEventListener("pointerout", this.handlePointerOut);
+			this.svg.addEventListener("touchstart", this.handleTouchStart, { passive: true });
+			this.svg.addEventListener("touchmove", this.handleTouchMove, { passive: true });
+			this.svg.addEventListener("touchend", this.handleTouchEnd);
+			this.svg.addEventListener("touchcancel", this.handleTouchCancel);
+			this.svg.addEventListener("mousedown", this.handleMouseDown);
 			this.svg.addEventListener("click", this.handleClick);
 		}
 
@@ -198,10 +408,16 @@ export class SvgOverlayRenderer {
 	}
 
 	private detachInteractionRoot() {
+		this.touchGesture = null;
 		if (this.interactionRoot) {
 			this.interactionRoot.removeEventListener("pointerover", this.handlePointerOver);
 			this.interactionRoot.removeEventListener("pointerout", this.handlePointerOut);
 			this.interactionRoot.removeEventListener("pointerleave", this.handlePointerLeaveRoot);
+			this.interactionRoot.removeEventListener("touchstart", this.handleTouchStart);
+			this.interactionRoot.removeEventListener("touchmove", this.handleTouchMove);
+			this.interactionRoot.removeEventListener("touchend", this.handleTouchEnd);
+			this.interactionRoot.removeEventListener("touchcancel", this.handleTouchCancel);
+			this.interactionRoot.removeEventListener("mousedown", this.handleMouseDown);
 			this.interactionRoot.removeEventListener("click", this.handleClick);
 			this.clearFocusClassesIn(this.interactionRoot);
 			this.interactionRoot = null;
@@ -209,8 +425,47 @@ export class SvgOverlayRenderer {
 		if (this.svgHasSeparateListeners) {
 			this.svg.removeEventListener("pointerover", this.handlePointerOver);
 			this.svg.removeEventListener("pointerout", this.handlePointerOut);
+			this.svg.removeEventListener("touchstart", this.handleTouchStart);
+			this.svg.removeEventListener("touchmove", this.handleTouchMove);
+			this.svg.removeEventListener("touchend", this.handleTouchEnd);
+			this.svg.removeEventListener("touchcancel", this.handleTouchCancel);
+			this.svg.removeEventListener("mousedown", this.handleMouseDown);
 			this.svg.removeEventListener("click", this.handleClick);
 			this.svgHasSeparateListeners = false;
+		}
+	}
+
+	setInteractiveGate(gate: (() => boolean) | null) {
+		this.interactiveGate = gate;
+	}
+
+	setSelectionHandlers(handlers: OverlaySelectionHandlers | null) {
+		this.selectionHandlers = handlers;
+	}
+
+	setExternalSelection(arrowId: string | null) {
+		this.pinnedArrowId = arrowId;
+		this.setFocusedArrow(arrowId);
+	}
+
+	setReconnectOrigin(arrowId: string | null, branchIndex: number | null = null) {
+		this.reconnectOrigin = arrowId ? { arrowId, branchIndex } : null;
+		this.applyReconnectOriginClasses();
+	}
+
+	private applyReconnectOriginClasses() {
+		for (const entry of this.arrows.values()) {
+			const match =
+				this.reconnectOrigin !== null &&
+				entry.arrowId === this.reconnectOrigin.arrowId &&
+				(this.reconnectOrigin.branchIndex === null ||
+					entry.pathEl.getAttribute("data-arrow-branch") ===
+						String(this.reconnectOrigin.branchIndex));
+			if (match) {
+				entry.pathEl.classList.add("more-arrows-reconnect-origin");
+			} else {
+				entry.pathEl.classList.remove("more-arrows-reconnect-origin");
+			}
 		}
 	}
 
@@ -326,6 +581,7 @@ export class SvgOverlayRenderer {
 				: "";
 			const signature = [
 				spec.arrowId,
+				spec.branchIndex ?? "",
 				spec.pathD,
 				spec.color,
 				spec.opacity,
@@ -348,9 +604,15 @@ export class SvgOverlayRenderer {
 						spec.opacity,
 						spec.lineStyle,
 						startMarkerId,
-						endMarkerId
+						endMarkerId,
+						spec.branchIndex
 					);
-					this.applyHitboxAttributes(existing.hitboxEl, spec.arrowId, spec.pathD);
+					this.applyHitboxAttributes(
+						existing.hitboxEl,
+						spec.arrowId,
+						spec.pathD,
+						spec.branchIndex
+					);
 					if (existing.labelEl) {
 						existing.labelEl.remove();
 						existing.labelEl = undefined;
@@ -363,7 +625,8 @@ export class SvgOverlayRenderer {
 							spec.color,
 							spec.opacity,
 							bounds,
-							spec.labelHint
+							spec.labelHint,
+							spec.branchIndex
 						);
 					}
 					existing.signature = signature;
@@ -380,13 +643,14 @@ export class SvgOverlayRenderer {
 					spec.opacity,
 					spec.lineStyle,
 					startMarkerId,
-					endMarkerId
+					endMarkerId,
+					spec.branchIndex
 				);
 				this.pathsLayer.appendChild(pathEl);
 
 				const hitboxEl = document.createElementNS(SVG_NS, "path");
 				hitboxEl.classList.add("more-arrows-hitbox");
-				this.applyHitboxAttributes(hitboxEl, spec.arrowId, spec.pathD);
+				this.applyHitboxAttributes(hitboxEl, spec.arrowId, spec.pathD, spec.branchIndex);
 				this.hitboxesLayer.appendChild(hitboxEl);
 
 				const entry: SvgArrowEntry = {
@@ -403,7 +667,8 @@ export class SvgOverlayRenderer {
 						spec.color,
 						spec.opacity,
 						bounds,
-						spec.labelHint
+						spec.labelHint,
+						spec.branchIndex
 					);
 				}
 				newArrows.set(spec.key, entry);
@@ -420,6 +685,7 @@ export class SvgOverlayRenderer {
 				this.setFocusedArrow(null);
 			}
 		}
+		this.applyReconnectOriginClasses();
 	}
 
 	syncBoxes(specs: BoxRenderSpec[]) {
@@ -523,9 +789,15 @@ export class SvgOverlayRenderer {
 		opacity: string,
 		lineStyle: ArrowLineStyle | undefined,
 		startMarkerId: string,
-		endMarkerId: string
+		endMarkerId: string,
+		branchIndex?: number
 	) {
 		pathEl.setAttribute("data-arrow-id", arrowId);
+		if (branchIndex !== undefined) {
+			pathEl.setAttribute("data-arrow-branch", String(branchIndex));
+		} else {
+			pathEl.removeAttribute("data-arrow-branch");
+		}
 		pathEl.setAttribute("d", pathD);
 		pathEl.setAttribute("fill", "none");
 		pathEl.setAttribute("stroke", color);
@@ -555,15 +827,25 @@ export class SvgOverlayRenderer {
 		}
 	}
 
-	private applyHitboxAttributes(hitboxEl: SVGPathElement, arrowId: string, pathD: string) {
+	private applyHitboxAttributes(
+		hitboxEl: SVGPathElement,
+		arrowId: string,
+		pathD: string,
+		branchIndex?: number
+	) {
 		hitboxEl.setAttribute("data-arrow-id", arrowId);
+		if (branchIndex !== undefined) {
+			hitboxEl.setAttribute("data-arrow-branch", String(branchIndex));
+		} else {
+			hitboxEl.removeAttribute("data-arrow-branch");
+		}
 		hitboxEl.setAttribute("d", pathD);
 		hitboxEl.setAttribute("fill", "none");
-		hitboxEl.setAttribute("stroke", "transparent");
-		hitboxEl.setAttribute("stroke-width", "14");
+		hitboxEl.setAttribute("stroke", "#000");
+		hitboxEl.setAttribute("stroke-opacity", "0");
+		hitboxEl.setAttribute("stroke-width", "20");
 		hitboxEl.setAttribute("stroke-linecap", "round");
 		hitboxEl.setAttribute("stroke-linejoin", "round");
-		hitboxEl.setAttribute("pointer-events", "stroke");
 	}
 
 	private createLabelGroup(
@@ -573,11 +855,15 @@ export class SvgOverlayRenderer {
 		color: string,
 		opacity: string,
 		bounds: OverlayHorizontalBounds,
-		hint?: LabelLayoutHint
+		hint?: LabelLayoutHint,
+		branchIndex?: number
 	): SVGGElement {
 		const group = document.createElementNS(SVG_NS, "g");
 		group.classList.add(constants.ARROW_LABEL_CLASS);
 		group.setAttribute("data-arrow-id", arrowId);
+		if (branchIndex !== undefined) {
+			group.setAttribute("data-arrow-branch", String(branchIndex));
+		}
 		group.style.opacity = opacity;
 
 		const rect = document.createElementNS(SVG_NS, "rect");

@@ -64,6 +64,7 @@ var DEFAULT_SETTINGS = {
   diagonalArrowStyle: "fluid",
   userDefinedColors: "",
   marginLabelOrientation: "vertical",
+  showHeaderManagerButton: true,
   presets: DEFAULT_PRESETS.map((p) => ({ ...p }))
 };
 var VALID_LINE_STYLES = /* @__PURE__ */ new Set(["solid", "dashed", "dotted"]);
@@ -131,7 +132,9 @@ function migratePresets(rawPresets) {
 }
 function normalizeLoadedSettings(loadedData) {
   const raw = isPlainRecord(loadedData) ? loadedData : {};
+  const showHeaderManagerButton = typeof raw.showHeaderManagerButton === "boolean" ? raw.showHeaderManagerButton : DEFAULT_SETTINGS.showHeaderManagerButton;
   return Object.assign({}, DEFAULT_SETTINGS, raw, {
+    showHeaderManagerButton,
     presets: migratePresets(raw.presets)
   });
 }
@@ -178,6 +181,11 @@ var ArrowsSettingTab = class extends import_obsidian.PluginSettingTab {
       await this.plugin.saveSettings();
     }));
     customColorsSetting.controlEl.addClass("arrows-custom-colors-input");
+    new import_obsidian.Setting(containerEl).setName("Show connection manager button in note header").setDesc("Displays a header action button in each Markdown note to open Connection Management & Diagnostics in 1 tap (recommended for iPhone).").addToggle((toggle) => toggle.setValue(this.plugin.settings.showHeaderManagerButton).onChange(async (value) => {
+      this.plugin.settings.showHeaderManagerButton = value;
+      await this.plugin.saveSettings();
+      this.plugin.refreshHeaderManagerActions?.();
+    }));
     this.renderPresetsSection(containerEl);
   }
   renderPresetsSection(containerEl) {
@@ -1252,8 +1260,13 @@ var SvgOverlayRenderer = class {
     this.svgHasSeparateListeners = false;
     this.focusedArrowId = null;
     this.pinnedArrowId = null;
+    this.selectionHandlers = null;
+    this.interactiveGate = null;
+    this.reconnectOrigin = null;
+    this.touchGesture = null;
+    this.lastTouchHandledAt = 0;
     this.handlePointerOver = (event) => {
-      if (event.pointerType === "touch")
+      if (event.pointerType === "touch" || !this.isInteractionAllowed())
         return;
       const target = event.target instanceof Element ? event.target.closest("[data-arrow-id]") : null;
       const arrowId = target?.getAttribute("data-arrow-id");
@@ -1262,7 +1275,7 @@ var SvgOverlayRenderer = class {
       this.setFocusedArrow(arrowId);
     };
     this.handlePointerOut = (event) => {
-      if (event.pointerType === "touch")
+      if (event.pointerType === "touch" || !this.isInteractionAllowed())
         return;
       const fromEl = event.target instanceof Element ? event.target.closest("[data-arrow-id]") : null;
       if (!fromEl)
@@ -1292,24 +1305,101 @@ var SvgOverlayRenderer = class {
         this.setFocusedArrow(null);
       }
     };
-    this.handleClick = (event) => {
-      const target = event.target instanceof Element ? event.target : null;
-      const svgInteractive = target?.closest(".more-arrows-hitbox, .more-arrows-label");
-      if (svgInteractive) {
-        const arrowId = svgInteractive.getAttribute("data-arrow-id");
-        if (arrowId && this.hasRenderedArrow(arrowId)) {
-          if (this.focusedArrowId === arrowId && this.pinnedArrowId !== arrowId) {
-            this.pinnedArrowId = arrowId;
-            this.applyFocusClasses();
-          } else {
-            this.toggleFocusedArrow(arrowId);
-          }
-        }
+    this.handleTouchStart = (event) => {
+      if (!this.isInteractionAllowed() || !event.touches || event.touches.length !== 1) {
+        this.touchGesture = null;
         return;
       }
-      if (this.focusedArrowId !== null && !target?.closest("[data-arrow-id]")) {
-        this.pinnedArrowId = null;
-        this.setFocusedArrow(null);
+      const t = event.touches[0];
+      this.touchGesture = {
+        identifier: t.identifier,
+        startX: t.clientX,
+        startY: t.clientY,
+        startedAt: Date.now(),
+        moved: false
+      };
+    };
+    this.handleTouchMove = (event) => {
+      if (!this.touchGesture)
+        return;
+      if (!event.touches || event.touches.length !== 1) {
+        this.touchGesture = null;
+        return;
+      }
+      const t = Array.from(event.touches).find((item) => item.identifier === this.touchGesture?.identifier) ?? event.touches[0];
+      if (Math.hypot(t.clientX - this.touchGesture.startX, t.clientY - this.touchGesture.startY) > 10) {
+        this.touchGesture.moved = true;
+      }
+    };
+    this.handleTouchCancel = () => {
+      this.touchGesture = null;
+    };
+    this.handleTouchEnd = (event) => {
+      const gesture = this.touchGesture;
+      this.touchGesture = null;
+      if (!gesture || gesture.moved || Date.now() - gesture.startedAt >= 350 || !this.isInteractionAllowed()) {
+        return;
+      }
+      const changed = event.changedTouches;
+      if (!changed || changed.length === 0)
+        return;
+      const touch = Array.from(changed).find((item) => item.identifier === gesture.identifier) ?? changed[0];
+      const matches = this.collectHitCandidatesAtPoint({
+        target: event.target,
+        clientX: touch.clientX,
+        clientY: touch.clientY
+      });
+      if (matches.length === 0) {
+        return;
+      }
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      this.lastTouchHandledAt = Date.now();
+      this.dispatchSelectionMatches(matches, touch.clientX, touch.clientY);
+    };
+    this.handleMouseDown = (event) => {
+      if (!this.isInteractionAllowed() || event.button !== 0)
+        return;
+      if (this.lastTouchHandledAt > 0 && Date.now() - this.lastTouchHandledAt < 450)
+        return;
+      const matches = this.collectHitCandidatesAtPoint(event);
+      if (matches.length > 0) {
+        event.preventDefault?.();
+        event.stopPropagation?.();
+      }
+    };
+    this.handleClick = (event) => {
+      if (!this.isInteractionAllowed()) {
+        return;
+      }
+      const hasElementCtor = typeof Element !== "undefined";
+      const target = event.target && (hasElementCtor ? event.target instanceof Element : typeof event.target.closest === "function") ? event.target : null;
+      const matches = this.collectHitCandidatesAtPoint(event);
+      if (this.lastTouchHandledAt > 0 && Date.now() - this.lastTouchHandledAt < 450 && matches.length > 0) {
+        event.preventDefault?.();
+        event.stopPropagation?.();
+        return;
+      }
+      if (matches.length > 0) {
+        event.preventDefault?.();
+        event.stopPropagation?.();
+        this.dispatchSelectionMatches(matches, event.clientX, event.clientY);
+        return;
+      }
+      if (!target?.closest("[data-arrow-id]")) {
+        if (this.selectionHandlers?.onClearSelection) {
+          this.selectionHandlers.onClearSelection();
+          return;
+        }
+        const clearEv = new CustomEvent("more-arrows-overlay-clear", {
+          bubbles: true,
+          cancelable: true
+        });
+        this.svg.dispatchEvent(clearEv);
+        if (this.focusedArrowId !== null) {
+          this.pinnedArrowId = null;
+          this.setFocusedArrow(null);
+        }
       }
     };
     this.svg = svg;
@@ -1333,6 +1423,74 @@ var SvgOverlayRenderer = class {
     svg.appendChild(this.hitboxesLayer);
     svg.appendChild(this.labelsLayer);
   }
+  isInteractionAllowed() {
+    if (this.interactiveGate) {
+      return Boolean(this.interactiveGate());
+    }
+    const rootContainer = typeof this.interactionRoot?.closest === "function" ? this.interactionRoot.closest(".markdown-source-view, .markdown-reading-view") : null;
+    if (rootContainer) {
+      return Boolean(rootContainer.classList?.contains("more-arrows-connection-mode"));
+    }
+    return true;
+  }
+  collectHitCandidatesAtPoint(event) {
+    const rawElements = [];
+    const hasElementCtor = typeof Element !== "undefined";
+    if (typeof document !== "undefined" && typeof document.elementsFromPoint === "function" && Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
+      try {
+        rawElements.push(...document.elementsFromPoint(event.clientX, event.clientY));
+      } catch {
+      }
+    }
+    if (event.target && (hasElementCtor ? event.target instanceof Element : typeof event.target.closest === "function") && !rawElements.includes(event.target)) {
+      rawElements.unshift(event.target);
+    }
+    const matches = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const raw of rawElements) {
+      const interactive = raw.closest(".more-arrows-hitbox, .more-arrows-label, .more-arrows-path");
+      if (!interactive || !this.svg.contains(interactive))
+        continue;
+      const arrowId = interactive.getAttribute("data-arrow-id");
+      if (!arrowId || !this.hasRenderedArrow(arrowId))
+        continue;
+      const branchAttr = interactive.getAttribute("data-arrow-branch");
+      const parsedBranch = branchAttr !== null && branchAttr !== "" ? Number(branchAttr) : null;
+      const branchIndex = parsedBranch !== null && Number.isInteger(parsedBranch) && parsedBranch >= 0 ? parsedBranch : null;
+      const dedupeKey = `${arrowId}::${branchIndex ?? "all"}`;
+      if (seen.has(dedupeKey))
+        continue;
+      seen.add(dedupeKey);
+      matches.push({ arrowId, branchIndex });
+    }
+    return matches;
+  }
+  dispatchSelectionMatches(matches, clientX, clientY) {
+    if (this.selectionHandlers?.onSelectionMatches) {
+      this.selectionHandlers.onSelectionMatches(matches, clientX, clientY);
+      return;
+    }
+    const custom = new CustomEvent("more-arrows-overlay-select", {
+      bubbles: true,
+      cancelable: true,
+      detail: {
+        matches,
+        clientX,
+        clientY
+      }
+    });
+    this.svg.dispatchEvent(custom);
+    if (custom.defaultPrevented) {
+      return;
+    }
+    const primaryId = matches[0].arrowId;
+    if (this.focusedArrowId === primaryId && this.pinnedArrowId !== primaryId) {
+      this.pinnedArrowId = primaryId;
+      this.applyFocusClasses();
+    } else {
+      this.toggleFocusedArrow(primaryId);
+    }
+  }
   attachInteractionRoot(rootEl) {
     if (this.interactionRoot === rootEl)
       return;
@@ -1341,11 +1499,21 @@ var SvgOverlayRenderer = class {
     rootEl.addEventListener("pointerover", this.handlePointerOver);
     rootEl.addEventListener("pointerout", this.handlePointerOut);
     rootEl.addEventListener("pointerleave", this.handlePointerLeaveRoot);
+    rootEl.addEventListener("touchstart", this.handleTouchStart, { passive: true });
+    rootEl.addEventListener("touchmove", this.handleTouchMove, { passive: true });
+    rootEl.addEventListener("touchend", this.handleTouchEnd);
+    rootEl.addEventListener("touchcancel", this.handleTouchCancel);
+    rootEl.addEventListener("mousedown", this.handleMouseDown);
     rootEl.addEventListener("click", this.handleClick);
     if (!rootEl.contains(this.svg)) {
       this.svgHasSeparateListeners = true;
       this.svg.addEventListener("pointerover", this.handlePointerOver);
       this.svg.addEventListener("pointerout", this.handlePointerOut);
+      this.svg.addEventListener("touchstart", this.handleTouchStart, { passive: true });
+      this.svg.addEventListener("touchmove", this.handleTouchMove, { passive: true });
+      this.svg.addEventListener("touchend", this.handleTouchEnd);
+      this.svg.addEventListener("touchcancel", this.handleTouchCancel);
+      this.svg.addEventListener("mousedown", this.handleMouseDown);
       this.svg.addEventListener("click", this.handleClick);
     }
     if (this.focusedArrowId !== null) {
@@ -1353,10 +1521,16 @@ var SvgOverlayRenderer = class {
     }
   }
   detachInteractionRoot() {
+    this.touchGesture = null;
     if (this.interactionRoot) {
       this.interactionRoot.removeEventListener("pointerover", this.handlePointerOver);
       this.interactionRoot.removeEventListener("pointerout", this.handlePointerOut);
       this.interactionRoot.removeEventListener("pointerleave", this.handlePointerLeaveRoot);
+      this.interactionRoot.removeEventListener("touchstart", this.handleTouchStart);
+      this.interactionRoot.removeEventListener("touchmove", this.handleTouchMove);
+      this.interactionRoot.removeEventListener("touchend", this.handleTouchEnd);
+      this.interactionRoot.removeEventListener("touchcancel", this.handleTouchCancel);
+      this.interactionRoot.removeEventListener("mousedown", this.handleMouseDown);
       this.interactionRoot.removeEventListener("click", this.handleClick);
       this.clearFocusClassesIn(this.interactionRoot);
       this.interactionRoot = null;
@@ -1364,8 +1538,37 @@ var SvgOverlayRenderer = class {
     if (this.svgHasSeparateListeners) {
       this.svg.removeEventListener("pointerover", this.handlePointerOver);
       this.svg.removeEventListener("pointerout", this.handlePointerOut);
+      this.svg.removeEventListener("touchstart", this.handleTouchStart);
+      this.svg.removeEventListener("touchmove", this.handleTouchMove);
+      this.svg.removeEventListener("touchend", this.handleTouchEnd);
+      this.svg.removeEventListener("touchcancel", this.handleTouchCancel);
+      this.svg.removeEventListener("mousedown", this.handleMouseDown);
       this.svg.removeEventListener("click", this.handleClick);
       this.svgHasSeparateListeners = false;
+    }
+  }
+  setInteractiveGate(gate) {
+    this.interactiveGate = gate;
+  }
+  setSelectionHandlers(handlers) {
+    this.selectionHandlers = handlers;
+  }
+  setExternalSelection(arrowId) {
+    this.pinnedArrowId = arrowId;
+    this.setFocusedArrow(arrowId);
+  }
+  setReconnectOrigin(arrowId, branchIndex = null) {
+    this.reconnectOrigin = arrowId ? { arrowId, branchIndex } : null;
+    this.applyReconnectOriginClasses();
+  }
+  applyReconnectOriginClasses() {
+    for (const entry of this.arrows.values()) {
+      const match = this.reconnectOrigin !== null && entry.arrowId === this.reconnectOrigin.arrowId && (this.reconnectOrigin.branchIndex === null || entry.pathEl.getAttribute("data-arrow-branch") === String(this.reconnectOrigin.branchIndex));
+      if (match) {
+        entry.pathEl.classList.add("more-arrows-reconnect-origin");
+      } else {
+        entry.pathEl.classList.remove("more-arrows-reconnect-origin");
+      }
     }
   }
   setFocusedArrow(arrowId) {
@@ -1461,6 +1664,7 @@ var SvgOverlayRenderer = class {
       const labelKey = spec.label && spec.labelPoint ? `${spec.label}@${spec.labelPoint.x.toFixed(1)},${spec.labelPoint.y.toFixed(1)}@${bounds.minSafeX.toFixed(0)},${bounds.maxSafeX.toFixed(0)}@${hintKey}` : "";
       const signature = [
         spec.arrowId,
+        spec.branchIndex ?? "",
         spec.pathD,
         spec.color,
         spec.opacity,
@@ -1474,14 +1678,14 @@ var SvgOverlayRenderer = class {
         oldArrows.delete(spec.key);
         if (existing.signature !== signature) {
           existing.arrowId = spec.arrowId;
-          this.applyPathAttributes(existing.pathEl, spec.arrowId, spec.pathD, spec.color, spec.opacity, spec.lineStyle, startMarkerId, endMarkerId);
-          this.applyHitboxAttributes(existing.hitboxEl, spec.arrowId, spec.pathD);
+          this.applyPathAttributes(existing.pathEl, spec.arrowId, spec.pathD, spec.color, spec.opacity, spec.lineStyle, startMarkerId, endMarkerId, spec.branchIndex);
+          this.applyHitboxAttributes(existing.hitboxEl, spec.arrowId, spec.pathD, spec.branchIndex);
           if (existing.labelEl) {
             existing.labelEl.remove();
             existing.labelEl = void 0;
           }
           if (spec.label && spec.labelPoint) {
-            existing.labelEl = this.createLabelGroup(spec.arrowId, spec.label, spec.labelPoint, spec.color, spec.opacity, bounds, spec.labelHint);
+            existing.labelEl = this.createLabelGroup(spec.arrowId, spec.label, spec.labelPoint, spec.color, spec.opacity, bounds, spec.labelHint, spec.branchIndex);
           }
           existing.signature = signature;
         }
@@ -1489,11 +1693,11 @@ var SvgOverlayRenderer = class {
       } else {
         const pathEl = document.createElementNS(SVG_NS, "path");
         pathEl.classList.add("more-arrows-path");
-        this.applyPathAttributes(pathEl, spec.arrowId, spec.pathD, spec.color, spec.opacity, spec.lineStyle, startMarkerId, endMarkerId);
+        this.applyPathAttributes(pathEl, spec.arrowId, spec.pathD, spec.color, spec.opacity, spec.lineStyle, startMarkerId, endMarkerId, spec.branchIndex);
         this.pathsLayer.appendChild(pathEl);
         const hitboxEl = document.createElementNS(SVG_NS, "path");
         hitboxEl.classList.add("more-arrows-hitbox");
-        this.applyHitboxAttributes(hitboxEl, spec.arrowId, spec.pathD);
+        this.applyHitboxAttributes(hitboxEl, spec.arrowId, spec.pathD, spec.branchIndex);
         this.hitboxesLayer.appendChild(hitboxEl);
         const entry = {
           arrowId: spec.arrowId,
@@ -1502,7 +1706,7 @@ var SvgOverlayRenderer = class {
           signature
         };
         if (spec.label && spec.labelPoint) {
-          entry.labelEl = this.createLabelGroup(spec.arrowId, spec.label, spec.labelPoint, spec.color, spec.opacity, bounds, spec.labelHint);
+          entry.labelEl = this.createLabelGroup(spec.arrowId, spec.label, spec.labelPoint, spec.color, spec.opacity, bounds, spec.labelHint, spec.branchIndex);
         }
         newArrows.set(spec.key, entry);
       }
@@ -1516,6 +1720,7 @@ var SvgOverlayRenderer = class {
         this.setFocusedArrow(null);
       }
     }
+    this.applyReconnectOriginClasses();
   }
   syncBoxes(specs) {
     const oldBoxes = this.boxes;
@@ -1592,8 +1797,13 @@ var SvgOverlayRenderer = class {
     rectEl.setAttribute("stroke", color);
     rectEl.style.opacity = opacity;
   }
-  applyPathAttributes(pathEl, arrowId, pathD, color, opacity, lineStyle, startMarkerId, endMarkerId) {
+  applyPathAttributes(pathEl, arrowId, pathD, color, opacity, lineStyle, startMarkerId, endMarkerId, branchIndex) {
     pathEl.setAttribute("data-arrow-id", arrowId);
+    if (branchIndex !== void 0) {
+      pathEl.setAttribute("data-arrow-branch", String(branchIndex));
+    } else {
+      pathEl.removeAttribute("data-arrow-branch");
+    }
     pathEl.setAttribute("d", pathD);
     pathEl.setAttribute("fill", "none");
     pathEl.setAttribute("stroke", color);
@@ -1619,20 +1829,28 @@ var SvgOverlayRenderer = class {
       pathEl.removeAttribute("marker-end");
     }
   }
-  applyHitboxAttributes(hitboxEl, arrowId, pathD) {
+  applyHitboxAttributes(hitboxEl, arrowId, pathD, branchIndex) {
     hitboxEl.setAttribute("data-arrow-id", arrowId);
+    if (branchIndex !== void 0) {
+      hitboxEl.setAttribute("data-arrow-branch", String(branchIndex));
+    } else {
+      hitboxEl.removeAttribute("data-arrow-branch");
+    }
     hitboxEl.setAttribute("d", pathD);
     hitboxEl.setAttribute("fill", "none");
-    hitboxEl.setAttribute("stroke", "transparent");
-    hitboxEl.setAttribute("stroke-width", "14");
+    hitboxEl.setAttribute("stroke", "#000");
+    hitboxEl.setAttribute("stroke-opacity", "0");
+    hitboxEl.setAttribute("stroke-width", "20");
     hitboxEl.setAttribute("stroke-linecap", "round");
     hitboxEl.setAttribute("stroke-linejoin", "round");
-    hitboxEl.setAttribute("pointer-events", "stroke");
   }
-  createLabelGroup(arrowId, label, point, color, opacity, bounds, hint) {
+  createLabelGroup(arrowId, label, point, color, opacity, bounds, hint, branchIndex) {
     const group = document.createElementNS(SVG_NS, "g");
     group.classList.add(ARROW_LABEL_CLASS);
     group.setAttribute("data-arrow-id", arrowId);
+    if (branchIndex !== void 0) {
+      group.setAttribute("data-arrow-branch", String(branchIndex));
+    }
     group.style.opacity = opacity;
     const rect = document.createElementNS(SVG_NS, "rect");
     rect.classList.add(ARROW_LABEL_BG_CLASS);
@@ -1902,6 +2120,7 @@ var ArrowsManager = class {
           pendingMargins.push({
             key: `${collection.identifier}::${endIndex}`,
             arrowId: collection.identifier,
+            branchIndex: endIndex,
             groupKey,
             startPoint: anchors.startPoint,
             endPoint: anchors.endPoint,
@@ -1939,6 +2158,7 @@ var ArrowsManager = class {
         specs.push({
           key: `${collection.identifier}::${endIndex}`,
           arrowId: collection.identifier,
+          branchIndex: endIndex,
           pathD: generated.d,
           color,
           opacity: start.arrowData.opacity.toString(),
@@ -1968,6 +2188,7 @@ var ArrowsManager = class {
         specs.push({
           key: item.key,
           arrowId: item.arrowId,
+          branchIndex: item.branchIndex,
           pathD: generated.d,
           color: item.color,
           opacity: item.opacity,
@@ -1992,6 +2213,12 @@ var ArrowsManager = class {
     this.lastOrigin = origin;
     this.lastSpecsCount = specs.length;
     this.lastAnchorCount = arrowIdentifierCollections.reduce((count, col) => count + (col.start ? 1 : 0) + col.ends.length, 0);
+  }
+  setExternalSelection(arrowId) {
+    this.renderer.setExternalSelection(arrowId);
+  }
+  setReconnectOrigin(arrowId, branchIndex = null) {
+    this.renderer.setReconnectOrigin(arrowId, branchIndex);
   }
   getDebugSnapshot() {
     return {
@@ -2420,6 +2647,13 @@ var ArrowsManager = class {
 };
 
 // src/arrowDocumentOps.ts
+var ANALYSIS_WORK_BUDGET_B = 67109888;
+var ANALYSIS_WORK_K = 64;
+var ANALYSIS_WORK_C = 1024;
+var INCOMPLETE_TERMINATION_RESERVE = 64;
+function computeAnalysisWorkLimit(docLength) {
+  return Math.min(ANALYSIS_WORK_BUDGET_B, ANALYSIS_WORK_K * Math.max(0, docLength) + ANALYSIS_WORK_C);
+}
 var ARROW_TOKEN_REGEX = /{([^{}\r\n]+)}/g;
 function isSpaceOrTab(ch) {
   return ch === " " || ch === "	";
@@ -2427,11 +2661,48 @@ function isSpaceOrTab(ch) {
 function isWhitespace(ch) {
   return ch === " " || ch === "	" || ch === "\n" || ch === "\r";
 }
+var SPACE_PAD_256 = " ".repeat(256);
+function spacesOfLen(len) {
+  if (len <= 0)
+    return "";
+  if (len <= 256)
+    return SPACE_PAD_256.slice(0, len);
+  return " ".repeat(len);
+}
+function extractConservativeArrowIdentifier(source, start, end) {
+  let pipe = start;
+  while (pipe < end && source.charCodeAt(pipe) !== 124) {
+    pipe += 1;
+  }
+  let idStart = start;
+  if (idStart < pipe && source.charCodeAt(idStart) === 47) {
+    idStart += 1;
+  }
+  if (idStart >= pipe)
+    return "";
+  const id = source.slice(idStart, pipe);
+  return id.trim() ? id : "";
+}
 function maskRangePreservingNewlines(text, start, end) {
+  if (end <= start)
+    return "";
   let out = "";
+  let runStart = start;
   for (let i = start; i < end; i++) {
-    const ch = text[i];
-    out += ch === "\n" || ch === "\r" ? ch : " ";
+    const code = text.charCodeAt(i);
+    if (code === 10 || code === 13) {
+      if (i > runStart) {
+        out += spacesOfLen(i - runStart);
+      }
+      out += code === 10 ? "\n" : "\r";
+      runStart = i + 1;
+    }
+  }
+  if (runStart === start) {
+    return spacesOfLen(end - start);
+  }
+  if (end > runStart) {
+    out += spacesOfLen(end - runStart);
   }
   return out;
 }
@@ -2483,7 +2754,13 @@ function peekIndentColumns(text, cursor, limit) {
   return { pos, cols };
 }
 function isRestBlank(text, pos, limit) {
-  return pos >= limit || pos === limit - 1 && text[pos] === "\r";
+  for (let p = pos; p < limit; p++) {
+    const ch = text[p];
+    if (!isSpaceOrTab(ch) && ch !== "\r") {
+      return false;
+    }
+  }
+  return true;
 }
 function matchExistingContainers(docText, lineStart, lineEnd, containers) {
   let cursor = { pos: lineStart, virtualSpaces: 0 };
@@ -2582,9 +2859,9 @@ function parseLineContainers(docText, lineStart, lineEnd, containers, inParagrap
         d += 1;
       }
       if (d < lineEnd && (docText[d] === "." || docText[d] === ")") && d + 1 < lineEnd && isSpaceOrTab(docText[d + 1])) {
-        const markerDigits = docText.slice(p, d);
+        const isOneDigit = d - p === 1 && docText[p] === "1";
         const markerIndent = peekIndentColumns(docText, { pos: d + 1, virtualSpaces: 0 }, lineEnd);
-        if (interruptingParagraph && (markerDigits !== "1" || isRestBlank(docText, markerIndent.pos, lineEnd))) {
+        if (interruptingParagraph && (!isOneDigit || isRestBlank(docText, markerIndent.pos, lineEnd))) {
           return { pos: p, relIndent: indent.cols, isBlank: false, containerChanged };
         }
         const markerWidth = d - p + 1;
@@ -2648,208 +2925,3050 @@ function isSetextHeadingUnderline(docText, pos, lineEnd) {
   }
   return p === lineEnd;
 }
-function analyzeExcludedMarkdown(docText) {
-  const n = docText.length;
-  const chunks = [];
-  const excludedRanges = [];
-  const containers = [];
-  let inParagraph = false;
-  let i = 0;
-  const pushExcludedRange = (start, end) => {
-    if (end > start) {
-      excludedRanges.push({ from: start, to: end });
+function parseFenceOpener(docText, pos, lineEnd, relIndent) {
+  const fenceChar = relIndent <= 3 && pos < lineEnd ? docText[pos] : "";
+  if (fenceChar !== "`" && fenceChar !== "~")
+    return null;
+  let fenceEnd = pos;
+  while (fenceEnd < lineEnd && docText[fenceEnd] === fenceChar) {
+    fenceEnd++;
+  }
+  const fenceLen = fenceEnd - pos;
+  if (fenceLen < 3)
+    return null;
+  if (fenceChar === "`") {
+    for (let p = fenceEnd; p < lineEnd; p++) {
+      if (docText[p] === "`")
+        return null;
     }
-    chunks.push(maskRangePreservingNewlines(docText, start, end));
+  }
+  return { fenceChar, fenceLen };
+}
+var RAW_HTML_BLOCK_OPEN_RE = /^<(?:(?:pre|script|style|textarea)(?=[\s>/]|$)|!--)/i;
+function isType1HtmlBlockTag(tag) {
+  return tag === "pre" || tag === "script" || tag === "style" || tag === "textarea";
+}
+function findLineStartBounded(ctx, pos) {
+  const { docText, budget } = ctx;
+  let p = Math.min(pos, ctx.n) - 1;
+  const maxSteps = Math.max(0, Math.floor(budget.availableNormalUnits() / 2));
+  const stopMin = Math.max(-1, p - maxSteps);
+  let steps = 0;
+  while (p > stopMin) {
+    steps += 1;
+    if (docText[p] === "\n") {
+      if (!budget.charge("sourceText", steps) || !budget.charge("grammarState", steps)) {
+        return { lineStart: 0, aborted: true };
+      }
+      return { lineStart: p + 1, aborted: false };
+    }
+    p -= 1;
+  }
+  if (!budget.charge("sourceText", Math.max(1, steps)) || !budget.charge("grammarState", Math.max(1, steps))) {
+    return { lineStart: 0, aborted: true };
+  }
+  if (p >= 0 && docText[p] !== "\n") {
+    budget.markExhausted();
+    return { lineStart: 0, aborted: true };
+  }
+  return { lineStart: 0, aborted: false };
+}
+function isRestBlankUntilNewlineOrEofBounded(ctx, startPos) {
+  const { docText, n, budget } = ctx;
+  const maxSteps = Math.max(0, Math.floor(budget.availableNormalUnits() / 2));
+  const limit = Math.min(n, startPos + maxSteps);
+  let p = startPos;
+  let steps = 0;
+  while (p < limit) {
+    const ch = docText[p];
+    steps += 1;
+    if (ch === "\n") {
+      if (!budget.charge("sourceText", steps) || !budget.charge("grammarState", steps)) {
+        return { blank: false, endPos: p, aborted: true };
+      }
+      return { blank: true, endPos: p, aborted: false };
+    }
+    if (!isSpaceOrTab(ch) && ch !== "\r") {
+      if (!budget.charge("sourceText", steps) || !budget.charge("grammarState", steps)) {
+        return { blank: false, endPos: p, aborted: true };
+      }
+      return { blank: false, endPos: p, aborted: false };
+    }
+    p += 1;
+  }
+  if (p < n) {
+    budget.charge("sourceText", Math.max(1, steps));
+    budget.markExhausted();
+    return { blank: false, endPos: p, aborted: true };
+  }
+  if (steps > 0 && (!budget.charge("sourceText", steps) || !budget.charge("grammarState", steps))) {
+    return { blank: false, endPos: p, aborted: true };
+  }
+  return { blank: true, endPos: n, aborted: false };
+}
+function findNewlineInRangeBounded(ctx, startPos, endPos) {
+  const { docText, budget } = ctx;
+  const cappedEnd = Math.min(ctx.n, endPos);
+  if (cappedEnd <= startPos)
+    return { nlPos: -1, aborted: false };
+  const avail = Math.floor(budget.availableNormalUnits() / 2);
+  const scanEnd = Math.min(cappedEnd, startPos + avail);
+  let steps = 0;
+  for (let p = startPos; p < scanEnd; p++) {
+    steps += 1;
+    if (docText[p] === "\n") {
+      if (!budget.charge("sourceText", steps) || !budget.charge("grammarState", steps)) {
+        return { nlPos: -1, aborted: true };
+      }
+      return { nlPos: p, aborted: false };
+    }
+  }
+  if (!budget.charge("sourceText", Math.max(1, steps)) || !budget.charge("grammarState", Math.max(1, steps))) {
+    return { nlPos: -1, aborted: true };
+  }
+  if (scanEnd < cappedEnd) {
+    budget.markExhausted();
+    return { nlPos: -1, aborted: true };
+  }
+  return { nlPos: -1, aborted: false };
+}
+function isLineStartHtmlBlockBounded(ctx, openPos, containers, lineStartHint) {
+  const info = checkIsLineStartWithContainersBounded(ctx, openPos, containers, lineStartHint);
+  if (info.aborted)
+    return { isBlock: false, aborted: true };
+  return { isBlock: info.isLineStart, aborted: false };
+}
+function doesLineInterruptParagraphAtNewlineBounded(ctx, nextStart, containers) {
+  const { docText, n, budget } = ctx;
+  if (nextStart >= n)
+    return { interrupted: true, aborted: false };
+  const maxWork = Math.max(0, Math.floor(budget.availableNormalUnits() / 2));
+  if (maxWork <= containers.length + 4) {
+    budget.charge("grammarState", 1);
+    budget.markExhausted();
+    return { interrupted: false, aborted: true };
+  }
+  const scanLimit = Math.min(n, nextStart + maxWork);
+  let p = nextStart;
+  let matchedCount = 0;
+  let cursor = { pos: nextStart, virtualSpaces: 0 };
+  const peekColsUntilNl = (c) => {
+    let cur2 = c.pos;
+    let cols = c.virtualSpaces;
+    while (cur2 < scanLimit) {
+      const ch = docText[cur2];
+      if (ch === "\n")
+        return { pos: cur2, cols, hitNl: true };
+      if (ch === " ") {
+        cols += 1;
+        cur2 += 1;
+      } else if (ch === "	") {
+        cols += 4 - cols % 4;
+        cur2 += 1;
+      } else {
+        return { pos: cur2, cols, hitNl: false };
+      }
+    }
+    return { pos: cur2, cols, hitNl: cur2 >= n };
   };
-  while (i < n) {
-    const atLineStart = i === 0 || docText[i - 1] === "\n";
-    if (atLineStart) {
-      let lineEnd = docText.indexOf("\n", i);
-      if (lineEnd === -1)
-        lineEnd = n;
-      const nextLineStart = lineEnd < n ? lineEnd + 1 : n;
-      const { pos: j, relIndent, isBlank, containerChanged } = parseLineContainers(docText, i, lineEnd, containers, inParagraph);
-      if (containerChanged) {
-        inParagraph = false;
-      }
-      if (isBlank) {
-        inParagraph = false;
-        chunks.push(docText.slice(i, nextLineStart));
-        i = nextLineStart;
-        continue;
-      }
-      if (!inParagraph && relIndent >= 4) {
-        pushExcludedRange(i, nextLineStart);
-        i = nextLineStart;
-        continue;
-      }
-      const fenceChar = relIndent <= 3 && j < lineEnd ? docText[j] : "";
-      if (fenceChar === "`" || fenceChar === "~") {
-        let fenceEnd = j;
-        while (fenceEnd < lineEnd && docText[fenceEnd] === fenceChar) {
-          fenceEnd++;
+  const advanceColsUntilNl = (c, targetCols) => {
+    let cur2 = c.pos;
+    let vs = c.virtualSpaces;
+    let cols = 0;
+    if (vs > 0 && cols < targetCols) {
+      const take = Math.min(vs, targetCols - cols);
+      vs -= take;
+      cols += take;
+    }
+    while (cur2 < scanLimit && cols < targetCols) {
+      const ch = docText[cur2];
+      if (ch === "\n")
+        break;
+      if (ch === " ") {
+        cur2 += 1;
+        cols += 1;
+      } else if (ch === "	") {
+        const tw = 4 - cols % 4;
+        cur2 += 1;
+        if (cols + tw <= targetCols) {
+          cols += tw;
+        } else {
+          vs = tw - (targetCols - cols);
+          cols = targetCols;
         }
-        const fenceLen = fenceEnd - j;
-        if (fenceLen >= 3) {
-          const infoString = docText.slice(fenceEnd, lineEnd);
-          const isValidFence = fenceChar === "~" || !infoString.includes("`");
-          if (isValidFence) {
-            const fenceContainers = [...containers];
-            let pos = nextLineStart;
-            let blockEnd = pos;
-            while (pos < n) {
-              let nextLineEnd = docText.indexOf("\n", pos);
-              if (nextLineEnd === -1)
-                nextLineEnd = n;
-              const lineMatch = matchExistingContainers(docText, pos, nextLineEnd, fenceContainers);
-              if (lineMatch.matchedCount < fenceContainers.length) {
+      } else {
+        break;
+      }
+    }
+    return { pos: cur2, virtualSpaces: vs };
+  };
+  for (const container of containers) {
+    const ind = peekColsUntilNl(cursor);
+    if (ind.pos >= scanLimit && scanLimit < n) {
+      const spent = Math.max(1, ind.pos - nextStart);
+      budget.charge("sourceText", spent);
+      budget.markExhausted();
+      return { interrupted: false, aborted: true };
+    }
+    const blank = ind.hitNl || docText[ind.pos] === "\r" ? true : false;
+    if (container.kind === "quote") {
+      if (!blank && ind.cols <= 3 && docText[ind.pos] === ">") {
+        const np = ind.pos + 1;
+        if (np < n && docText[np] === " ")
+          cursor = { pos: np + 1, virtualSpaces: 0 };
+        else if (np < n && docText[np] === "	")
+          cursor = { pos: np + 1, virtualSpaces: 3 };
+        else
+          cursor = { pos: np, virtualSpaces: 0 };
+        matchedCount += 1;
+      } else {
+        break;
+      }
+    } else {
+      if (blank) {
+        if (docText[ind.pos] === "\r") {
+          p = ind.pos;
+          while (p < scanLimit && docText[p] !== "\n" && (isSpaceOrTab(docText[p]) || docText[p] === "\r")) {
+            p += 1;
+          }
+          if (p < scanLimit && docText[p] !== "\n") {
+            break;
+          }
+        }
+        cursor = { pos: ind.pos, virtualSpaces: 0 };
+        matchedCount += 1;
+      } else if (ind.cols >= container.minIndent) {
+        cursor = advanceColsUntilNl(cursor, container.minIndent);
+        matchedCount += 1;
+      } else {
+        break;
+      }
+    }
+  }
+  const containerChanged = matchedCount !== containers.length;
+  const afterAll = peekColsUntilNl(cursor);
+  if (afterAll.pos >= scanLimit && scanLimit < n) {
+    const spent = Math.max(1, afterAll.pos - nextStart);
+    budget.charge("sourceText", spent);
+    budget.markExhausted();
+    return { interrupted: false, aborted: true };
+  }
+  let checkBlankPos = afterAll.pos;
+  while (checkBlankPos < scanLimit && docText[checkBlankPos] !== "\n" && (isSpaceOrTab(docText[checkBlankPos]) || docText[checkBlankPos] === "\r")) {
+    checkBlankPos += 1;
+  }
+  const isBlankAfter = checkBlankPos === n || docText[checkBlankPos] === "\n";
+  if (checkBlankPos >= scanLimit && scanLimit < n) {
+    const spent = Math.max(1, checkBlankPos - nextStart);
+    budget.charge("sourceText", spent);
+    budget.markExhausted();
+    return { interrupted: false, aborted: true };
+  }
+  if (isBlankAfter) {
+    const cost = Math.max(1, checkBlankPos - nextStart + 1);
+    if (!budget.charge("sourceText", cost) || !budget.charge("grammarState", cost + containers.length)) {
+      return { interrupted: false, aborted: true };
+    }
+    return { interrupted: true, aborted: false };
+  }
+  let cur = cursor;
+  let probeAdded = 0;
+  let finalRelIndent = afterAll.cols;
+  let finalPos = afterAll.pos;
+  let probeChanged = containerChanged;
+  while (cur.pos < scanLimit) {
+    const ind = peekColsUntilNl(cur);
+    if (ind.pos >= scanLimit && scanLimit < n) {
+      budget.charge("sourceText", Math.max(1, ind.pos - nextStart));
+      budget.markExhausted();
+      return { interrupted: false, aborted: true };
+    }
+    let bp = ind.pos;
+    while (bp < scanLimit && docText[bp] !== "\n" && (isSpaceOrTab(docText[bp]) || docText[bp] === "\r")) {
+      bp += 1;
+    }
+    if (bp >= scanLimit && scanLimit < n) {
+      budget.charge("sourceText", Math.max(1, bp - nextStart));
+      budget.markExhausted();
+      return { interrupted: false, aborted: true };
+    }
+    if (bp === n || docText[bp] === "\n") {
+      const cost = Math.max(1, bp - nextStart + 1);
+      if (!budget.charge("sourceText", cost) || !budget.charge("grammarState", cost + containers.length + probeAdded)) {
+        return { interrupted: false, aborted: true };
+      }
+      return { interrupted: true, aborted: false };
+    }
+    finalPos = ind.pos;
+    finalRelIndent = ind.cols;
+    if (ind.cols > 3)
+      break;
+    const q = ind.pos;
+    const ch = docText[q];
+    const interruptingParagraph = !probeChanged;
+    if (ch === ">") {
+      probeAdded += 1;
+      probeChanged = true;
+      const np = q + 1;
+      if (np < scanLimit && docText[np] === " ")
+        cur = { pos: np + 1, virtualSpaces: 0 };
+      else if (np < scanLimit && docText[np] === "	")
+        cur = { pos: np + 1, virtualSpaces: 3 };
+      else
+        cur = { pos: np, virtualSpaces: 0 };
+      continue;
+    }
+    if ((ch === "-" || ch === "*" || ch === "+") && q + 1 < scanLimit && docText[q + 1] !== "\n" && isSpaceOrTab(docText[q + 1])) {
+      const mi = peekColsUntilNl({ pos: q + 1, virtualSpaces: 0 });
+      let mbp = mi.pos;
+      while (mbp < scanLimit && docText[mbp] !== "\n" && (isSpaceOrTab(docText[mbp]) || docText[mbp] === "\r")) {
+        mbp += 1;
+      }
+      if (mbp >= scanLimit && scanLimit < n) {
+        budget.charge("sourceText", Math.max(1, mbp - nextStart));
+        budget.markExhausted();
+        return { interrupted: false, aborted: true };
+      }
+      const markerRestBlank = mbp === n || docText[mbp] === "\n";
+      if (interruptingParagraph && markerRestBlank) {
+        break;
+      }
+      probeAdded += 1;
+      probeChanged = true;
+      if (mi.cols >= 5) {
+        finalPos = mi.pos;
+        finalRelIndent = mi.cols - 1;
+        break;
+      }
+      cur = { pos: mi.pos, virtualSpaces: 0 };
+      continue;
+    }
+    if (ch >= "0" && ch <= "9") {
+      let d = q;
+      while (d < scanLimit && d - q < 9 && docText[d] >= "0" && docText[d] <= "9")
+        d += 1;
+      if (d < scanLimit && (docText[d] === "." || docText[d] === ")") && d + 1 < scanLimit && docText[d + 1] !== "\n" && isSpaceOrTab(docText[d + 1])) {
+        const isOne = d - q === 1 && docText[q] === "1";
+        const mi = peekColsUntilNl({ pos: d + 1, virtualSpaces: 0 });
+        let mbp = mi.pos;
+        while (mbp < scanLimit && docText[mbp] !== "\n" && (isSpaceOrTab(docText[mbp]) || docText[mbp] === "\r")) {
+          mbp += 1;
+        }
+        if (mbp >= scanLimit && scanLimit < n) {
+          budget.charge("sourceText", Math.max(1, mbp - nextStart));
+          budget.markExhausted();
+          return { interrupted: false, aborted: true };
+        }
+        const markerRestBlank = mbp === n || docText[mbp] === "\n";
+        if (interruptingParagraph && (!isOne || markerRestBlank)) {
+          break;
+        }
+        probeAdded += 1;
+        probeChanged = true;
+        if (mi.cols >= 5) {
+          finalPos = mi.pos;
+          finalRelIndent = mi.cols - 1;
+          break;
+        }
+        cur = { pos: mi.pos, virtualSpaces: 0 };
+        continue;
+      }
+    }
+    break;
+  }
+  if (probeAdded > 0) {
+    const cost = Math.max(1, finalPos - nextStart + 1);
+    if (!budget.charge("sourceText", cost) || !budget.charge("grammarState", cost + containers.length + probeAdded)) {
+      return { interrupted: false, aborted: true };
+    }
+    return { interrupted: true, aborted: false };
+  }
+  let maxInspectedPos = finalPos;
+  if (finalRelIndent <= 3) {
+    const ch = finalPos < n ? docText[finalPos] : "";
+    if (ch === "#") {
+      let hp = finalPos;
+      while (hp < scanLimit && docText[hp] === "#" && hp - finalPos < 6)
+        hp += 1;
+      maxInspectedPos = Math.max(maxInspectedPos, hp);
+      const interrupted = hp === n || docText[hp] === "\n" || docText[hp] === "\r" || isSpaceOrTab(docText[hp]);
+      const cost = Math.max(1, maxInspectedPos - nextStart + 1);
+      if (!budget.charge("sourceText", cost) || !budget.charge("grammarState", cost + containers.length)) {
+        return { interrupted: false, aborted: true };
+      }
+      return { interrupted, aborted: false };
+    }
+    if (ch === "`" || ch === "~") {
+      let fe = finalPos;
+      while (fe < scanLimit && docText[fe] === ch)
+        fe += 1;
+      maxInspectedPos = Math.max(maxInspectedPos, fe);
+      if (fe >= scanLimit && scanLimit < n) {
+        budget.charge("sourceText", Math.max(1, maxInspectedPos - nextStart));
+        budget.markExhausted();
+        return { interrupted: false, aborted: true };
+      }
+      if (fe - finalPos >= 3) {
+        if (ch === "`") {
+          let ip = fe;
+          while (ip < scanLimit && docText[ip] !== "\n") {
+            if (docText[ip] === "`") {
+              maxInspectedPos = Math.max(maxInspectedPos, ip);
+              const cost3 = Math.max(1, maxInspectedPos - nextStart + 1);
+              if (!budget.charge("sourceText", cost3) || !budget.charge("grammarState", cost3 + containers.length)) {
+                return { interrupted: false, aborted: true };
+              }
+              return { interrupted: false, aborted: false };
+            }
+            ip += 1;
+          }
+          maxInspectedPos = Math.max(maxInspectedPos, ip);
+          if (ip >= scanLimit && scanLimit < n) {
+            budget.charge("sourceText", Math.max(1, maxInspectedPos - nextStart));
+            budget.markExhausted();
+            return { interrupted: false, aborted: true };
+          }
+          const cost2 = Math.max(1, maxInspectedPos - nextStart + 1);
+          if (!budget.charge("sourceText", cost2) || !budget.charge("grammarState", cost2 + containers.length)) {
+            return { interrupted: false, aborted: true };
+          }
+          return { interrupted: true, aborted: false };
+        }
+        const cost = Math.max(1, maxInspectedPos - nextStart + 1);
+        if (!budget.charge("sourceText", cost) || !budget.charge("grammarState", cost + containers.length)) {
+          return { interrupted: false, aborted: true };
+        }
+        return { interrupted: true, aborted: false };
+      }
+    }
+    if (ch === "-" || ch === "*" || ch === "_") {
+      let count = 0;
+      let tp = finalPos;
+      while (tp < scanLimit && docText[tp] !== "\n") {
+        const tc = docText[tp];
+        if (tc === ch)
+          count += 1;
+        else if (!isSpaceOrTab(tc) && tc !== "\r")
+          break;
+        tp += 1;
+      }
+      maxInspectedPos = Math.max(maxInspectedPos, tp);
+      if (tp >= scanLimit && scanLimit < n) {
+        budget.charge("sourceText", Math.max(1, maxInspectedPos - nextStart));
+        budget.markExhausted();
+        return { interrupted: false, aborted: true };
+      }
+      if ((tp === n || docText[tp] === "\n") && count >= 3) {
+        const cost = Math.max(1, maxInspectedPos - nextStart + 1);
+        if (!budget.charge("sourceText", cost) || !budget.charge("grammarState", cost + containers.length)) {
+          return { interrupted: false, aborted: true };
+        }
+        return { interrupted: true, aborted: false };
+      }
+    }
+    if (ch === "=" || ch === "-") {
+      if (matchedCount === containers.length) {
+        let sp = finalPos;
+        while (sp < scanLimit && docText[sp] === ch)
+          sp += 1;
+        while (sp < scanLimit && docText[sp] !== "\n" && (isSpaceOrTab(docText[sp]) || docText[sp] === "\r"))
+          sp += 1;
+        maxInspectedPos = Math.max(maxInspectedPos, sp);
+        if (sp >= scanLimit && scanLimit < n) {
+          budget.charge("sourceText", Math.max(1, maxInspectedPos - nextStart));
+          budget.markExhausted();
+          return { interrupted: false, aborted: true };
+        }
+        if (sp === n || docText[sp] === "\n") {
+          const cost = Math.max(1, maxInspectedPos - nextStart + 1);
+          if (!budget.charge("sourceText", cost) || !budget.charge("grammarState", cost + containers.length)) {
+            return { interrupted: false, aborted: true };
+          }
+          return { interrupted: true, aborted: false };
+        }
+      }
+    }
+    if (ch === "<") {
+      const htmlSlice = docText.slice(finalPos, Math.min(scanLimit, finalPos + 16));
+      const nlInSlice = htmlSlice.indexOf("\n");
+      const boundedHtml = nlInSlice === -1 ? htmlSlice : htmlSlice.slice(0, nlInSlice);
+      maxInspectedPos = Math.max(maxInspectedPos, finalPos + boundedHtml.length);
+      const cost = Math.max(1, maxInspectedPos - nextStart + 1);
+      if (!budget.charge("sourceText", cost) || !budget.charge("grammarState", cost + containers.length)) {
+        return { interrupted: false, aborted: true };
+      }
+      return { interrupted: RAW_HTML_BLOCK_OPEN_RE.test(boundedHtml), aborted: false };
+    }
+  }
+  const finalCost = Math.max(1, maxInspectedPos - nextStart + 1);
+  if (!budget.charge("sourceText", finalCost) || !budget.charge("grammarState", finalCost + containers.length)) {
+    return { interrupted: false, aborted: true };
+  }
+  return { interrupted: false, aborted: false };
+}
+function doesInlineHtmlLineInterruptBounded(ctx, newlinePos, inParagraph, containers) {
+  if (!inParagraph)
+    return { interrupted: true, aborted: false };
+  return doesLineInterruptParagraphAtNewlineBounded(ctx, newlinePos + 1, containers);
+}
+function parseExcludedHtmlOpenTagBounded(ctx, openPos, inParagraph, containers, expectedTag) {
+  const { docText, n, budget } = ctx;
+  if (openPos >= n || docText[openPos] !== "<")
+    return null;
+  let nameEnd = openPos + 1;
+  while (nameEnd < n && nameEnd - (openPos + 1) < 10) {
+    const code = docText.charCodeAt(nameEnd);
+    const isAsciiLetter = code >= 65 && code <= 90 || code >= 97 && code <= 122;
+    if (!isAsciiLetter)
+      break;
+    nameEnd += 1;
+  }
+  if (nameEnd === openPos + 1 || nameEnd >= n)
+    return null;
+  const tag = docText.slice(openPos + 1, nameEnd).toLowerCase();
+  if (expectedTag ? tag !== expectedTag : tag !== "code" && !isType1HtmlBlockTag(tag)) {
+    return null;
+  }
+  const afterName = docText[nameEnd];
+  if (afterName !== ">" && afterName !== "/" && !isWhitespace(afterName)) {
+    return null;
+  }
+  const headerCost = nameEnd - openPos + 1;
+  if (!budget.charge("sourceText", headerCost) || !budget.charge("grammarState", headerCost)) {
+    return { tag, end: -1, selfClosing: false, aborted: true };
+  }
+  const allowInterrupt = isType1HtmlBlockTag(tag);
+  const maxSteps = Math.max(0, Math.floor(budget.availableNormalUnits() / 2));
+  const limit = Math.min(n, nameEnd + maxSteps);
+  let p = nameEnd;
+  let quote = null;
+  let steps = 0;
+  while (p < limit) {
+    const ch = docText[p];
+    steps += 1;
+    if (ch === "\n" && !allowInterrupt) {
+      if (!budget.charge("sourceText", steps) || !budget.charge("grammarState", steps)) {
+        return { tag, end: -1, selfClosing: false, aborted: true };
+      }
+      steps = 0;
+      const intr = doesInlineHtmlLineInterruptBounded(ctx, p, inParagraph, containers);
+      if (intr.aborted) {
+        return { tag, end: -1, selfClosing: false, aborted: true };
+      }
+      if (intr.interrupted) {
+        return null;
+      }
+    }
+    if (quote !== null) {
+      if (ch === quote) {
+        quote = null;
+      }
+      p += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      p += 1;
+      continue;
+    }
+    if (ch === "<") {
+      if (steps > 0 && (!budget.charge("sourceText", steps) || !budget.charge("grammarState", steps))) {
+        return { tag, end: -1, selfClosing: false, aborted: true };
+      }
+      return null;
+    }
+    if (ch === ">") {
+      if (!budget.charge("sourceText", steps) || !budget.charge("grammarState", steps)) {
+        return { tag, end: -1, selfClosing: false, aborted: true };
+      }
+      return {
+        tag,
+        end: p + 1,
+        selfClosing: p > nameEnd && docText[p - 1] === "/",
+        aborted: false
+      };
+    }
+    p += 1;
+  }
+  if (p < n) {
+    budget.charge("sourceText", Math.max(1, steps));
+    budget.markExhausted();
+    return { tag, end: -1, selfClosing: false, aborted: true };
+  }
+  if (steps > 0 && (!budget.charge("sourceText", steps) || !budget.charge("grammarState", steps))) {
+    return { tag, end: -1, selfClosing: false, aborted: true };
+  }
+  return null;
+}
+function parseExcludedHtmlCloseTagBounded(ctx, pos, expectedTag, allowInterrupt, inParagraph, containers) {
+  const { docText, n, budget } = ctx;
+  if (pos + 2 + expectedTag.length >= n || docText[pos] !== "<" || docText[pos + 1] !== "/") {
+    return { end: -1, aborted: false };
+  }
+  const prefixEnd = pos + 2 + expectedTag.length;
+  if (!budget.charge("sourceText", prefixEnd - pos) || !budget.charge("grammarState", prefixEnd - pos)) {
+    return { end: -1, aborted: true };
+  }
+  if (docText.slice(pos + 2, prefixEnd).toLowerCase() !== expectedTag) {
+    return { end: -1, aborted: false };
+  }
+  const maxSteps = Math.max(0, Math.floor(budget.availableNormalUnits() / 2));
+  const limit = Math.min(n, prefixEnd + maxSteps);
+  let p = prefixEnd;
+  let steps = 0;
+  while (p < limit && isWhitespace(docText[p])) {
+    steps += 1;
+    if (docText[p] === "\n" && !allowInterrupt) {
+      if (!budget.charge("sourceText", steps) || !budget.charge("grammarState", steps)) {
+        return { end: -1, aborted: true };
+      }
+      steps = 0;
+      const intr = doesInlineHtmlLineInterruptBounded(ctx, p, inParagraph, containers);
+      if (intr.aborted)
+        return { end: -1, aborted: true };
+      if (intr.interrupted)
+        return { end: -1, aborted: false };
+    }
+    p += 1;
+  }
+  if (steps > 0 && (!budget.charge("sourceText", steps) || !budget.charge("grammarState", steps))) {
+    return { end: -1, aborted: true };
+  }
+  if (p < n && isWhitespace(docText[p]) && p >= limit) {
+    budget.markExhausted();
+    return { end: -1, aborted: true };
+  }
+  return { end: p < n && docText[p] === ">" ? p + 1 : -1, aborted: false };
+}
+var WorkBudget = class {
+  constructor(docLength, workBudgetOverride, stageWorkCaps) {
+    this.sourceText = 0;
+    this.grammarState = 0;
+    this.idInventory = 0;
+    this.rangesTokens = 0;
+    this.snapshotTermination = 0;
+    this.total = 0;
+    this.exhausted = false;
+    this.hadExhaustion = false;
+    this.exhaustedStage = null;
+    this.currentStage = "inventory";
+    this.terminationPhase = false;
+    this.stages = {
+      inventory: 0,
+      crNormalization: 0,
+      grammar: 0,
+      extraction: 0,
+      unsafeDependency: 0,
+      relationshipDiagnostics: 0,
+      termination: 0
+    };
+    const defaultLimit = computeAnalysisWorkLimit(docLength);
+    this.limit = workBudgetOverride !== void 0 ? Math.min(defaultLimit, Math.max(0, Math.floor(workBudgetOverride))) : defaultLimit;
+    this.reserve = Math.min(INCOMPLETE_TERMINATION_RESERVE, this.limit);
+    this.stageWorkCaps = stageWorkCaps;
+    const initialCap = stageWorkCaps?.inventory;
+    this.currentStageCap = initialCap !== void 0 ? Math.floor(initialCap) : void 0;
+  }
+  setStage(stage) {
+    this.currentStage = stage;
+    const stageCap = this.stageWorkCaps?.[stage];
+    this.currentStageCap = stageCap !== void 0 ? Math.floor(stageCap) : void 0;
+  }
+  markExhausted() {
+    this.exhausted = true;
+    this.hadExhaustion = true;
+    if (this.exhaustedStage === null) {
+      this.exhaustedStage = this.currentStage;
+    }
+  }
+  setDynamicReserve(reserveUnits) {
+    const clamped = Math.max(INCOMPLETE_TERMINATION_RESERVE, Math.floor(reserveUnits));
+    this.reserve = Math.min(this.limit, clamped);
+  }
+  beginPhase3(terminationReserve) {
+    const clamped = Math.max(0, Math.floor(terminationReserve));
+    this.reserve = Math.min(this.limit, clamped);
+    if (this.total <= this.limit - this.reserve) {
+      this.exhausted = false;
+    }
+  }
+  availableNormalUnits() {
+    if (this.exhausted)
+      return 0;
+    const cap = this.terminationPhase ? this.limit : this.limit - this.reserve;
+    const globalAvail = Math.max(0, cap - this.total);
+    if (this.currentStageCap !== void 0) {
+      const stageAvail = Math.max(0, this.currentStageCap - this.stages[this.currentStage]);
+      return Math.min(globalAvail, stageAvail);
+    }
+    return globalAvail;
+  }
+  charge(category, units) {
+    if (!Number.isFinite(units) || units <= 0)
+      return !this.exhausted;
+    if (this.exhausted)
+      return false;
+    const cap = this.terminationPhase ? this.limit : this.limit - this.reserve;
+    if (this.total + units > cap || this.currentStageCap !== void 0 && this.stages[this.currentStage] + units > this.currentStageCap) {
+      this.exhausted = true;
+      this.hadExhaustion = true;
+      if (this.exhaustedStage === null) {
+        this.exhaustedStage = this.currentStage;
+      }
+      return false;
+    }
+    this[category] += units;
+    this.stages[this.currentStage] += units;
+    this.total += units;
+    return true;
+  }
+  enterTermination() {
+    this.terminationPhase = true;
+    this.currentStage = "termination";
+  }
+  chargeTermination(units) {
+    this.terminationPhase = true;
+    this.currentStage = "termination";
+    const remaining = Math.max(0, this.limit - this.total);
+    const spent = Math.min(Math.max(0, units), remaining);
+    this.snapshotTermination += spent;
+    this.stages.termination += spent;
+    this.total += spent;
+    return spent;
+  }
+  toMetrics() {
+    return {
+      limit: this.limit,
+      total: this.total,
+      sourceText: this.sourceText,
+      grammarState: this.grammarState,
+      idInventory: this.idInventory,
+      rangesTokens: this.rangesTokens,
+      snapshotTermination: this.snapshotTermination,
+      budgetExhausted: this.hadExhaustion || this.exhausted,
+      exhaustedStage: this.exhaustedStage,
+      stages: { ...this.stages }
+    };
+  }
+};
+function checkIsLineStartWithContainersBounded(ctx, openPos, containers, lineStartHint) {
+  let curLineStart;
+  if (lineStartHint !== void 0) {
+    curLineStart = lineStartHint;
+  } else {
+    const startRes = findLineStartBounded(ctx, openPos);
+    if (startRes.aborted)
+      return { isLineStart: false, lineStart: 0, aborted: true };
+    curLineStart = startRes.lineStart;
+  }
+  const cached = ctx.lastLineContainerPrefix;
+  if (cached && cached.lineStart === curLineStart && cached.containersLen === containers.length && openPos >= cached.containerEndPos) {
+    if (!ctx.budget.charge("grammarState", 1)) {
+      return { isLineStart: false, lineStart: curLineStart, aborted: true };
+    }
+    return {
+      isLineStart: cached.matched && openPos <= cached.firstNonWsPos,
+      lineStart: curLineStart,
+      aborted: false
+    };
+  }
+  const { docText, n, budget } = ctx;
+  const maxSteps = Math.max(0, Math.floor(budget.availableNormalUnits() / 2));
+  const scanLimit = Math.min(n, curLineStart + maxSteps);
+  let cursor = { pos: curLineStart, virtualSpaces: 0 };
+  let matchedCount = 0;
+  const peekColsUntilNl = (c) => {
+    let cur = c.pos;
+    let cols = c.virtualSpaces;
+    while (cur < scanLimit) {
+      const ch = docText[cur];
+      if (ch === "\n")
+        return { pos: cur, cols, hitNl: true };
+      if (ch === " ") {
+        cols += 1;
+        cur += 1;
+      } else if (ch === "	") {
+        cols += 4 - cols % 4;
+        cur += 1;
+      } else {
+        return { pos: cur, cols, hitNl: false };
+      }
+    }
+    return { pos: cur, cols, hitNl: cur >= n };
+  };
+  const advanceColsUntilNl = (c, targetCols) => {
+    let cur = c.pos;
+    let vs = c.virtualSpaces;
+    let cols = 0;
+    if (vs > 0 && cols < targetCols) {
+      const take = Math.min(vs, targetCols - cols);
+      vs -= take;
+      cols += take;
+    }
+    while (cur < scanLimit && cols < targetCols) {
+      const ch = docText[cur];
+      if (ch === "\n")
+        break;
+      if (ch === " ") {
+        cur += 1;
+        cols += 1;
+      } else if (ch === "	") {
+        const tw = 4 - cols % 4;
+        cur += 1;
+        if (cols + tw <= targetCols) {
+          cols += tw;
+        } else {
+          vs = tw - (targetCols - cols);
+          cols = targetCols;
+        }
+      } else {
+        break;
+      }
+    }
+    return { pos: cur, virtualSpaces: vs };
+  };
+  for (const container of containers) {
+    const ind = peekColsUntilNl(cursor);
+    if (ind.pos >= scanLimit && scanLimit < n) {
+      budget.charge("sourceText", Math.max(1, ind.pos - curLineStart));
+      budget.markExhausted();
+      return { isLineStart: false, lineStart: curLineStart, aborted: true };
+    }
+    const blank = ind.hitNl || docText[ind.pos] === "\r" && (() => {
+      let tp = ind.pos;
+      while (tp < scanLimit && docText[tp] !== "\n" && (isSpaceOrTab(docText[tp]) || docText[tp] === "\r"))
+        tp += 1;
+      return tp === n || docText[tp] === "\n";
+    })();
+    if (container.kind === "quote") {
+      if (!blank && ind.cols <= 3 && docText[ind.pos] === ">") {
+        const np = ind.pos + 1;
+        if (np < n && docText[np] === " ")
+          cursor = { pos: np + 1, virtualSpaces: 0 };
+        else if (np < n && docText[np] === "	")
+          cursor = { pos: np + 1, virtualSpaces: 3 };
+        else
+          cursor = { pos: np, virtualSpaces: 0 };
+        matchedCount += 1;
+      } else {
+        break;
+      }
+    } else {
+      if (blank) {
+        cursor = { pos: ind.pos, virtualSpaces: 0 };
+        matchedCount += 1;
+      } else if (ind.cols >= container.minIndent) {
+        cursor = advanceColsUntilNl(cursor, container.minIndent);
+        matchedCount += 1;
+      } else {
+        break;
+      }
+    }
+  }
+  const containerEndPos = cursor.pos;
+  let firstNonWsPos = containerEndPos;
+  while (firstNonWsPos < scanLimit && docText[firstNonWsPos] !== "\n" && (isSpaceOrTab(docText[firstNonWsPos]) || docText[firstNonWsPos] === "\r")) {
+    firstNonWsPos += 1;
+  }
+  if (firstNonWsPos >= scanLimit && scanLimit < n) {
+    budget.charge("sourceText", Math.max(1, firstNonWsPos - curLineStart));
+    budget.markExhausted();
+    return { isLineStart: false, lineStart: curLineStart, aborted: true };
+  }
+  const cost = Math.max(1, firstNonWsPos - curLineStart + 1);
+  if (!budget.charge("sourceText", cost) || !budget.charge("grammarState", cost + containers.length)) {
+    return { isLineStart: false, lineStart: curLineStart, aborted: true };
+  }
+  const matched = matchedCount === containers.length;
+  ctx.lastLineContainerPrefix = {
+    lineStart: curLineStart,
+    containersLen: containers.length,
+    matched,
+    containerEndPos,
+    firstNonWsPos
+  };
+  if (openPos < containerEndPos) {
+    if (!budget.charge("grammarState", Math.max(1, openPos - curLineStart) + containers.length)) {
+      return { isLineStart: false, lineStart: curLineStart, aborted: true };
+    }
+    const exactMatch = matchExistingContainers(docText, curLineStart, openPos, containers);
+    return {
+      isLineStart: exactMatch.matchedCount === containers.length && isRestBlank(docText, exactMatch.cursor.pos, openPos),
+      lineStart: curLineStart,
+      aborted: false
+    };
+  }
+  return {
+    isLineStart: matched && openPos <= firstNonWsPos,
+    lineStart: curLineStart,
+    aborted: false
+  };
+}
+function isInsideNegativeMark(mark, pos) {
+  return mark !== null && mark !== void 0 && pos >= mark.minPos && pos < mark.stopPos;
+}
+function mergeNegativeMark(existing, minPos, stopPos) {
+  if (stopPos <= minPos) {
+    return existing ?? { minPos, stopPos };
+  }
+  if (existing && minPos <= existing.stopPos && stopPos >= existing.minPos) {
+    return {
+      minPos: Math.min(existing.minPos, minPos),
+      stopPos: Math.max(existing.stopPos, stopPos)
+    };
+  }
+  if (!existing || stopPos - minPos >= existing.stopPos - existing.minPos) {
+    return { minPos, stopPos };
+  }
+  return existing;
+}
+function scanConservativeLexicalIdInventory(rawDocText, budget) {
+  const ids = /* @__PURE__ */ new Set();
+  const lastOffsetById = /* @__PURE__ */ new Map();
+  const n = rawDocText.length;
+  let pos = 0;
+  while (pos < n) {
+    const avail = budget.availableNormalUnits();
+    if (avail <= 0) {
+      budget.charge("idInventory", 1);
+      budget.markExhausted();
+      return { ids, lastOffsetById, complete: false };
+    }
+    let open = -1;
+    if (avail >= n - pos) {
+      open = rawDocText.indexOf("{", pos);
+      const scanned = open === -1 ? n - pos : open - pos + 1;
+      if (!budget.charge("idInventory", scanned)) {
+        return { ids, lastOffsetById, complete: false };
+      }
+      if (open === -1) {
+        break;
+      }
+    } else {
+      const end = pos + avail;
+      let steps2 = 0;
+      while (pos < end) {
+        steps2 += 1;
+        if (rawDocText[pos] === "{") {
+          open = pos;
+          break;
+        }
+        pos += 1;
+      }
+      if (!budget.charge("idInventory", steps2)) {
+        return { ids, lastOffsetById, complete: false };
+      }
+      if (open === -1) {
+        budget.charge("idInventory", 1);
+        budget.markExhausted();
+        return { ids, lastOffsetById, complete: false };
+      }
+    }
+    let lastOpen = open;
+    let p = open + 1;
+    const availInner = budget.availableNormalUnits();
+    if (availInner < 10) {
+      budget.charge("idInventory", Math.max(1, availInner));
+      budget.markExhausted();
+      return { ids, lastOffsetById, complete: false };
+    }
+    const maxSteps = Math.max(0, Math.floor((availInner - 8) / 10));
+    const innerLimit = Math.min(n, p + maxSteps);
+    let steps = 0;
+    let closedOrBroken = false;
+    while (p < innerLimit) {
+      const ch = rawDocText[p];
+      steps += 1;
+      if (ch === "\n" || ch === "\r") {
+        if (!budget.charge("idInventory", steps)) {
+          return { ids, lastOffsetById, complete: false };
+        }
+        pos = p + 1;
+        closedOrBroken = true;
+        break;
+      }
+      if (ch === "{") {
+        lastOpen = p;
+        p += 1;
+        continue;
+      }
+      if (ch === "}") {
+        const innerLen = p - lastOpen - 1;
+        const parseCost = innerLen > 0 ? 8 * innerLen + 8 : 2;
+        if (!budget.charge("idInventory", steps + parseCost)) {
+          return { ids, lastOffsetById, complete: false };
+        }
+        if (innerLen > 0) {
+          const identifier = extractConservativeArrowIdentifier(rawDocText, lastOpen + 1, p);
+          if (identifier) {
+            ids.add(identifier);
+            lastOffsetById.set(identifier, lastOpen);
+          }
+        }
+        pos = p + 1;
+        closedOrBroken = true;
+        break;
+      }
+      p += 1;
+    }
+    if (!closedOrBroken) {
+      budget.charge("idInventory", steps);
+      if (p < n) {
+        budget.charge("idInventory", 1);
+        budget.markExhausted();
+        return { ids, lastOffsetById, complete: false };
+      }
+      pos = n;
+    }
+  }
+  return { ids, lastOffsetById, complete: true };
+}
+function findExcludedHtmlCommentRangeEnd(ctx, openPos, inParagraph, containers) {
+  const { docText, n, budget } = ctx;
+  const cachedStop = ctx.noHtmlCloserBeforeByTag.get("<!--");
+  if (isInsideNegativeMark(cachedStop, openPos + 4)) {
+    if (!budget.charge("grammarState", 1)) {
+      return { end: -1, aborted: true };
+    }
+    return { end: -1, aborted: false };
+  }
+  const blockRes = isLineStartHtmlBlockBounded(ctx, openPos, containers);
+  if (blockRes.aborted) {
+    return { end: -1, aborted: true };
+  }
+  const isBlockComment = blockRes.isBlock;
+  const maxSteps = Math.max(0, Math.floor(budget.availableNormalUnits() / 2));
+  const limit = Math.min(n, openPos + 4 + maxSteps);
+  let k = openPos + 4;
+  let steps = 4;
+  while (k < limit) {
+    steps += 1;
+    if (docText[k] === "-" && docText[k + 1] === "-" && docText[k + 2] === ">") {
+      if (!budget.charge("sourceText", steps) || !budget.charge("grammarState", steps)) {
+        return { end: -1, aborted: true };
+      }
+      return { end: k + 3, aborted: false };
+    }
+    if (docText[k] === "\n") {
+      if (!isBlockComment) {
+        if (!budget.charge("sourceText", steps) || !budget.charge("grammarState", steps)) {
+          return { end: -1, aborted: true };
+        }
+        steps = 0;
+        const intr = doesInlineHtmlLineInterruptBounded(ctx, k, inParagraph, containers);
+        if (intr.aborted) {
+          return { end: -1, aborted: true };
+        }
+        if (intr.interrupted) {
+          ctx.noHtmlCloserBeforeByTag.set("<!--", mergeNegativeMark(ctx.noHtmlCloserBeforeByTag.get("<!--"), openPos + 4, k));
+          return { end: -1, aborted: false };
+        }
+      }
+    }
+    k += 1;
+  }
+  if (k < n) {
+    budget.charge("sourceText", steps);
+    budget.charge("grammarState", 1);
+    return { end: -1, aborted: true };
+  }
+  if (!budget.charge("sourceText", steps) || !budget.charge("grammarState", steps)) {
+    return { end: -1, aborted: true };
+  }
+  if (!isBlockComment) {
+    ctx.noHtmlCloserBeforeByTag.set("<!--", mergeNegativeMark(ctx.noHtmlCloserBeforeByTag.get("<!--"), openPos + 4, n));
+  }
+  return { end: isBlockComment ? n : -1, aborted: false };
+}
+function findExcludedHtmlTagRangeEnd(ctx, openPos, inParagraph, containers) {
+  const { docText, n, budget } = ctx;
+  if (docText.startsWith("<!--", openPos)) {
+    return findExcludedHtmlCommentRangeEnd(ctx, openPos, inParagraph, containers);
+  }
+  const open = parseExcludedHtmlOpenTagBounded(ctx, openPos, inParagraph, containers);
+  if (open?.aborted) {
+    return { end: -1, aborted: true };
+  }
+  if (!open || open.selfClosing) {
+    if (!budget.charge("grammarState", 1)) {
+      return { end: -1, aborted: true };
+    }
+    return { end: -1, aborted: false };
+  }
+  const allowInterrupt = isType1HtmlBlockTag(open.tag);
+  const tagKey = `${open.tag}:${allowInterrupt ? "t1" : inParagraph ? "p" : "l"}`;
+  const cachedStop = ctx.noHtmlCloserBeforeByTag.get(tagKey);
+  if (isInsideNegativeMark(cachedStop, open.end)) {
+    if (!budget.charge("grammarState", 1)) {
+      return { end: -1, aborted: true };
+    }
+    return { end: allowInterrupt ? n : -1, aborted: false };
+  }
+  const allowNesting = open.tag === "code" || open.tag === "pre";
+  const maxSteps = Math.max(0, Math.floor(budget.availableNormalUnits() / 2));
+  const limit = Math.min(n, open.end + maxSteps);
+  let k = open.end;
+  let depth = 1;
+  let steps = 0;
+  let sawAnyCloseTag = false;
+  while (k < limit) {
+    const ch = docText[k];
+    steps += 1;
+    if (ch === "\n") {
+      if (!allowInterrupt) {
+        if (!budget.charge("sourceText", steps) || !budget.charge("grammarState", steps)) {
+          return { end: -1, aborted: true };
+        }
+        steps = 0;
+        const intr = doesInlineHtmlLineInterruptBounded(ctx, k, inParagraph, containers);
+        if (intr.aborted) {
+          return { end: -1, aborted: true };
+        }
+        if (intr.interrupted) {
+          if (!sawAnyCloseTag) {
+            ctx.noHtmlCloserBeforeByTag.set(tagKey, mergeNegativeMark(ctx.noHtmlCloserBeforeByTag.get(tagKey), open.end, k));
+          }
+          return { end: -1, aborted: false };
+        }
+      }
+      k += 1;
+      continue;
+    }
+    if (ch === "<") {
+      if (steps > 0 && (!budget.charge("sourceText", steps) || !budget.charge("grammarState", steps))) {
+        return { end: -1, aborted: true };
+      }
+      steps = 0;
+      const closeRes = parseExcludedHtmlCloseTagBounded(ctx, k, open.tag, allowInterrupt, inParagraph, containers);
+      if (closeRes.aborted) {
+        return { end: -1, aborted: true };
+      }
+      if (closeRes.end !== -1) {
+        sawAnyCloseTag = true;
+        depth -= 1;
+        k = closeRes.end;
+        if (depth === 0) {
+          return { end: k, aborted: false };
+        }
+        continue;
+      }
+      if (allowNesting) {
+        const nested = parseExcludedHtmlOpenTagBounded(ctx, k, inParagraph, containers, open.tag);
+        if (nested?.aborted) {
+          return { end: -1, aborted: true };
+        }
+        if (nested && !nested.selfClosing) {
+          depth += 1;
+          k = nested.end;
+          continue;
+        }
+      }
+    }
+    k += 1;
+  }
+  if (k < n) {
+    budget.charge("sourceText", steps);
+    budget.charge("grammarState", 1);
+    return { end: -1, aborted: true };
+  }
+  if (!budget.charge("sourceText", steps) || !budget.charge("grammarState", steps)) {
+    return { end: -1, aborted: true };
+  }
+  if (!sawAnyCloseTag) {
+    ctx.noHtmlCloserBeforeByTag.set(tagKey, mergeNegativeMark(ctx.noHtmlCloserBeforeByTag.get(tagKey), open.end, n));
+  }
+  return { end: allowInterrupt ? n : -1, aborted: false };
+}
+function scanInlineCodeSpanBounded(ctx, startPos, inParagraph, containers) {
+  const { docText, n, budget } = ctx;
+  const availOpen = Math.max(0, Math.floor(budget.availableNormalUnits() / 2));
+  const openLimit = Math.min(n, startPos + availOpen);
+  let tickEnd = startPos;
+  while (tickEnd < openLimit && docText[tickEnd] === "`") {
+    tickEnd++;
+  }
+  const tickCount = tickEnd - startPos;
+  if (tickCount > 0 && (!budget.charge("grammarState", tickCount) || !budget.charge("sourceText", tickCount))) {
+    return { tickEnd, closeEnd: -1, aborted: true };
+  }
+  if (tickEnd >= openLimit && tickEnd < n && docText[tickEnd] === "`") {
+    budget.markExhausted();
+    return { tickEnd, closeEnd: -1, aborted: true };
+  }
+  const cached = ctx.noCodeCloserBeforeByLen.get(tickCount);
+  if (cached !== void 0 && cached.inParagraph === inParagraph && isInsideNegativeMark(cached, tickEnd)) {
+    if (!budget.charge("grammarState", 1)) {
+      return { tickEnd, closeEnd: -1, aborted: true };
+    }
+    return { tickEnd, closeEnd: -1, aborted: false };
+  }
+  const maxSteps = Math.max(0, Math.floor((budget.availableNormalUnits() - 2) / 2));
+  const limit = Math.min(n, tickEnd + maxSteps);
+  let k = tickEnd;
+  let closeEnd = -1;
+  let steps = 0;
+  while (k < limit) {
+    steps += 1;
+    if (docText[k] === "\n") {
+      if (!inParagraph) {
+        break;
+      }
+      const nextStart = k + 1;
+      if (nextStart >= n) {
+        break;
+      }
+      if (!budget.charge("sourceText", steps) || !budget.charge("grammarState", steps)) {
+        return { tickEnd, closeEnd: -1, aborted: true };
+      }
+      steps = 0;
+      const intr = doesLineInterruptParagraphAtNewlineBounded(ctx, nextStart, containers);
+      if (intr.aborted) {
+        return { tickEnd, closeEnd: -1, aborted: true };
+      }
+      if (intr.interrupted) {
+        break;
+      }
+      k++;
+      continue;
+    }
+    if (docText[k] === "`") {
+      let runEnd = k;
+      while (runEnd < limit && docText[runEnd] === "`") {
+        runEnd++;
+      }
+      steps += Math.max(0, runEnd - k - 1);
+      if (runEnd >= limit && runEnd < n && docText[runEnd] === "`") {
+        budget.charge("sourceText", steps);
+        budget.charge("grammarState", 1);
+        budget.markExhausted();
+        return { tickEnd, closeEnd: -1, aborted: true };
+      }
+      if (runEnd - k === tickCount) {
+        closeEnd = runEnd;
+        break;
+      }
+      k = runEnd;
+      continue;
+    }
+    k++;
+  }
+  if (closeEnd === -1 && k >= limit && k < n) {
+    budget.charge("sourceText", steps);
+    budget.charge("grammarState", 1);
+    return { tickEnd, closeEnd: -1, aborted: true };
+  }
+  if (!budget.charge("sourceText", steps) || !budget.charge("grammarState", steps)) {
+    return { tickEnd, closeEnd: -1, aborted: true };
+  }
+  if (closeEnd === -1) {
+    const prev = ctx.noCodeCloserBeforeByLen.get(tickCount);
+    const merged = prev && prev.inParagraph === inParagraph ? mergeNegativeMark(prev, tickEnd, k) : { minPos: tickEnd, stopPos: k };
+    ctx.noCodeCloserBeforeByLen.set(tickCount, { ...merged, inParagraph });
+  }
+  return { tickEnd, closeEnd, aborted: false };
+}
+function isInlineMathStartAfterDollar(nextCh) {
+  return nextCh !== "" && /[A-Za-z0-9\\({[]/.test(nextCh);
+}
+function isCurrencyDollarOpener(docText, dollarPos) {
+  const tail = docText.slice(dollarPos + 1, Math.min(docText.length, dollarPos + 32));
+  return /^\d+(?:[.,]\d+)*(?:[,.;:!?)\]}"'\r\n]|$|[ \t]+(?![+\-*/=^_<>{}[\]()\\|%0-9]))/.test(tail);
+}
+function isPositionBackslashEscaped(docText, pos) {
+  let backslashes = 0;
+  let p = pos - 1;
+  while (p >= 0 && docText[p] === "\\") {
+    backslashes += 1;
+    p -= 1;
+  }
+  return backslashes % 2 === 1;
+}
+function isPositionBackslashEscapedBounded(ctx, pos) {
+  const { docText, budget } = ctx;
+  let backslashes = 0;
+  let p = pos - 1;
+  const avail = Math.max(0, Math.floor(budget.availableNormalUnits() / 2));
+  const stopMin = Math.max(-1, p - avail);
+  let steps = 0;
+  while (p > stopMin && docText[p] === "\\") {
+    backslashes += 1;
+    steps += 1;
+    p -= 1;
+  }
+  if (!budget.charge("sourceText", Math.max(1, steps)) || !budget.charge("grammarState", Math.max(1, steps))) {
+    return { escaped: false, aborted: true };
+  }
+  if (p >= 0 && docText[p] === "\\") {
+    budget.markExhausted();
+    return { escaped: false, aborted: true };
+  }
+  return { escaped: backslashes % 2 === 1, aborted: false };
+}
+function isValidInlineMathCloserAtBounded(ctx, dollarPos, currencyOpener, inParagraph, containers, allowCurrencyLookahead) {
+  const { docText, n, budget } = ctx;
+  if (!budget.charge("grammarState", 1)) {
+    return { valid: false, aborted: true };
+  }
+  if (dollarPos + 1 < n && docText[dollarPos + 1] === "$") {
+    return { valid: false, aborted: false };
+  }
+  const prevCh = docText[dollarPos - 1];
+  const nextCh = dollarPos + 1 < n ? docText[dollarPos + 1] : "";
+  const nextIsDigit = nextCh >= "0" && nextCh <= "9";
+  if (isWhitespace(prevCh) || nextIsDigit) {
+    return { valid: false, aborted: false };
+  }
+  if (!currencyOpener || !allowCurrencyLookahead) {
+    return { valid: !currencyOpener || !isInlineMathStartAfterDollar(nextCh), aborted: false };
+  }
+  if (!isInlineMathStartAfterDollar(nextCh)) {
+    return { valid: true, aborted: false };
+  }
+  const look = resolveInlineMathBounded(ctx, dollarPos, inParagraph, containers, false, 1);
+  if (look.kind === "aborted") {
+    return { valid: false, aborted: true };
+  }
+  return { valid: look.kind !== "definite", aborted: false };
+}
+function isPartnerSupersededLocallyBounded(ctx, mCloseEnd, partnerStart, tickCount, inParagraph, containers, arbitrationDepth, lineStartHint) {
+  const { docText, n, budget } = ctx;
+  if (partnerStart <= mCloseEnd)
+    return { superseded: false, aborted: false };
+  if (!budget.charge("grammarState", 2)) {
+    return { superseded: false, aborted: true };
+  }
+  const esc = isPositionBackslashEscapedBounded(ctx, partnerStart);
+  if (esc.aborted) {
+    return { superseded: false, aborted: true };
+  }
+  if (esc.escaped) {
+    return { superseded: true, aborted: false };
+  }
+  const afterPartner = partnerStart + tickCount;
+  if (afterPartner < n && !isWhitespace(docText[afterPartner])) {
+    const downCode = scanInlineCodeSpanBounded(ctx, partnerStart, inParagraph, containers);
+    if (downCode.aborted)
+      return { superseded: false, aborted: true };
+    if (downCode.closeEnd !== -1) {
+      return { superseded: true, aborted: false };
+    }
+  }
+  if (arbitrationDepth === 0) {
+    let p = mCloseEnd;
+    while (p < partnerStart) {
+      if (!budget.charge("grammarState", 1)) {
+        return { superseded: false, aborted: true };
+      }
+      if (docText[p] === "\\" && p + 1 < partnerStart) {
+        p += 2;
+        continue;
+      }
+      if (docText[p] === "$") {
+        if (p + 1 < partnerStart && docText[p + 1] === "$") {
+          const disp = resolveDisplayMathBounded(ctx, p, inParagraph, containers, 1, lineStartHint);
+          if (disp.kind === "aborted")
+            return { superseded: false, aborted: true };
+          if (disp.kind === "definite" && disp.closeEnd > partnerStart) {
+            return { superseded: true, aborted: false };
+          }
+          if (disp.kind === "definite" && disp.closeEnd > p) {
+            p = disp.closeEnd;
+            continue;
+          }
+          p += 2;
+          continue;
+        }
+        const inl = resolveInlineMathBounded(ctx, p, inParagraph, containers, true, 1);
+        if (inl.kind === "aborted")
+          return { superseded: false, aborted: true };
+        if (inl.kind === "definite" && inl.closeEnd > partnerStart) {
+          return { superseded: true, aborted: false };
+        }
+        if (inl.kind === "definite" && inl.closeEnd > p) {
+          p = inl.closeEnd;
+          continue;
+        }
+      }
+      p += 1;
+    }
+  }
+  return { superseded: false, aborted: false };
+}
+function resolveInlineMathBounded(ctx, openPos, inParagraph, containers, allowCurrencyLookahead, arbitrationDepth) {
+  const { docText, n, budget } = ctx;
+  if (openPos + 1 >= n || isWhitespace(docText[openPos + 1]) || docText[openPos + 1] === "$") {
+    return { kind: "none" };
+  }
+  if (isInsideNegativeMark(ctx.noSingleDollarLineEnd, openPos + 1)) {
+    if (!budget.charge("grammarState", 1))
+      return { kind: "aborted" };
+    return { kind: "none" };
+  }
+  const initCost = allowCurrencyLookahead ? Math.min(34, n - openPos + 2) : 2;
+  if (!budget.charge("grammarState", initCost)) {
+    return { kind: "aborted" };
+  }
+  const currencyOpener = allowCurrencyLookahead && isCurrencyDollarOpener(docText, openPos);
+  const maxSteps = Math.max(0, Math.floor((budget.availableNormalUnits() - 4) / 2));
+  const limit = Math.min(n, openPos + 1 + maxSteps);
+  let k = openPos + 1;
+  let steps = 0;
+  let sawAnyDollarOnLine = false;
+  while (k < limit && docText[k] !== "\n" && docText[k] !== "\r") {
+    if (docText[k] === "\\") {
+      if (k + 1 < n) {
+        steps += 2;
+        k += 2;
+      } else {
+        steps += 1;
+        k += 1;
+      }
+      continue;
+    }
+    steps += 1;
+    if (docText[k] === "`") {
+      if (!budget.charge("sourceText", steps) || !budget.charge("grammarState", steps)) {
+        return { kind: "aborted" };
+      }
+      steps = 0;
+      const codeRes = scanInlineCodeSpanBounded(ctx, k, inParagraph, containers);
+      if (codeRes.aborted)
+        return { kind: "aborted" };
+      const { tickEnd, closeEnd: codeEnd } = codeRes;
+      if (codeEnd !== -1) {
+        const nlCheck = findNewlineInRangeBounded(ctx, k, codeEnd);
+        if (nlCheck.aborted)
+          return { kind: "aborted" };
+        const nl = nlCheck.nlPos;
+        const innerLimit = nl !== -1 && nl < codeEnd ? nl : codeEnd;
+        if (!currencyOpener) {
+          const tickCount = tickEnd - k;
+          const partnerStart = codeEnd - tickCount;
+          const innerAvail = Math.max(0, Math.floor((budget.availableNormalUnits() - 4) / 2));
+          if (innerLimit - tickEnd > innerAvail) {
+            budget.charge("sourceText", innerAvail);
+            budget.markExhausted();
+            return { kind: "aborted" };
+          }
+          let m = tickEnd;
+          let innerSteps = 0;
+          while (m < innerLimit) {
+            if (docText[m] === "\\") {
+              if (m + 1 < innerLimit) {
+                innerSteps += 2;
+                m += 2;
+              } else {
+                innerSteps += 1;
+                m += 1;
+              }
+              continue;
+            }
+            innerSteps += 1;
+            if (docText[m] === "$") {
+              sawAnyDollarOnLine = true;
+              if (!budget.charge("sourceText", innerSteps) || !budget.charge("grammarState", innerSteps)) {
+                return { kind: "aborted" };
+              }
+              innerSteps = 0;
+              if (m + 1 < n && docText[m + 1] === "$") {
                 break;
               }
-              const afterContainers = peekIndentColumns(docText, lineMatch.cursor, nextLineEnd);
-              const k = afterContainers.pos;
-              let closeEnd = k;
-              while (closeEnd < nextLineEnd && docText[closeEnd] === fenceChar) {
-                closeEnd++;
+              const closerCheck = m > tickEnd ? isValidInlineMathCloserAtBounded(ctx, m, false, inParagraph, containers, allowCurrencyLookahead) : { valid: false, aborted: false };
+              if (closerCheck.aborted)
+                return { kind: "aborted" };
+              if (m > tickEnd && closerCheck.valid) {
+                const mCloseEnd = m + 1;
+                const sup = isPartnerSupersededLocallyBounded(ctx, mCloseEnd, partnerStart, tickCount, inParagraph, containers, arbitrationDepth);
+                if (sup.aborted)
+                  return { kind: "aborted" };
+                if (sup.superseded) {
+                  return { kind: "definite", closeEnd: mCloseEnd };
+                }
+                if (arbitrationDepth === 0 && !isInlineMathStartAfterDollar(docText[m + 1] ?? "")) {
+                  const escOpen = isPositionBackslashEscapedBounded(ctx, openPos);
+                  if (escOpen.aborted)
+                    return { kind: "aborted" };
+                  const isLiteralDollarQuickFix = partnerStart === mCloseEnd && !escOpen.escaped;
+                  return {
+                    kind: "ambiguous",
+                    mathEnd: mCloseEnd,
+                    codeStart: k,
+                    codeEnd,
+                    quickFixDollarOffset: isLiteralDollarQuickFix ? openPos : void 0
+                  };
+                }
               }
-              const closeLen = closeEnd - k;
-              let tail = closeEnd;
-              while (tail < nextLineEnd && (isSpaceOrTab(docText[tail]) || docText[tail] === "\r")) {
-                tail++;
+              break;
+            }
+            m += 1;
+          }
+          if (!budget.charge("sourceText", innerSteps) || !budget.charge("grammarState", innerSteps)) {
+            return { kind: "aborted" };
+          }
+        }
+        if (nl !== -1 && nl < codeEnd) {
+          return { kind: "none" };
+        }
+        k = codeEnd;
+        continue;
+      }
+      k = tickEnd;
+      continue;
+    }
+    if (docText[k] === "<") {
+      if (!budget.charge("sourceText", steps) || !budget.charge("grammarState", steps)) {
+        return { kind: "aborted" };
+      }
+      steps = 0;
+      const htmlRes = findExcludedHtmlTagRangeEnd(ctx, k, inParagraph, containers);
+      if (htmlRes.aborted)
+        return { kind: "aborted" };
+      if (htmlRes.end !== -1) {
+        const nlHtml = findNewlineInRangeBounded(ctx, k, htmlRes.end);
+        if (nlHtml.aborted)
+          return { kind: "aborted" };
+        if (nlHtml.nlPos !== -1 && nlHtml.nlPos < htmlRes.end) {
+          return { kind: "none" };
+        }
+        k = htmlRes.end;
+        continue;
+      }
+    }
+    if (docText[k] === "$") {
+      sawAnyDollarOnLine = true;
+      if (!budget.charge("sourceText", steps) || !budget.charge("grammarState", steps)) {
+        return { kind: "aborted" };
+      }
+      steps = 0;
+      const closer = isValidInlineMathCloserAtBounded(ctx, k, currencyOpener, inParagraph, containers, allowCurrencyLookahead);
+      if (closer.aborted)
+        return { kind: "aborted" };
+      return closer.valid ? { kind: "definite", closeEnd: k + 1 } : { kind: "none" };
+    }
+    k += 1;
+  }
+  if (k >= limit && k < n && docText[k] !== "\n" && docText[k] !== "\r") {
+    budget.charge("sourceText", steps);
+    budget.charge("grammarState", 1);
+    return { kind: "aborted" };
+  }
+  if (!budget.charge("sourceText", steps) || !budget.charge("grammarState", steps)) {
+    return { kind: "aborted" };
+  }
+  if (!sawAnyDollarOnLine && k <= n) {
+    ctx.noSingleDollarLineEnd = mergeNegativeMark(ctx.noSingleDollarLineEnd, openPos + 1, k);
+  }
+  return { kind: "none" };
+}
+function checkMidlineCrossBlankDisplayMathEnd(ctx, openPos, containers) {
+  const { docText, n, budget } = ctx;
+  if (isInsideNegativeMark(ctx.noStandaloneDoubleDollarBefore, openPos + 2)) {
+    if (!budget.charge("grammarState", 1))
+      return { closeEnd: -1, aborted: true };
+    return { closeEnd: -1, aborted: false };
+  }
+  let pos = openPos + 2;
+  let sawBlank = false;
+  let fenceChar = null;
+  let fenceLen = 0;
+  while (pos < n) {
+    const lineLookup = findLineEndBounded(docText, pos, n, budget, "sourceText");
+    if (lineLookup.aborted) {
+      return { closeEnd: -1, aborted: true };
+    }
+    const lineEnd = lineLookup.lineEnd;
+    const lineCost = Math.min(n - pos, lineEnd - pos + 1);
+    if (!budget.charge("grammarState", lineCost + containers.length + 2)) {
+      return { closeEnd: -1, aborted: true };
+    }
+    const lineMatch = matchExistingContainers(docText, pos, lineEnd, containers);
+    if (lineMatch.matchedCount < containers.length) {
+      break;
+    }
+    if (lineMatch.isBlank) {
+      sawBlank = true;
+    } else {
+      const after = peekIndentColumns(docText, lineMatch.cursor, lineEnd);
+      if (fenceChar !== null) {
+        let cEnd = after.pos;
+        while (cEnd < lineEnd && docText[cEnd] === fenceChar)
+          cEnd++;
+        if (after.cols <= 3 && cEnd - after.pos >= fenceLen && isRestBlank(docText, cEnd, lineEnd)) {
+          fenceChar = null;
+          fenceLen = 0;
+        }
+      } else {
+        const opener = parseFenceOpener(docText, after.pos, lineEnd, after.cols);
+        if (opener) {
+          fenceChar = opener.fenceChar;
+          fenceLen = opener.fenceLen;
+        } else if (sawBlank && after.cols <= 3 && after.pos + 2 <= lineEnd && docText[after.pos] === "$" && docText[after.pos + 1] === "$" && isRestBlank(docText, after.pos + 2, lineEnd)) {
+          return { closeEnd: after.pos + 2, aborted: false };
+        }
+      }
+    }
+    pos = lineEnd < n ? lineEnd + 1 : n;
+  }
+  if (fenceChar === null) {
+    ctx.noStandaloneDoubleDollarBefore = mergeNegativeMark(ctx.noStandaloneDoubleDollarBefore, openPos + 2, pos);
+  }
+  return { closeEnd: -1, aborted: false };
+}
+function resolveDisplayMathBounded(ctx, openPos, inParagraph, containers, arbitrationDepth, lineStartHint) {
+  const { docText, n, budget } = ctx;
+  if (!budget.charge("grammarState", 2)) {
+    return { kind: "aborted" };
+  }
+  const lsInfo = checkIsLineStartWithContainersBounded(ctx, openPos, containers, lineStartHint);
+  if (lsInfo.aborted)
+    return { kind: "aborted" };
+  const curLineStart = lsInfo.lineStart;
+  const isLineStartMathOpener = lsInfo.isLineStart;
+  let isStandaloneMathOpener = false;
+  if (isLineStartMathOpener) {
+    const blankRes = isRestBlankUntilNewlineOrEofBounded(ctx, openPos + 2);
+    if (blankRes.aborted)
+      return { kind: "aborted" };
+    isStandaloneMathOpener = blankRes.blank;
+  }
+  const isWeakMidLineDoubleDollar = !isLineStartMathOpener && openPos + 2 < n && isWhitespace(docText[openPos + 2]);
+  if (!isStandaloneMathOpener && isInsideNegativeMark(ctx.noDoubleDollarBefore, openPos + 2)) {
+    if (arbitrationDepth === 0 && !isLineStartMathOpener) {
+      const bm08 = checkMidlineCrossBlankDisplayMathEnd(ctx, openPos, containers);
+      if (bm08.aborted)
+        return { kind: "aborted" };
+      if (bm08.closeEnd !== -1) {
+        return { kind: "conservative-suppress", suppressEnd: bm08.closeEnd };
+      }
+    }
+    return { kind: "none" };
+  }
+  const checkDisplayLineBreak = (nlPos, sawBlank) => {
+    if (!isLineStartMathOpener && !inParagraph) {
+      return { ok: false, sawBlank };
+    }
+    const nextStart = nlPos + 1;
+    if (nextStart >= n) {
+      return { ok: false, sawBlank };
+    }
+    if (isLineStartMathOpener) {
+      const avail = Math.max(0, Math.floor(budget.availableNormalUnits() / 2));
+      if (avail < containers.length + 20) {
+        budget.charge("grammarState", 1);
+        budget.markExhausted();
+        return { ok: false, sawBlank, aborted: true };
+      }
+      const nextLookup = findLineEndBounded(docText, nextStart, n, budget, "sourceText");
+      if (nextLookup.aborted) {
+        return { ok: false, sawBlank, aborted: true };
+      }
+      const nextEnd = nextLookup.lineEnd;
+      if (!budget.charge("grammarState", nextEnd - nextStart + containers.length + 4)) {
+        return { ok: false, sawBlank, aborted: true };
+      }
+      const nextMatch = matchExistingContainers(docText, nextStart, nextEnd, containers);
+      if (nextMatch.matchedCount < containers.length) {
+        return { ok: false, sawBlank };
+      }
+      const nextSawBlank = sawBlank || nextMatch.isBlank;
+      if (!isStandaloneMathOpener && nextSawBlank) {
+        const afterContainers = peekIndentColumns(docText, nextMatch.cursor, nextEnd);
+        if (afterContainers.cols <= 3 && (parseFenceOpener(docText, afterContainers.pos, nextEnd, afterContainers.cols) !== null || RAW_HTML_BLOCK_OPEN_RE.test(docText.slice(afterContainers.pos, Math.min(nextEnd, afterContainers.pos + 16))))) {
+          return { ok: false, sawBlank: nextSawBlank };
+        }
+      }
+      return { ok: true, sawBlank: nextSawBlank };
+    }
+    const intr = doesLineInterruptParagraphAtNewlineBounded(ctx, nextStart, containers);
+    if (intr.aborted) {
+      return { ok: false, sawBlank, aborted: true };
+    }
+    return {
+      ok: !intr.interrupted,
+      sawBlank,
+      stoppedAtBlank: intr.interrupted
+    };
+  };
+  const isValidDisplayCloser = (dollarPos, dollarLineStart, sawBlank) => {
+    if (!isStandaloneMathOpener && !sawBlank) {
+      return { valid: true, aborted: false };
+    }
+    const blankTail = isRestBlankUntilNewlineOrEofBounded(ctx, dollarPos + 2);
+    if (blankTail.aborted) {
+      return { valid: false, aborted: true };
+    }
+    if (!blankTail.blank) {
+      return { valid: false, aborted: false };
+    }
+    if (sawBlank) {
+      const prefixLen = Math.max(1, dollarPos - dollarLineStart);
+      if (!budget.charge("grammarState", prefixLen + containers.length + 2)) {
+        return { valid: false, aborted: true };
+      }
+      const closeMatch = matchExistingContainers(docText, dollarLineStart, dollarPos, containers);
+      return {
+        valid: closeMatch.matchedCount === containers.length && isRestBlank(docText, closeMatch.cursor.pos, dollarPos),
+        aborted: false
+      };
+    }
+    return { valid: true, aborted: false };
+  };
+  const maxSteps = Math.max(0, Math.floor((budget.availableNormalUnits() - 4) / 2));
+  const limit = Math.min(n, openPos + 2 + maxSteps);
+  let k = openPos + 2;
+  let currentLineStart = curLineStart;
+  let sawBlankLine = false;
+  let sawAnyDoubleDollar = false;
+  let abortedByContainer = false;
+  let abortedAtBlank = false;
+  let steps = 0;
+  while (k < limit) {
+    if (docText[k] === "\\") {
+      if (k + 1 < n) {
+        steps += 2;
+        k += 2;
+      } else {
+        steps += 1;
+        k += 1;
+      }
+      continue;
+    }
+    steps += 1;
+    if (!isStandaloneMathOpener && docText[k] === "`") {
+      if (!budget.charge("sourceText", steps) || !budget.charge("grammarState", steps)) {
+        return { kind: "aborted" };
+      }
+      steps = 0;
+      const codeRes = scanInlineCodeSpanBounded(ctx, k, inParagraph, containers);
+      if (codeRes.aborted)
+        return { kind: "aborted" };
+      const { tickEnd, closeEnd: codeEnd } = codeRes;
+      if (codeEnd !== -1) {
+        const tickCount = tickEnd - k;
+        const partnerStart = codeEnd - tickCount;
+        {
+          const innerAvail = Math.max(0, Math.floor((budget.availableNormalUnits() - 4) / 2));
+          if (codeEnd - tickEnd > innerAvail) {
+            budget.charge("sourceText", innerAvail);
+            budget.markExhausted();
+            return { kind: "aborted" };
+          }
+          let m = tickEnd;
+          let innerSawBlank = sawBlankLine;
+          let innerLineStart = currentLineStart;
+          let innerSteps = 0;
+          while (m < codeEnd) {
+            if (docText[m] === "\\") {
+              if (m + 1 < codeEnd) {
+                innerSteps += 2;
+                m += 2;
+              } else {
+                innerSteps += 1;
+                m += 1;
               }
-              const isClosingFence = afterContainers.cols <= 3 && closeLen >= fenceLen && tail === nextLineEnd;
-              blockEnd = nextLineEnd < n ? nextLineEnd + 1 : n;
-              pos = blockEnd;
-              if (isClosingFence) {
+              continue;
+            }
+            innerSteps += 1;
+            if (docText[m] === "\n") {
+              if (!budget.charge("sourceText", innerSteps) || !budget.charge("grammarState", innerSteps)) {
+                return { kind: "aborted" };
+              }
+              innerSteps = 0;
+              const br = checkDisplayLineBreak(m, innerSawBlank);
+              if (br.aborted)
+                return { kind: "aborted" };
+              if (!br.ok)
+                break;
+              innerSawBlank = br.sawBlank;
+              innerLineStart = m + 1;
+              m += 1;
+              continue;
+            }
+            if (docText[m] === "$" && m + 1 < codeEnd && docText[m + 1] === "$") {
+              sawAnyDoubleDollar = true;
+              if (!budget.charge("sourceText", innerSteps) || !budget.charge("grammarState", innerSteps)) {
+                return { kind: "aborted" };
+              }
+              innerSteps = 0;
+              if (m > tickEnd) {
+                const vc = isValidDisplayCloser(m, innerLineStart, innerSawBlank);
+                if (vc.aborted)
+                  return { kind: "aborted" };
+                if (vc.valid) {
+                  const mCloseEnd = m + 2;
+                  const sup = isPartnerSupersededLocallyBounded(ctx, mCloseEnd, partnerStart, tickCount, inParagraph, containers, arbitrationDepth, innerLineStart);
+                  if (sup.aborted)
+                    return { kind: "aborted" };
+                  if (sup.superseded) {
+                    return { kind: "definite", closeEnd: mCloseEnd };
+                  }
+                  if (arbitrationDepth === 0) {
+                    return {
+                      kind: "ambiguous",
+                      mathEnd: mCloseEnd,
+                      codeStart: k,
+                      codeEnd
+                    };
+                  }
+                }
+              }
+              m += 2;
+              continue;
+            }
+            m += 1;
+          }
+          if (!budget.charge("sourceText", innerSteps) || !budget.charge("grammarState", innerSteps)) {
+            return { kind: "aborted" };
+          }
+        }
+        const nlInSpan = findNewlineInRangeBounded(ctx, k, codeEnd);
+        if (nlInSpan.aborted)
+          return { kind: "aborted" };
+        if (nlInSpan.nlPos !== -1) {
+          const endLs = findLineStartBounded(ctx, codeEnd);
+          if (endLs.aborted)
+            return { kind: "aborted" };
+          currentLineStart = endLs.lineStart;
+        }
+        k = codeEnd;
+        continue;
+      }
+      k = tickEnd;
+      continue;
+    }
+    if (!isStandaloneMathOpener && docText[k] === "<") {
+      if (!budget.charge("sourceText", steps) || !budget.charge("grammarState", steps)) {
+        return { kind: "aborted" };
+      }
+      steps = 0;
+      const htmlRes = findExcludedHtmlTagRangeEnd(ctx, k, inParagraph, containers);
+      if (htmlRes.aborted)
+        return { kind: "aborted" };
+      if (htmlRes.end !== -1) {
+        const afterTagName = k + 5 < n ? docText[k + 5] : "";
+        const isInlineCodeHtml = k + 5 < n && docText.slice(k + 1, k + 5).toLowerCase() === "code" && (isWhitespace(afterTagName) || afterTagName === ">" || afterTagName === "/");
+        if (isInlineCodeHtml) {
+          const nlInHtml = findNewlineInRangeBounded(ctx, k, htmlRes.end);
+          if (nlInHtml.aborted)
+            return { kind: "aborted" };
+          if (nlInHtml.nlPos !== -1) {
+            const endLs = findLineStartBounded(ctx, htmlRes.end);
+            if (endLs.aborted)
+              return { kind: "aborted" };
+            currentLineStart = endLs.lineStart;
+          }
+          k = htmlRes.end;
+          continue;
+        }
+        break;
+      }
+    }
+    if (docText[k] === "\n") {
+      if (!budget.charge("sourceText", steps) || !budget.charge("grammarState", steps)) {
+        return { kind: "aborted" };
+      }
+      steps = 0;
+      const br = checkDisplayLineBreak(k, sawBlankLine);
+      if (br.aborted)
+        return { kind: "aborted" };
+      if (!br.ok) {
+        abortedByContainer = isLineStartMathOpener;
+        abortedAtBlank = Boolean(br.stoppedAtBlank);
+        break;
+      }
+      sawBlankLine = br.sawBlank;
+      currentLineStart = k + 1;
+      k += 1;
+      continue;
+    }
+    if (docText[k] === "$" && k + 1 < n && docText[k + 1] === "$") {
+      sawAnyDoubleDollar = true;
+      if (!budget.charge("sourceText", steps) || !budget.charge("grammarState", steps)) {
+        return { kind: "aborted" };
+      }
+      steps = 0;
+      const vc = isValidDisplayCloser(k, currentLineStart, sawBlankLine);
+      if (vc.aborted)
+        return { kind: "aborted" };
+      if (vc.valid) {
+        return { kind: "definite", closeEnd: k + 2 };
+      }
+      k += 2;
+      continue;
+    }
+    k += 1;
+  }
+  if (k >= limit && k < n) {
+    budget.charge("sourceText", steps);
+    budget.charge("grammarState", 1);
+    return { kind: "aborted" };
+  }
+  if (!budget.charge("sourceText", steps) || !budget.charge("grammarState", steps)) {
+    return { kind: "aborted" };
+  }
+  if (!sawAnyDoubleDollar) {
+    ctx.noDoubleDollarBefore = mergeNegativeMark(ctx.noDoubleDollarBefore, openPos + 2, k);
+  }
+  if (isStandaloneMathOpener && !abortedByContainer) {
+    return { kind: "definite", closeEnd: n };
+  }
+  if (arbitrationDepth === 0 && !isLineStartMathOpener && (abortedAtBlank || k === n)) {
+    const bm08 = checkMidlineCrossBlankDisplayMathEnd(ctx, openPos, containers);
+    if (bm08.aborted)
+      return { kind: "aborted" };
+    if (bm08.closeEnd !== -1) {
+      return { kind: "conservative-suppress", suppressEnd: bm08.closeEnd };
+    }
+  }
+  return { kind: "none" };
+}
+function findLineEndBounded(text, start, limit, budget, category) {
+  const avail = budget.availableNormalUnits();
+  if (avail <= 0) {
+    budget.charge(category, 1);
+    return { lineEnd: -1, aborted: true };
+  }
+  if (limit === text.length && avail >= limit - start) {
+    let nl = text.indexOf("\n", start);
+    if (nl === -1 || nl > limit)
+      nl = limit;
+    const cost = nl - start + 1;
+    if (!budget.charge(category, cost)) {
+      return { lineEnd: -1, aborted: true };
+    }
+    return { lineEnd: nl, aborted: false };
+  }
+  const end = Math.min(limit, start + avail);
+  let p = start;
+  let steps = 0;
+  while (p < end) {
+    steps += 1;
+    if (text[p] === "\n") {
+      if (!budget.charge(category, steps)) {
+        return { lineEnd: -1, aborted: true };
+      }
+      return { lineEnd: p, aborted: false };
+    }
+    p += 1;
+  }
+  budget.charge(category, steps);
+  if (p < limit) {
+    budget.charge(category, 1);
+    return { lineEnd: -1, aborted: true };
+  }
+  return { lineEnd: limit, aborted: false };
+}
+function insertSortedRange(list, item, budget) {
+  if (!budget.charge("rangesTokens", 2))
+    return false;
+  const origLen = list.length;
+  let insertAt = origLen;
+  while (insertAt > 0) {
+    const prev = list[insertAt - 1];
+    if (prev.from < item.from || prev.from === item.from && prev.to <= item.to) {
+      break;
+    }
+    if (!budget.charge("rangesTokens", 1))
+      return false;
+    insertAt -= 1;
+  }
+  if (insertAt === origLen) {
+    list.push(item);
+  } else {
+    list.splice(insertAt, 0, item);
+  }
+  return true;
+}
+function mergeTwoSortedRanges(a, b, budget) {
+  const merged = [];
+  let ia = 0;
+  let ib = 0;
+  while (ia < a.length || ib < b.length) {
+    if (!budget.charge("rangesTokens", 2))
+      return { merged, ok: false };
+    let next;
+    if (ib >= b.length || ia < a.length && (a[ia].from < b[ib].from || a[ia].from === b[ib].from && a[ia].to <= b[ib].to)) {
+      next = a[ia++];
+    } else {
+      next = b[ib++];
+    }
+    if (next.to <= next.from)
+      continue;
+    const prev = merged[merged.length - 1];
+    if (prev && next.from <= prev.to) {
+      prev.to = Math.max(prev.to, next.to);
+    } else {
+      merged.push({ from: next.from, to: next.to });
+    }
+  }
+  return { merged, ok: true };
+}
+function scanDisjointUnsafeIds(rawDocText, merged, budget, uncertainArrowIds) {
+  for (const span of merged) {
+    const spanEnd = Math.min(rawDocText.length, span.to);
+    if (spanEnd <= span.from)
+      continue;
+    const spanLen = spanEnd - span.from;
+    if (!budget.charge("rangesTokens", spanLen * 2)) {
+      return false;
+    }
+    const spanText = rawDocText.slice(span.from, spanEnd);
+    let pos = 0;
+    while (pos < spanLen) {
+      const open = spanText.indexOf("{", pos);
+      if (open === -1)
+        break;
+      if (!budget.charge("rangesTokens", open - pos + 1)) {
+        return false;
+      }
+      let lastOpen = open;
+      let p = open + 1;
+      const avail = budget.availableNormalUnits();
+      if (avail < 10) {
+        budget.charge("rangesTokens", Math.max(1, avail));
+        budget.markExhausted();
+        return false;
+      }
+      const maxSteps = Math.max(0, Math.floor((avail - 8) / 10));
+      const innerCap = Math.min(spanLen, p + maxSteps);
+      let steps = 0;
+      let done = false;
+      while (p < innerCap) {
+        steps += 1;
+        const ch = spanText[p];
+        if (ch === "\n" || ch === "\r") {
+          if (!budget.charge("rangesTokens", steps))
+            return false;
+          pos = p + 1;
+          done = true;
+          break;
+        }
+        if (ch === "{") {
+          lastOpen = p;
+          p += 1;
+          continue;
+        }
+        if (ch === "}") {
+          const innerLen = p - lastOpen - 1;
+          const parseCost = innerLen > 0 ? 8 * innerLen + 8 : 2;
+          if (!budget.charge("rangesTokens", steps + parseCost))
+            return false;
+          if (innerLen > 0) {
+            const identifier = extractConservativeArrowIdentifier(spanText, lastOpen + 1, p);
+            if (identifier) {
+              uncertainArrowIds.add(identifier);
+            }
+          }
+          pos = p + 1;
+          done = true;
+          break;
+        }
+        p += 1;
+      }
+      if (!done) {
+        budget.charge("rangesTokens", Math.max(1, steps));
+        if (p < spanLen) {
+          budget.markExhausted();
+          return false;
+        }
+        pos = spanLen;
+      }
+    }
+  }
+  return true;
+}
+function extractSafePlainTokensFromMasked(masked, rawDocText, excludedRanges, suppressionRanges, ambiguousRanges, incompleteFrom, budget) {
+  const tokens = [];
+  const mLen = masked.length;
+  const limit = incompleteFrom !== null ? Math.min(mLen, incompleteFrom) : mLen;
+  let pos = 0;
+  let exclIdx = 0;
+  let supIdx = 0;
+  let ambIdx = 0;
+  while (pos < limit) {
+    const avail = budget.availableNormalUnits();
+    if (avail <= 0) {
+      budget.charge("rangesTokens", 1);
+      budget.markExhausted();
+      return { tokens, ok: false };
+    }
+    const open = limit === mLen && avail >= mLen - pos ? masked.indexOf("{", pos) : (() => {
+      const scanLimit = Math.min(limit, pos + avail);
+      for (let q = pos; q < scanLimit; q++) {
+        if (masked.charCodeAt(q) === 123)
+          return q;
+      }
+      return -1;
+    })();
+    if (open === -1 || open >= limit) {
+      if (!budget.charge("rangesTokens", Math.min(avail, limit - pos))) {
+        return { tokens, ok: false };
+      }
+      if (avail < limit - pos) {
+        budget.charge("rangesTokens", 1);
+        budget.markExhausted();
+        return { tokens, ok: false };
+      }
+      break;
+    }
+    if (!budget.charge("rangesTokens", open - pos + 1)) {
+      return { tokens, ok: false };
+    }
+    let lastOpen = open;
+    let p = open + 1;
+    let steps = 0;
+    let done = false;
+    const innerAvail = budget.availableNormalUnits();
+    if (innerAvail < 10) {
+      budget.charge("rangesTokens", Math.max(1, innerAvail));
+      budget.markExhausted();
+      return { tokens, ok: false };
+    }
+    const maxSteps = Math.max(0, Math.floor((innerAvail - 8) / 10));
+    const innerCap = Math.min(limit, p + maxSteps);
+    while (p < innerCap) {
+      steps += 1;
+      const code = masked.charCodeAt(p);
+      if (code === 10 || code === 13) {
+        if (!budget.charge("rangesTokens", steps))
+          return { tokens, ok: false };
+        pos = p + 1;
+        done = true;
+        break;
+      }
+      if (code === 123) {
+        lastOpen = p;
+        p += 1;
+        continue;
+      }
+      if (code === 125) {
+        const tokFrom = lastOpen;
+        const tokTo = p + 1;
+        const tokLen = tokTo - tokFrom;
+        const parseCost = tokLen > 2 ? 8 * tokLen + 8 : 4;
+        if (!budget.charge("rangesTokens", steps + parseCost)) {
+          return { tokens, ok: false };
+        }
+        if (tokTo - tokFrom > 2) {
+          while (exclIdx < excludedRanges.length && excludedRanges[exclIdx].to <= tokFrom) {
+            exclIdx += 1;
+            if (!budget.charge("rangesTokens", 1))
+              return { tokens, ok: false };
+          }
+          const inExcl = exclIdx < excludedRanges.length && tokFrom < excludedRanges[exclIdx].to && tokTo > excludedRanges[exclIdx].from;
+          while (supIdx < suppressionRanges.length && suppressionRanges[supIdx].to <= tokFrom) {
+            supIdx += 1;
+            if (!budget.charge("rangesTokens", 1))
+              return { tokens, ok: false };
+          }
+          const inSup = supIdx < suppressionRanges.length && tokFrom < suppressionRanges[supIdx].to && tokTo > suppressionRanges[supIdx].from;
+          while (ambIdx < ambiguousRanges.length && ambiguousRanges[ambIdx].to <= tokFrom) {
+            ambIdx += 1;
+            if (!budget.charge("rangesTokens", 1))
+              return { tokens, ok: false };
+          }
+          const inAmb = ambIdx < ambiguousRanges.length && tokFrom < ambiguousRanges[ambIdx].to && tokTo > ambiguousRanges[ambIdx].from;
+          if (!inExcl && !inSup && !inAmb) {
+            let matchesMasked = true;
+            for (let k = tokFrom; k < tokTo; k++) {
+              if (masked.charCodeAt(k) !== rawDocText.charCodeAt(k)) {
+                matchesMasked = false;
                 break;
               }
             }
-            inParagraph = false;
-            pushExcludedRange(i, blockEnd);
-            i = blockEnd;
-            continue;
+            if (matchesMasked && extractConservativeArrowIdentifier(rawDocText, tokFrom + 1, tokTo - 1)) {
+              const raw = rawDocText.slice(tokFrom, tokTo);
+              const data = arrowSourceToArrowIdentifierData(raw.slice(1, -1));
+              if (data.identifier && data.identifier.trim()) {
+                tokens.push({ from: tokFrom, to: tokTo, raw, data });
+              }
+            }
           }
         }
+        pos = tokTo;
+        done = true;
+        break;
       }
-      const endsParagraph = relIndent <= 3 && (isAtxHeadingLine(docText, j, lineEnd) || isThematicBreakLine(docText, j, lineEnd) || inParagraph && isSetextHeadingUnderline(docText, j, lineEnd));
-      inParagraph = !endsParagraph;
+      p += 1;
     }
-    const ch = docText[i];
-    if (ch === "\\" && i + 1 < n) {
-      const next = docText[i + 1];
-      if (next === "\\" || next === "$" || next === "`") {
-        chunks.push(ch, next);
-        i += 2;
-        continue;
+    if (!done) {
+      budget.charge("rangesTokens", steps);
+      if (p < limit) {
+        budget.charge("rangesTokens", 1);
+        return { tokens, ok: false };
+      }
+      pos = limit;
+    }
+  }
+  return { tokens, ok: true };
+}
+function doesRangeOverlapSorted(ranges, from, to) {
+  if (ranges.length === 0)
+    return false;
+  let lo = 0;
+  let hi = ranges.length - 1;
+  while (lo <= hi) {
+    const mid = lo + hi >> 1;
+    const r = ranges[mid];
+    if (from < r.to && to > r.from)
+      return true;
+    if (to <= r.from) {
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  for (let idx = Math.max(0, lo - 2); idx < Math.min(ranges.length, lo + 3); idx++) {
+    const r = ranges[idx];
+    if (from < r.to && to > r.from)
+      return true;
+  }
+  return false;
+}
+function runBoundedMarkdownAnalysis(rawDocText, options) {
+  const n = rawDocText.length;
+  const budget = new WorkBudget(n, options?.workBudgetOverride, options?.stageWorkCaps);
+  budget.setStage("inventory");
+  const inventory = scanConservativeLexicalIdInventory(rawDocText, budget);
+  if (!inventory.complete || budget.exhausted) {
+    budget.enterTermination();
+    budget.chargeTermination(Math.max(1, n > 0 ? 4 : 1));
+    const metrics2 = budget.toMetrics();
+    return {
+      docLength: n,
+      blockInfo: {
+        lineStarts: [0],
+        blockIdByLine: [1],
+        excludedRanges: [],
+        masked: ""
+      },
+      excludedRanges: [],
+      ambiguousRanges: n > 0 ? [{ from: 0, to: n, reason: "analysis-incomplete" }] : [],
+      suppressionRanges: n > 0 ? [{ from: 0, to: n, reason: "analysis-incomplete" }] : [],
+      tokens: [],
+      rawEligibleTokens: [],
+      uncertainArrowIds: inventory.ids,
+      lexicalIdInventory: inventory.ids,
+      inventoryComplete: false,
+      analysisIncomplete: true,
+      incompleteFrom: 0,
+      boxPairing: createEmptyBoxPairingResult(),
+      diagnosticsReport: { groups: [], diagnostics: [], tokenCount: 0, work: metrics2 },
+      work: metrics2
+    };
+  }
+  budget.setStage("crNormalization");
+  let docText = rawDocText;
+  let maxProcessable = n;
+  let crCheckTruncated = false;
+  const availForCr = budget.availableNormalUnits();
+  let firstCr = -1;
+  if (availForCr >= n) {
+    firstCr = rawDocText.indexOf("\r");
+    const crScanned = firstCr === -1 ? n : firstCr + 1;
+    if (!budget.charge("sourceText", crScanned)) {
+      crCheckTruncated = true;
+      maxProcessable = 0;
+    }
+  } else {
+    const scanCap = availForCr;
+    let steps = 0;
+    for (let k = 0; k < scanCap; k++) {
+      steps += 1;
+      if (rawDocText[k] === "\r") {
+        firstCr = k;
+        break;
       }
     }
-    if (ch === "`") {
-      let tickEnd = i;
-      while (tickEnd < n && docText[tickEnd] === "`") {
-        tickEnd++;
-      }
-      const tickCount = tickEnd - i;
-      let k = tickEnd;
-      let closeEnd = -1;
-      while (k < n) {
-        if (docText[k] === "\n") {
-          const nextCharIdx = docText[k + 1] === "\r" ? k + 2 : k + 1;
-          if (nextCharIdx < n && docText[nextCharIdx] === "\n") {
-            break;
-          }
-          k++;
-          continue;
-        }
-        if (docText[k] === "`") {
-          let runEnd = k;
-          while (runEnd < n && docText[runEnd] === "`") {
-            runEnd++;
-          }
-          if (runEnd - k === tickCount) {
-            closeEnd = runEnd;
-            break;
-          }
-          k = runEnd;
-          continue;
-        }
-        k++;
-      }
-      if (closeEnd !== -1) {
-        pushExcludedRange(i, closeEnd);
-        i = closeEnd;
-      } else {
-        chunks.push(docText.slice(i, tickEnd));
-        i = tickEnd;
-      }
-      continue;
+    if (!budget.charge("sourceText", steps)) {
+      crCheckTruncated = true;
+      maxProcessable = 0;
+    } else if (firstCr === -1) {
+      maxProcessable = scanCap;
+      crCheckTruncated = true;
+      budget.markExhausted();
     }
-    if (ch === "$" && i + 1 < n && docText[i + 1] === "$") {
-      let k = i + 2;
-      let closeEnd = -1;
-      while (k < n) {
-        if (docText[k] === "\\" && k + 1 < n) {
-          k += 2;
-          continue;
+  }
+  if (firstCr !== -1 && !crCheckTruncated) {
+    const rem = budget.availableNormalUnits();
+    if (rem >= n * 2) {
+      budget.charge("sourceText", n * 2);
+      docText = rawDocText.replace(/\r(?!\n)/g, "\n");
+    } else {
+      maxProcessable = Math.min(n, Math.floor(rem / 3));
+      if (maxProcessable > 0) {
+        budget.charge("sourceText", maxProcessable * 2);
+      }
+      docText = rawDocText.slice(0, maxProcessable).replace(/\r(?!\n)/g, "\n");
+      crCheckTruncated = true;
+      budget.markExhausted();
+    }
+  }
+  const chunks = [];
+  const excludedRanges = [];
+  const ambiguousRanges = [];
+  const suppressionRanges = [];
+  const lineStarts = [0];
+  const blockIdByLine = [1];
+  let plainStart = 0;
+  let currentBlockId = 0;
+  let incompleteFrom = crCheckTruncated ? maxProcessable : null;
+  const recordNewlinesUpTo = (fromOffset, toOffset, blockId) => {
+    if (toOffset <= fromOffset) {
+      return true;
+    }
+    if (!budget.charge("grammarState", toOffset - fromOffset)) {
+      return false;
+    }
+    const cappedTo = Math.min(toOffset, docText.length);
+    for (let p = fromOffset; p < cappedTo; p++) {
+      if (docText.charCodeAt(p) === 10) {
+        const nextStart = p + 1;
+        const lastRecorded = lineStarts[lineStarts.length - 1];
+        if (nextStart > lastRecorded) {
+          lineStarts.push(nextStart);
+          blockIdByLine.push(blockId);
         }
-        if (docText[k] === "$" && k + 1 < n && docText[k + 1] === "$") {
-          closeEnd = k + 2;
+      }
+    }
+    return true;
+  };
+  const setLineBlockId = (lineStartOffset, blockId) => {
+    if (lineStartOffset === 0) {
+      blockIdByLine[0] = blockId;
+      return;
+    }
+    const lastIdx = lineStarts.length - 1;
+    if (lineStarts[lastIdx] === lineStartOffset) {
+      blockIdByLine[lastIdx] = blockId;
+      return;
+    }
+    if (lineStartOffset > lineStarts[lastIdx]) {
+      lineStarts.push(lineStartOffset);
+      blockIdByLine.push(blockId);
+      return;
+    }
+    const idx = lineIndexAtOffset(lineStarts, lineStartOffset);
+    blockIdByLine[idx] = blockId;
+  };
+  let totalMaskedLen = 0;
+  const flushPlainUpTo = (end) => {
+    if (end > plainStart) {
+      const len = end - plainStart;
+      if (!budget.charge("sourceText", len)) {
+        return false;
+      }
+      const chunk = rawDocText.slice(plainStart, end);
+      totalMaskedLen += chunk.length;
+      chunks.push(chunk);
+      plainStart = end;
+    }
+    return true;
+  };
+  const pushMaskRange = (start, end) => {
+    if (!flushPlainUpTo(start))
+      return false;
+    if (end > start) {
+      if (!budget.charge("sourceText", end - start)) {
+        return false;
+      }
+      const maskedChunk = maskRangePreservingNewlines(rawDocText, start, end);
+      totalMaskedLen += maskedChunk.length;
+      chunks.push(maskedChunk);
+      plainStart = end;
+    }
+    return true;
+  };
+  const pushExcludedRange = (start, end, blockId) => {
+    if (end > start) {
+      if (!recordNewlinesUpTo(start, end, blockId)) {
+        return false;
+      }
+      excludedRanges.push({ from: start, to: end });
+    }
+    return pushMaskRange(start, end);
+  };
+  const ctx = {
+    docText,
+    rawDocText,
+    n: maxProcessable,
+    budget,
+    noCodeCloserBeforeByLen: /* @__PURE__ */ new Map(),
+    noHtmlCloserBeforeByTag: /* @__PURE__ */ new Map(),
+    noDoubleDollarBefore: null,
+    noStandaloneDoubleDollarBefore: null,
+    noSingleDollarLineEnd: null,
+    lastLineContainerPrefix: null
+  };
+  const containers = [];
+  let inParagraph = false;
+  let i = 0;
+  let activeInlineSuppressionStart = -1;
+  let currentLineEnd = -1;
+  const triggerIncompleteAt = (offset) => {
+    budget.markExhausted();
+    if (incompleteFrom === null || offset < incompleteFrom) {
+      incompleteFrom = offset;
+    }
+  };
+  budget.setStage("grammar");
+  if (incompleteFrom === null) {
+    while (i < maxProcessable) {
+      budget.setDynamicReserve(INCOMPLETE_TERMINATION_RESERVE + 14 * i);
+      if (budget.availableNormalUnits() <= 16) {
+        budget.charge("grammarState", 1);
+        budget.markExhausted();
+        triggerIncompleteAt(i);
+        break;
+      }
+      const atLineStart = i === 0 || docText[i - 1] === "\n";
+      if (atLineStart) {
+        const lineLookup = findLineEndBounded(docText, i, maxProcessable, budget, "sourceText");
+        if (lineLookup.aborted) {
+          triggerIncompleteAt(i);
           break;
         }
-        k++;
-      }
-      if (closeEnd !== -1) {
-        pushExcludedRange(i, closeEnd);
-        let tail = closeEnd;
-        while (tail < n && (isSpaceOrTab(docText[tail]) || docText[tail] === "\r")) {
-          tail += 1;
+        const lineEnd = lineLookup.lineEnd;
+        const lineSpan = Math.max(0, lineEnd - i);
+        if (!budget.charge("grammarState", lineSpan + containers.length + 4)) {
+          triggerIncompleteAt(i);
+          break;
         }
-        if (tail === n || docText[tail] === "\n") {
+        currentLineEnd = lineEnd;
+        const nextLineStart = lineEnd < maxProcessable ? lineEnd + 1 : maxProcessable;
+        const wasInParagraph = inParagraph;
+        const { pos: j, relIndent, isBlank, containerChanged } = parseLineContainers(docText, i, lineEnd, containers, inParagraph);
+        if (containerChanged) {
           inParagraph = false;
+          ctx.noCodeCloserBeforeByLen.clear();
+          ctx.noHtmlCloserBeforeByTag.clear();
         }
-        i = closeEnd;
-      } else {
-        chunks.push("$$");
-        i += 2;
-      }
-      continue;
-    }
-    if (ch === "$" && i + 1 < n && !isWhitespace(docText[i + 1])) {
-      let k = i + 1;
-      let closeEnd = -1;
-      while (k < n && docText[k] !== "\n" && docText[k] !== "\r") {
-        if (docText[k] === "\\" && k + 1 < n) {
-          k += 2;
+        if (isBlank) {
+          if (activeInlineSuppressionStart !== -1) {
+            if (!insertSortedRange(suppressionRanges, {
+              from: activeInlineSuppressionStart,
+              to: i,
+              reason: "delimiter-conflict"
+            }, budget)) {
+              triggerIncompleteAt(i);
+              break;
+            }
+            activeInlineSuppressionStart = -1;
+          }
+          inParagraph = false;
+          currentBlockId += 1;
+          setLineBlockId(i, currentBlockId);
+          if (nextLineStart > lineEnd && nextLineStart <= maxProcessable) {
+            if (!recordNewlinesUpTo(lineEnd, nextLineStart, currentBlockId)) {
+              triggerIncompleteAt(i);
+              break;
+            }
+          }
+          i = nextLineStart;
           continue;
         }
-        if (docText[k] === "$") {
-          if (k + 1 < n && docText[k + 1] === "$") {
+        if (!inParagraph && relIndent >= 4) {
+          if (activeInlineSuppressionStart !== -1) {
+            if (!insertSortedRange(suppressionRanges, {
+              from: activeInlineSuppressionStart,
+              to: i,
+              reason: "delimiter-conflict"
+            }, budget)) {
+              triggerIncompleteAt(i);
+              break;
+            }
+            activeInlineSuppressionStart = -1;
+          }
+          currentBlockId += 1;
+          setLineBlockId(i, currentBlockId);
+          if (!pushExcludedRange(i, nextLineStart, currentBlockId)) {
+            triggerIncompleteAt(i);
             break;
           }
-          if (!isWhitespace(docText[k - 1])) {
-            closeEnd = k + 1;
-            break;
-          }
+          i = nextLineStart;
+          continue;
         }
-        k++;
+        const fenceOpener = parseFenceOpener(docText, j, lineEnd, relIndent);
+        if (fenceOpener) {
+          if (activeInlineSuppressionStart !== -1) {
+            if (!insertSortedRange(suppressionRanges, {
+              from: activeInlineSuppressionStart,
+              to: i,
+              reason: "delimiter-conflict"
+            }, budget)) {
+              triggerIncompleteAt(i);
+              break;
+            }
+            activeInlineSuppressionStart = -1;
+          }
+          const { fenceChar, fenceLen } = fenceOpener;
+          if (!budget.charge("grammarState", containers.length + 2)) {
+            triggerIncompleteAt(i);
+            break;
+          }
+          const fenceContainers = [...containers];
+          let pos = nextLineStart;
+          let blockEnd = pos;
+          let fenceAborted = false;
+          while (pos < maxProcessable) {
+            const nextLookup = findLineEndBounded(docText, pos, maxProcessable, budget, "sourceText");
+            if (nextLookup.aborted) {
+              fenceAborted = true;
+              break;
+            }
+            const nextLineEnd = nextLookup.lineEnd;
+            if (!budget.charge("grammarState", nextLineEnd - pos + fenceContainers.length + 4)) {
+              fenceAborted = true;
+              break;
+            }
+            const lineMatch = matchExistingContainers(docText, pos, nextLineEnd, fenceContainers);
+            if (lineMatch.matchedCount < fenceContainers.length) {
+              break;
+            }
+            const afterContainers = peekIndentColumns(docText, lineMatch.cursor, nextLineEnd);
+            const k = afterContainers.pos;
+            let closeEnd = k;
+            while (closeEnd < nextLineEnd && docText[closeEnd] === fenceChar) {
+              closeEnd++;
+            }
+            const closeLen = closeEnd - k;
+            let tail = closeEnd;
+            while (tail < nextLineEnd && (isSpaceOrTab(docText[tail]) || docText[tail] === "\r")) {
+              tail++;
+            }
+            const isClosingFence = afterContainers.cols <= 3 && closeLen >= fenceLen && tail === nextLineEnd;
+            if (isClosingFence) {
+              blockEnd = nextLineEnd;
+              pos = nextLineEnd;
+              break;
+            }
+            blockEnd = nextLineEnd < maxProcessable ? nextLineEnd + 1 : maxProcessable;
+            pos = blockEnd;
+          }
+          if (fenceAborted) {
+            triggerIncompleteAt(i);
+            break;
+          }
+          inParagraph = false;
+          currentBlockId += 1;
+          setLineBlockId(i, currentBlockId);
+          if (!pushExcludedRange(i, blockEnd, currentBlockId)) {
+            triggerIncompleteAt(i);
+            break;
+          }
+          i = blockEnd;
+          if (i < maxProcessable && docText[i] === "\n") {
+            currentLineEnd = i;
+          }
+          continue;
+        }
+        const endsParagraph = relIndent <= 3 && (isAtxHeadingLine(docText, j, lineEnd) || isThematicBreakLine(docText, j, lineEnd) || inParagraph && isSetextHeadingUnderline(docText, j, lineEnd));
+        if (!wasInParagraph || containerChanged || endsParagraph || currentBlockId === 0) {
+          currentBlockId += 1;
+        }
+        setLineBlockId(i, currentBlockId);
+        inParagraph = !endsParagraph;
+      } else if (i > currentLineEnd) {
+        const lineLookup = findLineEndBounded(docText, i, maxProcessable, budget, "sourceText");
+        if (lineLookup.aborted) {
+          triggerIncompleteAt(i);
+          break;
+        }
+        currentLineEnd = lineLookup.lineEnd;
       }
-      if (closeEnd !== -1) {
-        pushExcludedRange(i, closeEnd);
-        i = closeEnd;
-      } else {
-        chunks.push("$");
+      if (i >= maxProcessable)
+        break;
+      const scanEnd = Math.min(maxProcessable, currentLineEnd + 1);
+      const plainRunStart = i;
+      while (i < scanEnd) {
+        const code = docText.charCodeAt(i);
+        if (code === 92 || code === 96 || code === 36 || code === 60 || code === 10) {
+          break;
+        }
         i += 1;
       }
-      continue;
+      if (i > plainRunStart) {
+        if (!budget.charge("grammarState", i - plainRunStart)) {
+          triggerIncompleteAt(plainRunStart);
+          break;
+        }
+      }
+      if (i >= maxProcessable)
+        break;
+      const ch = docText[i];
+      if (ch === "\n") {
+        if (!budget.charge("grammarState", 1)) {
+          triggerIncompleteAt(i);
+          break;
+        }
+        const nextStart = i + 1;
+        if (nextStart > lineStarts[lineStarts.length - 1]) {
+          lineStarts.push(nextStart);
+          blockIdByLine.push(currentBlockId || 1);
+        }
+        i = nextStart;
+        continue;
+      }
+      if (ch === "\\" && i + 1 < maxProcessable) {
+        const next = docText[i + 1];
+        if (next === "\\" || next === "$" || next === "`" || next === "<") {
+          if (!budget.charge("grammarState", 2)) {
+            triggerIncompleteAt(i);
+            break;
+          }
+          i += 2;
+          continue;
+        }
+      }
+      if (ch === "`") {
+        const codeRes = scanInlineCodeSpanBounded(ctx, i, inParagraph, containers);
+        if (codeRes.aborted) {
+          triggerIncompleteAt(i);
+          break;
+        }
+        if (codeRes.closeEnd !== -1) {
+          if (!pushExcludedRange(i, codeRes.closeEnd, currentBlockId || 1)) {
+            triggerIncompleteAt(i);
+            break;
+          }
+          i = codeRes.closeEnd;
+        } else {
+          i = codeRes.tickEnd;
+        }
+        continue;
+      }
+      if (ch === "$" && i + 1 < maxProcessable && docText[i + 1] === "$") {
+        const curLs = lineStarts[lineStarts.length - 1] ?? 0;
+        const dispRes = resolveDisplayMathBounded(ctx, i, inParagraph, containers, 0, curLs);
+        if (dispRes.kind === "aborted") {
+          triggerIncompleteAt(i);
+          break;
+        }
+        if (dispRes.kind === "definite") {
+          let exclEnd = dispRes.closeEnd;
+          let tail = exclEnd;
+          const tailAvail = Math.max(0, Math.floor(budget.availableNormalUnits() / 2));
+          const tailLimit = Math.min(maxProcessable, tail + tailAvail);
+          while (tail < tailLimit && isSpaceOrTab(docText[tail])) {
+            tail += 1;
+          }
+          const tailSteps = tail - exclEnd;
+          if (tailSteps > 0 && (!budget.charge("sourceText", tailSteps) || !budget.charge("grammarState", tailSteps))) {
+            triggerIncompleteAt(i);
+            break;
+          }
+          if (tail >= tailLimit && tail < maxProcessable && isSpaceOrTab(docText[tail])) {
+            budget.markExhausted();
+            triggerIncompleteAt(i);
+            break;
+          }
+          if (tail === maxProcessable || docText[tail] === "\n" || docText[tail] === "\r") {
+            if (exclEnd > i + 2 && docText[exclEnd - 1] === "$" && docText[exclEnd - 2] === "$") {
+              exclEnd = tail;
+            }
+            if (tail < maxProcessable && docText[tail] === "\r") {
+              tail += 1;
+            }
+            if (tail === maxProcessable || docText[tail] === "\n") {
+              inParagraph = false;
+            }
+          }
+          if (!pushExcludedRange(i, exclEnd, currentBlockId || 1)) {
+            triggerIncompleteAt(i);
+            break;
+          }
+          i = exclEnd;
+        } else if (dispRes.kind === "ambiguous") {
+          if (!recordNewlinesUpTo(i, dispRes.codeEnd, currentBlockId || 1) || !pushMaskRange(i, dispRes.codeEnd)) {
+            triggerIncompleteAt(i);
+            break;
+          }
+          if (dispRes.codeStart > i) {
+            ambiguousRanges.push({
+              from: i,
+              to: dispRes.codeStart,
+              reason: "delimiter-conflict"
+            });
+          }
+          if (dispRes.mathEnd > dispRes.codeStart) {
+            excludedRanges.push({ from: dispRes.codeStart, to: dispRes.mathEnd });
+          }
+          if (dispRes.codeEnd > dispRes.mathEnd) {
+            ambiguousRanges.push({
+              from: dispRes.mathEnd,
+              to: dispRes.codeEnd,
+              reason: "delimiter-conflict"
+            });
+          }
+          if (activeInlineSuppressionStart === -1) {
+            activeInlineSuppressionStart = i;
+          }
+          i = dispRes.codeEnd;
+        } else if (dispRes.kind === "conservative-suppress") {
+          if (!insertSortedRange(suppressionRanges, {
+            from: i,
+            to: dispRes.suppressEnd,
+            reason: "conservative-wins"
+          }, budget)) {
+            triggerIncompleteAt(i);
+            break;
+          }
+          i += 2;
+        } else {
+          i += 2;
+        }
+        continue;
+      }
+      if (ch === "$" && i + 1 < maxProcessable && !isWhitespace(docText[i + 1])) {
+        const inlRes = resolveInlineMathBounded(ctx, i, inParagraph, containers, true, 0);
+        if (inlRes.kind === "aborted") {
+          triggerIncompleteAt(i);
+          break;
+        }
+        if (inlRes.kind === "definite") {
+          if (!pushExcludedRange(i, inlRes.closeEnd, currentBlockId || 1)) {
+            triggerIncompleteAt(i);
+            break;
+          }
+          i = inlRes.closeEnd;
+        } else if (inlRes.kind === "ambiguous") {
+          if (!recordNewlinesUpTo(i, inlRes.codeEnd, currentBlockId || 1) || !pushMaskRange(i, inlRes.codeEnd)) {
+            triggerIncompleteAt(i);
+            break;
+          }
+          if (inlRes.codeStart > i) {
+            ambiguousRanges.push({
+              from: i,
+              to: inlRes.codeStart,
+              reason: "delimiter-conflict",
+              ...inlRes.quickFixDollarOffset !== void 0 ? { quickFixDollarOffset: inlRes.quickFixDollarOffset } : {}
+            });
+          }
+          if (inlRes.mathEnd > inlRes.codeStart) {
+            excludedRanges.push({ from: inlRes.codeStart, to: inlRes.mathEnd });
+          }
+          if (inlRes.codeEnd > inlRes.mathEnd) {
+            ambiguousRanges.push({
+              from: inlRes.mathEnd,
+              to: inlRes.codeEnd,
+              reason: "delimiter-conflict",
+              ...inlRes.quickFixDollarOffset !== void 0 ? { quickFixDollarOffset: inlRes.quickFixDollarOffset } : {}
+            });
+          }
+          if (activeInlineSuppressionStart === -1) {
+            activeInlineSuppressionStart = i;
+          }
+          i = inlRes.codeEnd;
+        } else {
+          i += 1;
+        }
+        continue;
+      }
+      if (ch === "<") {
+        const htmlRes = findExcludedHtmlTagRangeEnd(ctx, i, inParagraph, containers);
+        if (htmlRes.aborted) {
+          triggerIncompleteAt(i);
+          break;
+        }
+        if (htmlRes.end !== -1) {
+          const isBlockTag = !/^<code(?=[\s>/])/i.test(docText.slice(i, i + 6));
+          if (!pushExcludedRange(i, htmlRes.end, currentBlockId || 1)) {
+            triggerIncompleteAt(i);
+            break;
+          }
+          if (isBlockTag) {
+            let tail = htmlRes.end;
+            while (tail < maxProcessable && (isSpaceOrTab(docText[tail]) || docText[tail] === "\r")) {
+              tail += 1;
+            }
+            if (tail === maxProcessable || docText[tail] === "\n") {
+              inParagraph = false;
+            }
+          }
+          i = htmlRes.end;
+          continue;
+        }
+      }
+      i += 1;
     }
-    chunks.push(ch);
-    i++;
   }
+  const phase2Exhausted = incompleteFrom !== null || budget.exhausted;
+  if (phase2Exhausted && incompleteFrom === null) {
+    incompleteFrom = i;
+  }
+  budget.beginPhase3(INCOMPLETE_TERMINATION_RESERVE);
+  budget.setStage("extraction");
+  let rawEligibleTokens = [];
+  let phase3Failed = false;
+  const rawEligibleTokensFailSafe = () => {
+    excludedRanges.length = 0;
+    ambiguousRanges.length = 0;
+    suppressionRanges.length = 0;
+  };
+  if (!phase2Exhausted) {
+    if (activeInlineSuppressionStart !== -1) {
+      if (!insertSortedRange(suppressionRanges, {
+        from: activeInlineSuppressionStart,
+        to: n,
+        reason: "delimiter-conflict"
+      }, budget)) {
+        phase3Failed = true;
+      }
+      activeInlineSuppressionStart = -1;
+    }
+    if (!phase3Failed && !flushPlainUpTo(n)) {
+      phase3Failed = true;
+    }
+  } else {
+    const incAt = incompleteFrom;
+    if (!flushPlainUpTo(incAt)) {
+      phase3Failed = true;
+    }
+    if (!phase3Failed && activeInlineSuppressionStart !== -1 && activeInlineSuppressionStart < incAt) {
+      if (!insertSortedRange(suppressionRanges, {
+        from: activeInlineSuppressionStart,
+        to: incAt,
+        reason: "delimiter-conflict"
+      }, budget)) {
+        phase3Failed = true;
+      }
+      activeInlineSuppressionStart = -1;
+    }
+  }
+  let masked = "";
+  if (!phase3Failed && totalMaskedLen > 0) {
+    if (budget.charge("sourceText", totalMaskedLen)) {
+      masked = chunks.length === 1 ? chunks[0] : chunks.join("");
+    } else {
+      phase3Failed = true;
+    }
+  }
+  const blockInfo = {
+    lineStarts: phase3Failed ? [0] : lineStarts,
+    blockIdByLine: phase3Failed ? [1] : blockIdByLine,
+    excludedRanges,
+    masked
+  };
+  if (!phase3Failed && masked.length > 0) {
+    const ext = extractSafePlainTokensFromMasked(masked, rawDocText, excludedRanges, suppressionRanges, ambiguousRanges, incompleteFrom, budget);
+    if (!ext.ok) {
+      phase3Failed = true;
+    } else {
+      rawEligibleTokens = ext.tokens;
+    }
+  }
+  budget.setStage("unsafeDependency");
+  const uncertainArrowIds = /* @__PURE__ */ new Set();
+  const finiteUnsafeMerged = !phase3Failed ? mergeTwoSortedRanges(ambiguousRanges, suppressionRanges, budget) : { merged: [], ok: false };
+  if (!phase3Failed && !finiteUnsafeMerged.ok) {
+    phase3Failed = true;
+  }
+  if (!phase3Failed && finiteUnsafeMerged.merged.length > 0) {
+    if (!scanDisjointUnsafeIds(rawDocText, finiteUnsafeMerged.merged, budget, uncertainArrowIds)) {
+      phase3Failed = true;
+    }
+  }
+  if (!phase3Failed && incompleteFrom !== null && rawEligibleTokens.length > 0) {
+    if (!budget.charge("rangesTokens", rawEligibleTokens.length)) {
+      phase3Failed = true;
+    } else {
+      for (const tok of rawEligibleTokens) {
+        const lastOff = inventory.lastOffsetById.get(tok.data.identifier);
+        if (lastOff !== void 0 && lastOff >= incompleteFrom) {
+          uncertainArrowIds.add(tok.data.identifier);
+        }
+      }
+    }
+  }
+  let rawPairing = null;
+  if (!phase3Failed && (finiteUnsafeMerged.merged.length > 0 || incompleteFrom !== null)) {
+    if (!budget.charge("rangesTokens", finiteUnsafeMerged.merged.length + 1)) {
+      phase3Failed = true;
+    } else {
+      const unsafeAll = [...finiteUnsafeMerged.merged];
+      if (incompleteFrom !== null && incompleteFrom < n) {
+        unsafeAll.push({ from: incompleteFrom, to: n });
+      }
+      if (rawEligibleTokens.length > 0 && !phase3Failed) {
+        const pairedRaw = pairBoxTokensWithinBlocksInternal(rawEligibleTokens, rawDocText, blockInfo, budget);
+        if (!pairedRaw.ok) {
+          phase3Failed = true;
+        } else {
+          rawPairing = pairedRaw.result;
+          const logU = Math.max(1, Math.ceil(Math.log2(unsafeAll.length + 2)));
+          const pairsCost = rawPairing.pairs.size * logU + finiteUnsafeMerged.merged.length * 2 + rawPairing.unclosedOpens.length * 2 + lineStarts.length;
+          if (!budget.charge("rangesTokens", pairsCost)) {
+            phase3Failed = true;
+          } else {
+            for (const [openTok, closeTok] of rawPairing.pairs.entries()) {
+              if (doesRangeOverlapSorted(unsafeAll, openTok.to, closeTok.from)) {
+                uncertainArrowIds.add(openTok.data.identifier);
+              }
+            }
+            const maxUnsafeEndByBlock = /* @__PURE__ */ new Map();
+            let uLineCursor = 0;
+            for (const u of finiteUnsafeMerged.merged) {
+              while (uLineCursor + 1 < lineStarts.length && lineStarts[uLineCursor + 1] <= u.from) {
+                uLineCursor += 1;
+              }
+              const ub = blockIdByLine[uLineCursor] ?? 1;
+              const curMax = maxUnsafeEndByBlock.get(ub);
+              if (curMax === void 0 || u.to > curMax) {
+                maxUnsafeEndByBlock.set(ub, u.to);
+              }
+            }
+            const hasIncompleteTail = incompleteFrom !== null && incompleteFrom < n;
+            let unclosedLineCursor = 0;
+            for (const unclosed of rawPairing.unclosedOpens) {
+              if (hasIncompleteTail) {
+                uncertainArrowIds.add(unclosed.data.identifier);
+                continue;
+              }
+              while (unclosedLineCursor + 1 < lineStarts.length && lineStarts[unclosedLineCursor + 1] <= unclosed.from) {
+                unclosedLineCursor += 1;
+              }
+              const unclosedBlockId = blockIdByLine[unclosedLineCursor] ?? 1;
+              const maxEnd = maxUnsafeEndByBlock.get(unclosedBlockId);
+              if (maxEnd !== void 0 && maxEnd > unclosed.from) {
+                uncertainArrowIds.add(unclosed.data.identifier);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  let tokens = [];
+  if (!phase3Failed && rawEligibleTokens.length > 0) {
+    if (!budget.charge("rangesTokens", rawEligibleTokens.length)) {
+      phase3Failed = true;
+    } else {
+      tokens = uncertainArrowIds.size === 0 ? rawEligibleTokens : rawEligibleTokens.filter((t) => !uncertainArrowIds.has(t.data.identifier));
+    }
+  }
+  budget.setStage("relationshipDiagnostics");
+  let boxPairing = createEmptyBoxPairingResult();
+  let diagnosticsReport = {
+    groups: [],
+    diagnostics: [],
+    tokenCount: 0
+  };
+  if (!phase3Failed) {
+    let projectedPairing = null;
+    if (rawPairing !== null) {
+      const proj = projectPairingWithoutUncertainIds(rawPairing, uncertainArrowIds, budget);
+      if (!proj.ok) {
+        phase3Failed = true;
+      } else {
+        projectedPairing = proj.result;
+      }
+    } else {
+      const pairedSafe = pairBoxTokensWithinBlocksInternal(tokens, rawDocText, blockInfo, budget);
+      if (!pairedSafe.ok) {
+        phase3Failed = true;
+      } else {
+        projectedPairing = pairedSafe.result;
+      }
+    }
+    if (!phase3Failed && projectedPairing !== null) {
+      boxPairing = projectedPairing;
+      const built = buildBoundedDiagnosticsReport(tokens, rawDocText, blockInfo, budget, boxPairing);
+      if (!built.ok) {
+        phase3Failed = true;
+      } else {
+        diagnosticsReport = built.report;
+      }
+    }
+  }
+  if (phase3Failed) {
+    incompleteFrom = 0;
+    rawEligibleTokens = [];
+    tokens = [];
+    rawEligibleTokensFailSafe();
+    boxPairing = createEmptyBoxPairingResult();
+    diagnosticsReport = { groups: [], diagnostics: [], tokenCount: 0 };
+    blockInfo.masked = "";
+  }
+  if (incompleteFrom !== null || phase3Failed || budget.exhausted) {
+    const incOffset = phase3Failed ? 0 : incompleteFrom ?? maxProcessable;
+    incompleteFrom = incOffset;
+    budget.enterTermination();
+    budget.chargeTermination(INCOMPLETE_TERMINATION_RESERVE);
+    if (incOffset < n) {
+      ambiguousRanges.push({
+        from: incOffset,
+        to: n,
+        reason: "analysis-incomplete"
+      });
+      suppressionRanges.push({
+        from: incOffset,
+        to: n,
+        reason: "analysis-incomplete"
+      });
+    }
+  } else {
+    budget.chargeTermination(4);
+  }
+  const metrics = budget.toMetrics();
+  diagnosticsReport.work = metrics;
   return {
-    masked: chunks.join(""),
-    excludedRanges
+    docLength: n,
+    blockInfo,
+    excludedRanges,
+    ambiguousRanges,
+    suppressionRanges,
+    tokens,
+    rawEligibleTokens,
+    uncertainArrowIds,
+    lexicalIdInventory: inventory.ids,
+    inventoryComplete: inventory.complete,
+    analysisIncomplete: incompleteFrom !== null,
+    incompleteFrom,
+    boxPairing,
+    diagnosticsReport,
+    work: metrics
   };
 }
-function maskExcludedMarkdown(docText) {
-  return analyzeExcludedMarkdown(docText).masked;
+function analyzeDocumentSnapshot(rawDocText, options) {
+  return runBoundedMarkdownAnalysis(rawDocText, options);
+}
+function analyzeExcludedMarkdown(rawDocText) {
+  return runBoundedMarkdownAnalysis(rawDocText).blockInfo;
+}
+function lineIndexAtOffset(lineStarts, offset) {
+  if (lineStarts.length === 0 || offset <= 0)
+    return 0;
+  let lo = 0;
+  let hi = lineStarts.length - 1;
+  while (lo <= hi) {
+    const mid = lo + hi >> 1;
+    const start = lineStarts[mid];
+    if (start === offset)
+      return mid;
+    if (start < offset) {
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return Math.max(0, hi);
+}
+function getLineNumberAtOffset(docText, offset, blockInfo) {
+  if (blockInfo) {
+    return lineIndexAtOffset(blockInfo.lineStarts, offset) + 1;
+  }
+  let line = 1;
+  const clamped = Math.max(0, Math.min(offset, docText.length));
+  for (let i = 0; i < clamped; i++) {
+    if (docText[i] === "\n" || docText[i] === "\r" && docText[i + 1] !== "\n")
+      line++;
+  }
+  return line;
+}
+function getBlockIdAtOffset(docText, offset, blockInfo) {
+  const info = blockInfo ?? analyzeExcludedMarkdown(docText);
+  const idx = lineIndexAtOffset(info.lineStarts, offset);
+  return info.blockIdByLine[idx] ?? 1;
 }
 function getExcludedMarkdownRanges(docText) {
   return analyzeExcludedMarkdown(docText).excludedRanges;
@@ -2864,24 +5983,373 @@ function isRangeInExcludedMarkdown(docText, from, to, excludedRanges) {
   }
   return ranges.some((r) => from < r.to && to > r.from);
 }
-function scanPlainTextArrowTokens(plainText, rawSourceText = plainText) {
+function scanPlainTextArrowTokens(plainText, rawSourceText = plainText, excludedRanges) {
   const tokens = [];
   ARROW_TOKEN_REGEX.lastIndex = 0;
+  let exclIdx = 0;
+  const exclLen = excludedRanges ? excludedRanges.length : 0;
   let match;
   while ((match = ARROW_TOKEN_REGEX.exec(plainText)) !== null) {
     const from = match.index;
     const to = from + match[0].length;
     const raw = rawSourceText.slice(from, to);
-    const data = arrowSourceToArrowIdentifierData(raw.slice(1, -1));
+    if (match[0] !== raw)
+      continue;
+    if (excludedRanges && exclLen > 0) {
+      while (exclIdx < exclLen && excludedRanges[exclIdx].to <= from) {
+        exclIdx += 1;
+      }
+      if (exclIdx < exclLen && from < excludedRanges[exclIdx].to && to > excludedRanges[exclIdx].from) {
+        continue;
+      }
+    }
+    const data = arrowSourceToArrowIdentifierData(match[0].slice(1, -1));
     if (!data.identifier || !data.identifier.trim())
       continue;
     tokens.push({ from, to, raw, data });
   }
   return tokens;
 }
+function isRangeInUnsafeMarkdown(docText, from, to, snapshot) {
+  if (from < 0 || to < from || to > docText.length) {
+    return false;
+  }
+  const snap = snapshot ?? analyzeDocumentSnapshot(docText);
+  if (snap.analysisIncomplete && snap.incompleteFrom !== null && to > snap.incompleteFrom) {
+    if (from < to || from >= snap.incompleteFrom) {
+      return true;
+    }
+  }
+  const checkRanges = (ranges) => {
+    if (from === to) {
+      return ranges.some((r) => from > r.from && from < r.to);
+    }
+    return doesRangeOverlapSorted(ranges, from, to);
+  };
+  return checkRanges(snap.excludedRanges) || checkRanges(snap.ambiguousRanges) || checkRanges(snap.suppressionRanges);
+}
 function scanDocumentArrowTokens(docText) {
-  const masked = maskExcludedMarkdown(docText);
-  return scanPlainTextArrowTokens(masked, docText);
+  return analyzeDocumentSnapshot(docText).tokens;
+}
+function analyzeDocumentArrowTokens(docText) {
+  const snapshot = analyzeDocumentSnapshot(docText);
+  return { tokens: snapshot.tokens, blockInfo: snapshot.blockInfo, snapshot };
+}
+function findAmbiguousDollarQuickFixTargets(docText, snapshot) {
+  const snap = snapshot ?? analyzeDocumentSnapshot(docText);
+  const targets = [];
+  const seenOffsets = /* @__PURE__ */ new Set();
+  for (const r of snap.ambiguousRanges) {
+    if (r.reason !== "delimiter-conflict" || r.quickFixDollarOffset === void 0) {
+      continue;
+    }
+    const offset = r.quickFixDollarOffset;
+    if (seenOffsets.has(offset))
+      continue;
+    if (offset < 0 || offset >= docText.length || docText[offset] !== "$" || docText[offset + 1] === "$" || isPositionBackslashEscaped(docText, offset)) {
+      continue;
+    }
+    seenOffsets.add(offset);
+    const line = getLineNumberAtOffset(docText, offset, snap.blockInfo);
+    const snippetFrom = Math.max(0, offset - 8);
+    const snippetTo = Math.min(docText.length, offset + 28);
+    targets.push({
+      offset,
+      ambiguousFrom: r.from,
+      ambiguousTo: r.to,
+      line,
+      snippet: docText.slice(snippetFrom, snippetTo).replace(/\r?\n/g, " ")
+    });
+  }
+  return targets;
+}
+function buildAmbiguousDollarQuickFixChanges(docText, targetOffset, precomputedSnapshot) {
+  if (!Number.isInteger(targetOffset) || targetOffset < 0 || targetOffset >= docText.length) {
+    return {
+      ok: false,
+      reason: "invalid-offset",
+      message: "Target dollar offset is out of bounds."
+    };
+  }
+  if (docText[targetOffset] !== "$" || docText[targetOffset + 1] === "$" || isPositionBackslashEscaped(docText, targetOffset)) {
+    return {
+      ok: false,
+      reason: "invalid-target",
+      message: "Target offset is no longer an unescaped single '$' delimiter."
+    };
+  }
+  const snap = precomputedSnapshot ?? analyzeDocumentSnapshot(docText);
+  const targets = findAmbiguousDollarQuickFixTargets(docText, snap);
+  if (!targets.some((t) => t.offset === targetOffset)) {
+    return {
+      ok: false,
+      reason: "stale-conflict",
+      message: "No suitable ambiguous literal '$' conflict exists at this offset."
+    };
+  }
+  return {
+    ok: true,
+    targetOffset,
+    changes: [{ from: targetOffset, to: targetOffset, insert: "\\" }]
+  };
+}
+function getNonBoxRemovalRange(docText, tokenFrom, tokenTo) {
+  let from = tokenFrom;
+  let to = tokenTo;
+  const prevChar = from > 0 ? docText[from - 1] : "";
+  const nextChar = to < docText.length ? docText[to] : "";
+  const lineStart = Math.max(0, docText.lastIndexOf("\n", from - 1) + 1, docText.lastIndexOf("\r", from - 1) + 1);
+  const linePrefix = docText.slice(lineStart, from);
+  const isContainerOrIndentPrefix = /^(?:[ \t>]|(?:[-*+]|\d{1,9}[.)])(?=[ \t]))*$/.test(linePrefix);
+  if (isContainerOrIndentPrefix && (nextChar === " " || nextChar === "	")) {
+    while (to < docText.length && (docText[to] === " " || docText[to] === "	")) {
+      to += 1;
+    }
+  } else if (prevChar === " " && nextChar === " ") {
+    const charBeforeSpace = from >= 2 ? docText[from - 2] : "\n";
+    if (charBeforeSpace !== "\n" && charBeforeSpace !== "\r" && charBeforeSpace !== " " && charBeforeSpace !== "	") {
+      from -= 1;
+    } else {
+      to += 1;
+    }
+  } else if (prevChar === " " && (to === docText.length || nextChar === "\n" || nextChar === "\r")) {
+    const charBeforeSpace = from >= 2 ? docText[from - 2] : "\n";
+    if (charBeforeSpace !== "\n" && charBeforeSpace !== "\r" && charBeforeSpace !== " " && charBeforeSpace !== "	") {
+      from -= 1;
+    }
+  } else if ((from === 0 || prevChar === "\n" || prevChar === "\r") && nextChar === " ") {
+    to += 1;
+  }
+  return { from, to };
+}
+function applyTextChanges(docText, changes) {
+  if (changes.length === 0)
+    return docText;
+  const sorted = [...changes].sort((a, b) => a.from - b.from || a.to - b.to);
+  let out = "";
+  let cursor = 0;
+  for (const change of sorted) {
+    if (change.from < cursor || change.to < change.from || change.to > docText.length) {
+      throw new Error(`Invalid or overlapping change range [${change.from}, ${change.to}]`);
+    }
+    out += docText.slice(cursor, change.from);
+    out += change.insert;
+    cursor = change.to;
+  }
+  out += docText.slice(cursor);
+  return out;
+}
+function toTokenAnchorSnapshot(token) {
+  return {
+    from: token.from,
+    to: token.to,
+    raw: token.raw
+  };
+}
+function createEmptyBoxPairingResult() {
+  return {
+    pairs: /* @__PURE__ */ new Map(),
+    closeToOpen: /* @__PURE__ */ new Map(),
+    unclosedOpens: [],
+    strayClosings: [],
+    emptyBoxPairs: [],
+    ambiguousTokens: /* @__PURE__ */ new Set()
+  };
+}
+function isSpanWhitespaceOnly(text, from, to) {
+  for (let p = from; p < to; p++) {
+    if (!isWhitespace(text[p]))
+      return false;
+  }
+  return true;
+}
+function isSpanWhitespaceOnlyBounded(text, from, to, budget) {
+  let p = from;
+  while (p < to) {
+    const avail = budget.availableNormalUnits();
+    if (avail <= 0) {
+      budget.charge("sourceText", 1);
+      budget.markExhausted();
+      return { empty: false, aborted: true };
+    }
+    const limit = Math.min(to, p + avail);
+    let steps = 0;
+    while (p < limit) {
+      steps += 1;
+      if (!isWhitespace(text[p])) {
+        if (!budget.charge("sourceText", steps)) {
+          return { empty: false, aborted: true };
+        }
+        return { empty: false, aborted: false };
+      }
+      p += 1;
+    }
+    if (!budget.charge("sourceText", steps)) {
+      return { empty: false, aborted: true };
+    }
+  }
+  return { empty: true, aborted: false };
+}
+function pairBoxTokensWithinBlocksInternal(tokens, docText, info, budget) {
+  const result = createEmptyBoxPairingResult();
+  if (tokens.length === 0) {
+    if (budget && !budget.charge("rangesTokens", 1)) {
+      return { result, ok: false };
+    }
+    return { result, ok: true };
+  }
+  const { pairs, closeToOpen, unclosedOpens, strayClosings, emptyBoxPairs, ambiguousTokens } = result;
+  if (budget && !budget.charge("rangesTokens", tokens.length * 2)) {
+    return { result: createEmptyBoxPairingResult(), ok: false };
+  }
+  const unclosedSlots = new Array(tokens.length);
+  const emptyBoxSlots = new Array(tokens.length);
+  const openStacks = /* @__PURE__ */ new Map();
+  const lineStarts = info.lineStarts;
+  const logL = Math.max(1, Math.ceil(Math.log2(lineStarts.length + 2)));
+  const useLinearCursor = tokens.length * logL > lineStarts.length;
+  let lineCursor = 0;
+  let lastFrom = -1;
+  let lastTo = -1;
+  let isSortedAsc = true;
+  let isDisjointAsc = true;
+  for (let ordinal = 0; ordinal < tokens.length; ordinal++) {
+    if (budget && !budget.charge("rangesTokens", 2)) {
+      return { result: createEmptyBoxPairingResult(), ok: false };
+    }
+    const token = tokens[ordinal];
+    if (token.from < lastFrom)
+      isSortedAsc = false;
+    if (token.from < lastTo)
+      isDisjointAsc = false;
+    let blockId;
+    if (isSortedAsc && useLinearCursor) {
+      while (lineCursor + 1 < lineStarts.length && lineStarts[lineCursor + 1] <= token.from) {
+        if (budget && !budget.charge("rangesTokens", 1)) {
+          return { result: createEmptyBoxPairingResult(), ok: false };
+        }
+        lineCursor += 1;
+      }
+      blockId = info.blockIdByLine[lineCursor] ?? 1;
+    } else {
+      if (budget && !budget.charge("rangesTokens", logL)) {
+        return { result: createEmptyBoxPairingResult(), ok: false };
+      }
+      blockId = getBlockIdAtOffset(docText, token.from, info);
+    }
+    lastFrom = token.from;
+    lastTo = Math.max(lastTo, token.to);
+    const id = token.data.identifier;
+    if (!id)
+      continue;
+    if (token.data.isBoxClosing) {
+      const stack = openStacks.get(id);
+      if (stack) {
+        while (stack.length > 0 && stack[stack.length - 1].blockId !== blockId) {
+          const stale = stack.pop();
+          unclosedSlots[stale.ordinal] = stale.token;
+        }
+      }
+      if (stack && stack.length > 0) {
+        const top = stack[stack.length - 1];
+        if (top.blockId === blockId && top.token.to <= token.from) {
+          stack.pop();
+          pairs.set(top.token, token);
+          closeToOpen.set(token, top.token);
+          if (!(isDisjointAsc && top.ordinal + 1 < ordinal)) {
+            if (budget) {
+              const ws = isSpanWhitespaceOnlyBounded(docText, top.token.to, token.from, budget);
+              if (ws.aborted) {
+                return { result: createEmptyBoxPairingResult(), ok: false };
+              }
+              if (ws.empty) {
+                emptyBoxSlots[top.ordinal] = { open: top.token, close: token };
+              }
+            } else if (isSpanWhitespaceOnly(docText, top.token.to, token.from)) {
+              emptyBoxSlots[top.ordinal] = { open: top.token, close: token };
+            }
+          }
+          continue;
+        }
+      }
+      strayClosings.push(token);
+    } else if (token.data.isBox) {
+      let stack = openStacks.get(id);
+      if (!stack) {
+        stack = [];
+        openStacks.set(id, stack);
+      }
+      while (stack.length > 0 && stack[stack.length - 1].blockId !== blockId) {
+        const stale = stack.pop();
+        unclosedSlots[stale.ordinal] = stale.token;
+      }
+      let isAmbig = false;
+      if (stack.length > 0) {
+        ambiguousTokens.add(token);
+        isAmbig = true;
+        for (let s = stack.length - 1; s >= 0 && !stack[s].marked; s--) {
+          stack[s].marked = true;
+          ambiguousTokens.add(stack[s].token);
+        }
+      }
+      stack.push({ token, blockId, ordinal, marked: isAmbig });
+    }
+  }
+  if (budget && !budget.charge("rangesTokens", tokens.length)) {
+    return { result: createEmptyBoxPairingResult(), ok: false };
+  }
+  for (const stack of openStacks.values()) {
+    while (stack.length > 0) {
+      const rem = stack.pop();
+      unclosedSlots[rem.ordinal] = rem.token;
+    }
+  }
+  for (let k = 0; k < tokens.length; k++) {
+    if (unclosedSlots[k])
+      unclosedOpens.push(unclosedSlots[k]);
+    if (emptyBoxSlots[k])
+      emptyBoxPairs.push(emptyBoxSlots[k]);
+  }
+  return { result, ok: true };
+}
+function projectPairingWithoutUncertainIds(rawPairing, uncertainIds, budget) {
+  if (uncertainIds.size === 0) {
+    return { result: rawPairing, ok: true };
+  }
+  const cost = rawPairing.pairs.size * 2 + rawPairing.unclosedOpens.length + rawPairing.strayClosings.length + rawPairing.emptyBoxPairs.length + rawPairing.ambiguousTokens.size + 1;
+  if (!budget.charge("rangesTokens", cost)) {
+    return { result: createEmptyBoxPairingResult(), ok: false };
+  }
+  const filtered = createEmptyBoxPairingResult();
+  for (const [openTok, closeTok] of rawPairing.pairs.entries()) {
+    if (!uncertainIds.has(openTok.data.identifier)) {
+      filtered.pairs.set(openTok, closeTok);
+      filtered.closeToOpen.set(closeTok, openTok);
+    }
+  }
+  for (const tok of rawPairing.unclosedOpens) {
+    if (!uncertainIds.has(tok.data.identifier))
+      filtered.unclosedOpens.push(tok);
+  }
+  for (const tok of rawPairing.strayClosings) {
+    if (!uncertainIds.has(tok.data.identifier))
+      filtered.strayClosings.push(tok);
+  }
+  for (const pair of rawPairing.emptyBoxPairs) {
+    if (!uncertainIds.has(pair.open.data.identifier))
+      filtered.emptyBoxPairs.push(pair);
+  }
+  for (const tok of rawPairing.ambiguousTokens) {
+    if (!uncertainIds.has(tok.data.identifier))
+      filtered.ambiguousTokens.add(tok);
+  }
+  return { result: filtered, ok: true };
+}
+function pairBoxTokensWithinBlocks(tokens, docText, blockInfo) {
+  if (tokens.length === 0)
+    return createEmptyBoxPairingResult();
+  const info = blockInfo ?? analyzeExcludedMarkdown(docText);
+  return pairBoxTokensWithinBlocksInternal(tokens, docText, info).result;
 }
 function classifyArrowTokensForId(tokens, targetId) {
   let start = null;
@@ -2906,46 +6374,54 @@ function classifyArrowTokensForId(tokens, targetId) {
   }
   return { start, ends, boxClosings };
 }
-function findArrowIdAtOffset(docText, offset) {
+function findAllArrowIdsAtOffset(docText, offset, snapshot) {
   if (offset < 0 || offset > docText.length) {
-    return null;
+    return [];
   }
-  const tokens = scanDocumentArrowTokens(docText);
+  const snap = snapshot ?? analyzeDocumentSnapshot(docText);
+  if (snap.analysisIncomplete && snap.incompleteFrom !== null && offset >= snap.incompleteFrom) {
+    return [];
+  }
+  const tokens = snap.tokens;
+  const pairing = snap.boxPairing;
+  const candidates = [];
   for (const token of tokens) {
     if (offset >= token.from && offset <= token.to) {
-      return token.data.identifier;
+      candidates.push({
+        id: token.data.identifier,
+        spanLen: token.to - token.from,
+        distance: 0
+      });
     }
   }
-  const openBoxesById = /* @__PURE__ */ new Map();
-  let bestMatch = null;
-  for (const token of tokens) {
-    const id = token.data.identifier;
-    if (token.data.isBoxClosing) {
-      const stack = openBoxesById.get(id);
-      if (stack && stack.length > 0) {
-        const openToken = stack.pop();
-        if (offset >= openToken.from && offset <= token.to) {
-          const spanLen = token.to - openToken.from;
-          if (!bestMatch || spanLen < bestMatch.spanLen) {
-            bestMatch = { id, spanLen };
-          }
-        }
-      }
-    } else if (token.data.isBox) {
-      let stack = openBoxesById.get(id);
-      if (!stack) {
-        stack = [];
-        openBoxesById.set(id, stack);
-      }
-      stack.push(token);
+  for (const [openToken, closeToken] of pairing.pairs.entries()) {
+    if (offset >= openToken.from && offset <= closeToken.to) {
+      candidates.push({
+        id: openToken.data.identifier,
+        spanLen: closeToken.to - openToken.from,
+        distance: 1
+      });
     }
   }
-  return bestMatch ? bestMatch.id : null;
+  candidates.sort((a, b) => a.distance - b.distance || a.spanLen - b.spanLen);
+  const orderedUnique = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const item of candidates) {
+    if (!seen.has(item.id)) {
+      seen.add(item.id);
+      orderedUnique.push(item.id);
+    }
+  }
+  return orderedUnique;
 }
-function getArrowEditInitialState(docText, targetId) {
+function findArrowIdAtOffset(docText, offset, snapshot) {
+  const matches = findAllArrowIdsAtOffset(docText, offset, snapshot);
+  return matches.length > 0 ? matches[0] : null;
+}
+function getArrowEditInitialState(docText, targetId, snapshot) {
   if (!targetId)
     return null;
-  const tokens = scanDocumentArrowTokens(docText);
+  const tokens = snapshot ? snapshot.tokens : scanDocumentArrowTokens(docText);
   const { start, ends } = classifyArrowTokensForId(tokens, targetId);
   if (!start)
     return null;
@@ -2967,11 +6443,27 @@ function getArrowEditInitialState(docText, targetId) {
     endCount: ends.length
   };
 }
-function buildEditArrowChanges(docText, oldId, updatedStart, newId, defaultOrientation) {
+function buildEditArrowChanges(docText, oldId, updatedStart, newId, defaultOrientation, options) {
   if (!oldId)
     return [];
   const sanitizedNewId = newId.trim() || oldId;
-  const tokens = scanDocumentArrowTokens(docText);
+  if (!sanitizedNewId || sanitizedNewId.includes("{") || sanitizedNewId.includes("}") || sanitizedNewId.includes("|")) {
+    return [];
+  }
+  const snapshot = options?.precomputedSnapshot ?? analyzeDocumentSnapshot(docText, options);
+  if (!snapshot.inventoryComplete || snapshot.uncertainArrowIds.has(oldId)) {
+    return [];
+  }
+  const isRename = sanitizedNewId !== oldId;
+  if (isRename) {
+    if (!snapshot.inventoryComplete) {
+      return [];
+    }
+    if (snapshot.lexicalIdInventory.has(sanitizedNewId) || snapshot.uncertainArrowIds.has(sanitizedNewId)) {
+      return [];
+    }
+  }
+  const tokens = snapshot.tokens;
   const { start, ends, boxClosings } = classifyArrowTokensForId(tokens, oldId);
   if (!start && ends.length === 0 && boxClosings.length === 0) {
     return [];
@@ -3041,13 +6533,30 @@ function buildEditArrowChanges(docText, oldId, updatedStart, newId, defaultOrien
     }
   }
   changes.sort((a, b) => a.from - b.from);
+  if (changes.length === 0)
+    return changes;
+  try {
+    const previewDocText = applyTextChanges(docText, changes);
+    const postSnap = analyzeDocumentSnapshot(previewDocText, options);
+    if (isRename && !postSnap.inventoryComplete) {
+      return [];
+    }
+    if (postSnap.uncertainArrowIds.has(sanitizedNewId) || !postSnap.tokens.some((t) => t.data.identifier === sanitizedNewId)) {
+      return [];
+    }
+  } catch {
+    return [];
+  }
   return changes;
 }
-function buildDeleteArrowChanges(docText, targetId) {
+function buildDeleteArrowChanges(docText, targetId, options) {
   if (!targetId)
     return [];
-  const tokens = scanDocumentArrowTokens(docText);
-  const targetTokens = tokens.filter((t) => t.data.identifier === targetId);
+  const snapshot = options?.precomputedSnapshot ?? analyzeDocumentSnapshot(docText, options);
+  if (!snapshot.inventoryComplete || snapshot.uncertainArrowIds.has(targetId)) {
+    return [];
+  }
+  const targetTokens = snapshot.tokens.filter((t) => t.data.identifier === targetId);
   if (targetTokens.length === 0)
     return [];
   const rawRanges = [];
@@ -3100,24 +6609,32 @@ function buildDeleteArrowChanges(docText, targetId) {
       }
     }
   }
-  return merged.map(({ from, to }) => ({ from, to, insert: "" }));
-}
-function collectArrowIdSet(tokens) {
-  const ids = /* @__PURE__ */ new Set();
-  for (const token of tokens) {
-    if (token.data.identifier) {
-      ids.add(token.data.identifier);
+  const deletedPreview = merged.map(({ from, to }) => ({ from, to, insert: "" }));
+  if (deletedPreview.length === 0)
+    return [];
+  try {
+    const previewDoc = applyTextChanges(docText, deletedPreview);
+    const postSnap = analyzeDocumentSnapshot(previewDoc, options);
+    if (!postSnap.inventoryComplete || postSnap.uncertainArrowIds.has(targetId) || postSnap.tokens.some((t) => t.data.identifier === targetId)) {
+      return [];
     }
+  } catch {
+    return [];
   }
-  return ids;
+  return deletedPreview;
 }
-function allocateNextArrowIdFromTokens(tokens) {
-  const ids = collectArrowIdSet(tokens);
+function allocateNextArrowIdFromInventory(ids) {
   let n = 1;
   while (ids.has(`a${n}`)) {
     n++;
   }
   return `a${n}`;
+}
+function allocateNextArrowIdFromSnapshot(snapshot) {
+  if (!snapshot.inventoryComplete) {
+    return null;
+  }
+  return allocateNextArrowIdFromInventory(snapshot.lexicalIdInventory);
 }
 function validateConnectRange(docText, range, options) {
   const { from, to } = range;
@@ -3143,14 +6660,16 @@ function validateConnectRange(docText, range, options) {
       message: "Box connections cannot span multiple lines. Choose a single-line span or non-box preset."
     };
   }
-  if (Boolean(options.extraExcluded) || isRangeInExcludedMarkdown(docText, from, to, options.excludedRanges)) {
+  const snapshot = options.snapshot ?? analyzeDocumentSnapshot(docText);
+  const customExcluded = options.excludedRanges !== void 0 && options.excludedRanges !== snapshot.excludedRanges && isRangeInExcludedMarkdown(docText, from, to, options.excludedRanges);
+  if (Boolean(options.extraExcluded) || customExcluded || isRangeInUnsafeMarkdown(docText, from, to, snapshot)) {
     return {
       ok: false,
       reason: "excluded-context",
-      message: "Cannot create arrows inside code blocks, inline code, or math."
+      message: "Cannot create arrows inside code blocks, inline code, math, ambiguous, or unverified contexts."
     };
   }
-  const tokens = options.tokens ?? scanDocumentArrowTokens(docText);
+  const tokens = options.tokens ?? snapshot.tokens;
   for (const token of tokens) {
     if (from < token.to && to > token.from) {
       return {
@@ -3169,16 +6688,23 @@ function validateConnectRange(docText, range, options) {
   }
   return { ok: true };
 }
-function buildConnectArrowChanges(docText, params) {
+function buildConnectArrowChanges(docText, params, options) {
   const { source, target, style } = params;
   const isBox = Boolean(style.arrowType && style.arrowType.toLowerCase().includes(BOX));
-  const { masked, excludedRanges } = analyzeExcludedMarkdown(docText);
-  const tokens = scanPlainTextArrowTokens(masked, docText);
+  const snapshot = params.precomputedSnapshot ?? options?.precomputedSnapshot ?? analyzeDocumentSnapshot(docText, options);
+  if (!snapshot.inventoryComplete) {
+    return {
+      ok: false,
+      reason: "excluded-context",
+      message: "Cannot safely allocate or connect arrows because document ID inventory is incomplete."
+    };
+  }
   const sourceValidation = validateConnectRange(docText, source, {
     isBox,
     extraExcluded: params.sourceExcluded,
-    tokens,
-    excludedRanges
+    tokens: snapshot.tokens,
+    excludedRanges: snapshot.excludedRanges,
+    snapshot
   });
   if (!sourceValidation.ok) {
     return {
@@ -3190,8 +6716,9 @@ function buildConnectArrowChanges(docText, params) {
   const targetValidation = validateConnectRange(docText, target, {
     isBox,
     extraExcluded: params.targetExcluded,
-    tokens,
-    excludedRanges
+    tokens: snapshot.tokens,
+    excludedRanges: snapshot.excludedRanges,
+    snapshot
   });
   if (!targetValidation.ok) {
     return {
@@ -3208,7 +6735,7 @@ function buildConnectArrowChanges(docText, params) {
     };
   }
   let arrowId;
-  const existingIds = collectArrowIdSet(tokens);
+  const reservedIds = snapshot.lexicalIdInventory;
   if (params.identifier !== void 0) {
     const trimmed = params.identifier.trim();
     if (!trimmed || trimmed.includes("{") || trimmed.includes("}") || trimmed.includes("|")) {
@@ -3218,16 +6745,24 @@ function buildConnectArrowChanges(docText, params) {
         message: "Arrow ID cannot be empty or contain '{', '}', or '|'."
       };
     }
-    if (existingIds.has(trimmed)) {
+    if (reservedIds.has(trimmed) || snapshot.uncertainArrowIds.has(trimmed)) {
       return {
         ok: false,
         reason: "duplicate-id",
-        message: `Arrow ID "${trimmed}" already exists in this note.`
+        message: `Arrow ID "${trimmed}" already exists or is reserved in this note.`
       };
     }
     arrowId = trimmed;
   } else {
-    arrowId = allocateNextArrowIdFromTokens(tokens);
+    const allocated = allocateNextArrowIdFromSnapshot(snapshot);
+    if (!allocated) {
+      return {
+        ok: false,
+        reason: "excluded-context",
+        message: "Cannot allocate arrow ID because document ID inventory is incomplete."
+      };
+    }
+    arrowId = allocated;
   }
   const startTag = serializeArrowStartTag({
     identifier: arrowId,
@@ -3243,6 +6778,7 @@ function buildConnectArrowChanges(docText, params) {
     identifier: arrowId,
     isBox
   });
+  let builtChanges;
   if (isBox) {
     const closeTag = serializeArrowBoxClosingTag(arrowId);
     const insertions = [
@@ -3265,31 +6801,1652 @@ function buildConnectArrowChanges(docText, params) {
         });
       }
     }
+    builtChanges = merged;
+  } else {
+    builtChanges = [
+      { from: source.to, to: source.to, insert: ` ${startTag}` },
+      { from: target.to, to: target.to, insert: ` ${endTag}` }
+    ].sort((a, b) => a.from - b.from);
+  }
+  try {
+    const previewDoc = applyTextChanges(docText, builtChanges);
+    const postSnap = analyzeDocumentSnapshot(previewDoc, options);
+    if (!postSnap.inventoryComplete || postSnap.uncertainArrowIds.has(arrowId)) {
+      return {
+        ok: false,
+        reason: "excluded-context",
+        message: "Simulated post-mutation safety check failed; aborted without changes."
+      };
+    }
+    const newTokens = postSnap.tokens.filter((t) => t.data.identifier === arrowId);
+    const expectedTokenCount = isBox ? 4 : 2;
+    if (newTokens.length !== expectedTokenCount) {
+      return {
+        ok: false,
+        reason: "excluded-context",
+        message: "Created tags could not be verified safely after edit; aborted without changes."
+      };
+    }
+  } catch {
     return {
-      ok: true,
-      arrowId,
-      isBox: true,
-      changes: merged
+      ok: false,
+      reason: "excluded-context",
+      message: "Simulated post-mutation safety check threw; aborted without changes."
     };
   }
-  const changes = [
-    { from: source.to, to: source.to, insert: ` ${startTag}` },
-    { from: target.to, to: target.to, insert: ` ${endTag}` }
-  ].sort((a, b) => a.from - b.from);
   return {
     ok: true,
     arrowId,
-    isBox: false,
-    changes
+    isBox,
+    changes: builtChanges
   };
+}
+function buildQuickInsertArrowChanges(docText, params, options) {
+  const { role, selectionFrom: from, selectionTo: to, isBox } = params;
+  if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || to < from || to > docText.length) {
+    return {
+      ok: false,
+      reason: "invalid-range",
+      message: "Selection range is out of bounds."
+    };
+  }
+  const snapshot = params.precomputedSnapshot ?? analyzeDocumentSnapshot(docText, options);
+  if (!snapshot.inventoryComplete) {
+    return {
+      ok: false,
+      reason: "excluded-context",
+      message: "Cannot safely insert arrow tags because document ID inventory is incomplete."
+    };
+  }
+  if (params.extraExcluded || isRangeInUnsafeMarkdown(docText, from, to, snapshot)) {
+    return {
+      ok: false,
+      reason: "excluded-context",
+      message: "Cannot insert arrow tags inside excluded, ambiguous, or unverified Markdown."
+    };
+  }
+  if (from === to) {
+    if (snapshot.tokens.some((t) => from > t.from && from < t.to)) {
+      return {
+        ok: false,
+        reason: "overlaps-existing-token",
+        message: "Cursor is inside an existing arrow tag."
+      };
+    }
+  } else {
+    const selected = docText.slice(from, to);
+    if (selected.trim().length === 0) {
+      return {
+        ok: false,
+        reason: "empty-selection",
+        message: "Selection cannot be whitespace-only."
+      };
+    }
+    if (snapshot.tokens.some((t) => from < t.to && to > t.from)) {
+      return {
+        ok: false,
+        reason: "overlaps-existing-token",
+        message: "Selection overlaps an existing arrow tag."
+      };
+    }
+    if (isBox && (selected.includes("\n") || selected.includes("\r"))) {
+      return {
+        ok: false,
+        reason: "multiline-box",
+        message: "Box tags cannot wrap across multiple lines."
+      };
+    }
+    if (isBox && (selected.includes("{") || selected.includes("}"))) {
+      return {
+        ok: false,
+        reason: "contains-reserved-braces",
+        message: "Box selection cannot contain literal '{' or '}' characters."
+      };
+    }
+  }
+  let arrowId = "";
+  const rawExplicit = params.arrowId?.trim() ?? "";
+  if (role === "start") {
+    if (rawExplicit) {
+      if (rawExplicit.includes("{") || rawExplicit.includes("}") || rawExplicit.includes("|")) {
+        return {
+          ok: false,
+          reason: "invalid-id",
+          message: "Arrow ID cannot contain '{', '}', or '|'."
+        };
+      }
+      if (snapshot.lexicalIdInventory.has(rawExplicit) || snapshot.uncertainArrowIds.has(rawExplicit)) {
+        return {
+          ok: false,
+          reason: "duplicate-id",
+          message: `Arrow ID "${rawExplicit}" already exists or is reserved in this note.`
+        };
+      }
+      arrowId = rawExplicit;
+    } else {
+      const allocated = allocateNextArrowIdFromSnapshot(snapshot);
+      if (!allocated) {
+        return {
+          ok: false,
+          reason: "excluded-context",
+          message: "Cannot allocate arrow ID because document ID inventory is incomplete."
+        };
+      }
+      arrowId = allocated;
+    }
+  } else {
+    if (!rawExplicit || rawExplicit.includes("{") || rawExplicit.includes("}") || rawExplicit.includes("|")) {
+      return {
+        ok: false,
+        reason: "invalid-id",
+        message: "Target arrow ID cannot be empty or contain '{', '}', or '|'."
+      };
+    }
+    if (snapshot.uncertainArrowIds.has(rawExplicit)) {
+      return {
+        ok: false,
+        reason: "duplicate-id",
+        message: `Arrow ID "${rawExplicit}" is currently ambiguous or unverified in this note.`
+      };
+    }
+    if (snapshot.lexicalIdInventory.has(rawExplicit) && !snapshot.tokens.some((t) => t.data.identifier === rawExplicit)) {
+      return {
+        ok: false,
+        reason: "duplicate-id",
+        message: `Arrow ID "${rawExplicit}" conflicts with an existing excluded/reserved identifier.`
+      };
+    }
+    arrowId = rawExplicit;
+  }
+  const openTag = role === "start" ? serializeArrowStartTag({
+    ...params.style ?? {},
+    identifier: arrowId,
+    isBox
+  }, params.defaultLabelOrientation) : serializeArrowEndTag({
+    identifier: arrowId,
+    isBox,
+    arrowArrowhead: params.endArrowhead
+  });
+  let changes;
+  let selectionAfterDispatch;
+  if (isBox) {
+    const closeTag = serializeArrowBoxClosingTag(arrowId);
+    if (from < to) {
+      changes = [
+        { from, to: from, insert: openTag },
+        { from: to, to, insert: closeTag }
+      ];
+      selectionAfterDispatch = {
+        anchor: from + openTag.length,
+        head: to + openTag.length
+      };
+    } else {
+      changes = [{ from, to: from, insert: `${openTag}${closeTag}` }];
+      selectionAfterDispatch = {
+        anchor: from + openTag.length
+      };
+    }
+  } else {
+    const insert = from < to ? ` ${openTag}` : openTag;
+    changes = [{ from: to, to, insert }];
+    selectionAfterDispatch = {
+      anchor: to + insert.length
+    };
+  }
+  const beforeTokensForId = snapshot.tokens.filter((t) => t.data.identifier === arrowId);
+  const expectedDelta = isBox ? 2 : 1;
+  try {
+    const previewDoc = applyTextChanges(docText, changes);
+    const postSnap = analyzeDocumentSnapshot(previewDoc, options);
+    if (!postSnap.inventoryComplete || postSnap.uncertainArrowIds.has(arrowId)) {
+      return {
+        ok: false,
+        reason: "excluded-context",
+        message: "Simulated post-mutation safety check failed; aborted without changes."
+      };
+    }
+    const afterTokensForId = postSnap.tokens.filter((t) => t.data.identifier === arrowId);
+    if (afterTokensForId.length !== beforeTokensForId.length + expectedDelta) {
+      return {
+        ok: false,
+        reason: "excluded-context",
+        message: "Inserted arrow tag could not be verified safely after edit; aborted."
+      };
+    }
+  } catch {
+    return {
+      ok: false,
+      reason: "excluded-context",
+      message: "Simulated post-mutation safety check threw; aborted without changes."
+    };
+  }
+  return {
+    ok: true,
+    arrowId,
+    isBox,
+    changes,
+    selectionAfterDispatch
+  };
+}
+function buildInsertMatchingEndChanges(docText, params, options) {
+  const snapshot = params.precomputedSnapshot ?? analyzeDocumentSnapshot(docText, options);
+  if (!snapshot.inventoryComplete) {
+    return {
+      ok: false,
+      reason: "excluded-context",
+      message: "Cannot insert matching arrow end because document ID inventory is incomplete."
+    };
+  }
+  const safeStarts = snapshot.diagnosticsReport.groups.filter((g) => g.start !== null && !snapshot.uncertainArrowIds.has(g.arrowId));
+  if (safeStarts.length === 0) {
+    return {
+      ok: false,
+      reason: "no-matching-start",
+      message: "No verified arrow start found in this note. Run 'Insert arrow (Quick Insert)' first."
+    };
+  }
+  const pendingStarts = safeStarts.filter((g) => g.ends.length === 0 && g.duplicateStarts.length === 0);
+  const preferred = params.preferredArrowId ?? null;
+  let chosenGroup;
+  if (preferred) {
+    chosenGroup = pendingStarts.find((g) => g.arrowId === preferred);
+  }
+  if (!chosenGroup && pendingStarts.length > 0) {
+    chosenGroup = pendingStarts[pendingStarts.length - 1];
+  }
+  if (!chosenGroup && preferred) {
+    chosenGroup = safeStarts.find((g) => g.arrowId === preferred);
+  }
+  if (!chosenGroup) {
+    chosenGroup = safeStarts[safeStarts.length - 1];
+  }
+  return buildQuickInsertArrowChanges(docText, {
+    role: "end",
+    selectionFrom: params.selectionFrom,
+    selectionTo: params.selectionTo,
+    arrowId: chosenGroup.arrowId,
+    isBox: Boolean(chosenGroup.start.data.isBox),
+    extraExcluded: params.extraExcluded,
+    precomputedSnapshot: snapshot
+  }, options);
+}
+function mergeSortedTokens(a, b) {
+  if (b.length === 0)
+    return [...a];
+  if (a.length === 0)
+    return [...b];
+  const out = [];
+  let ia = 0;
+  let ib = 0;
+  while (ia < a.length || ib < b.length) {
+    if (ib >= b.length || ia < a.length && a[ia].from <= b[ib].from) {
+      out.push(a[ia++]);
+    } else {
+      out.push(b[ib++]);
+    }
+  }
+  return out;
+}
+function compareDiagnosticCodesAscii(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+function buildBoundedDiagnosticsReport(tokens, docText, info, budget, precomputedPairing) {
+  const paired = precomputedPairing ? { result: precomputedPairing, ok: true } : pairBoxTokensWithinBlocksInternal(tokens, docText, info, budget);
+  if (!paired.ok) {
+    return {
+      report: { groups: [], diagnostics: [], tokenCount: 0 },
+      ok: false
+    };
+  }
+  const pairing = paired.result;
+  const tokenCount = tokens.length;
+  if (tokenCount === 0) {
+    if (!budget.charge("rangesTokens", 1)) {
+      return {
+        report: { groups: [], diagnostics: [], tokenCount: 0 },
+        ok: false
+      };
+    }
+    return {
+      report: { groups: [], diagnostics: [], tokenCount: 0 },
+      ok: true
+    };
+  }
+  const lineStarts = info.lineStarts;
+  const logL = Math.max(1, Math.ceil(Math.log2(lineStarts.length + 2)));
+  const useLinearCursor = tokenCount * logL > lineStarts.length;
+  const pass1Cost = tokenCount * 4 + (useLinearCursor ? lineStarts.length + tokenCount : tokenCount * logL);
+  if (!budget.charge("rangesTokens", pass1Cost)) {
+    return {
+      report: { groups: [], diagnostics: [], tokenCount: 0 },
+      ok: false
+    };
+  }
+  const tokenOrdinalMap = /* @__PURE__ */ new Map();
+  const lineByOrdinal = new Int32Array(tokenCount);
+  const tokenOrderById = /* @__PURE__ */ new Map();
+  let lineCursor = 0;
+  let lastFrom = -1;
+  let isSortedAsc = true;
+  for (let ordinal = 0; ordinal < tokenCount; ordinal++) {
+    const token = tokens[ordinal];
+    tokenOrdinalMap.set(token, ordinal);
+    if (token.from < lastFrom)
+      isSortedAsc = false;
+    lastFrom = token.from;
+    if (isSortedAsc && useLinearCursor) {
+      while (lineCursor + 1 < lineStarts.length && lineStarts[lineCursor + 1] <= token.from) {
+        lineCursor += 1;
+      }
+      lineByOrdinal[ordinal] = lineCursor + 1;
+    } else {
+      lineByOrdinal[ordinal] = lineIndexAtOffset(lineStarts, token.from) + 1;
+    }
+    const id = token.data.identifier;
+    if (!id)
+      continue;
+    let bucket = tokenOrderById.get(id);
+    if (!bucket) {
+      bucket = { startTokens: [], endTokens: [] };
+      tokenOrderById.set(id, bucket);
+    }
+    if (!token.data.isBoxClosing) {
+      if (token.data.isStart) {
+        bucket.startTokens.push(token);
+      } else {
+        bucket.endTokens.push(token);
+      }
+    }
+  }
+  const getTokenLine = (tok) => {
+    const ord = tokenOrdinalMap.get(tok);
+    if (ord !== void 0)
+      return lineByOrdinal[ord];
+    return lineIndexAtOffset(lineStarts, tok.from) + 1;
+  };
+  const groupBuildCost = tokenOrderById.size * 4 + tokenCount * 14;
+  if (!budget.charge("rangesTokens", groupBuildCost)) {
+    return {
+      report: { groups: [], diagnostics: [], tokenCount: 0 },
+      ok: false
+    };
+  }
+  const diagsByOrdinal = new Array(tokenCount);
+  const extraDiags = [];
+  let totalDiagCount = 0;
+  const pushDiagForToken = (tok, diag) => {
+    totalDiagCount += 1;
+    const ord = tokenOrdinalMap.get(tok);
+    if (ord !== void 0 && isSortedAsc) {
+      let slot = diagsByOrdinal[ord];
+      if (!slot) {
+        slot = [];
+        diagsByOrdinal[ord] = slot;
+      }
+      slot.push(diag);
+    } else {
+      extraDiags.push(diag);
+    }
+  };
+  const idsWithBoxError = /* @__PURE__ */ new Set();
+  const unclosedSet = new Set(pairing.unclosedOpens);
+  for (const open of pairing.unclosedOpens) {
+    const id = open.data.identifier;
+    idsWithBoxError.add(id);
+    const line = getTokenLine(open);
+    pushDiagForToken(open, {
+      id: `unclosed-box:${id}:${open.from}`,
+      code: "unclosed-box",
+      arrowId: id,
+      severity: "error",
+      line,
+      from: open.from,
+      to: open.to,
+      tokens: [toTokenAnchorSnapshot(open)],
+      ambiguous: pairing.ambiguousTokens.has(open),
+      message: `Line ${line}: Box opening "${open.raw}" is missing "{/${id}}" in this block.`
+    });
+  }
+  for (const closing of pairing.strayClosings) {
+    const id = closing.data.identifier;
+    idsWithBoxError.add(id);
+    const line = getTokenLine(closing);
+    pushDiagForToken(closing, {
+      id: `stray-box-closing:${id}:${closing.from}`,
+      code: "stray-box-closing",
+      arrowId: id,
+      severity: "error",
+      line,
+      from: closing.from,
+      to: closing.to,
+      tokens: [toTokenAnchorSnapshot(closing)],
+      message: `Line ${line}: Unmatched closing tag "${closing.raw}".`
+    });
+  }
+  for (const pair of pairing.emptyBoxPairs) {
+    const id = pair.open.data.identifier;
+    const line = getTokenLine(pair.open);
+    pushDiagForToken(pair.open, {
+      id: `empty-box:${id}:${pair.open.from}`,
+      code: "empty-box",
+      arrowId: id,
+      severity: "warning",
+      line,
+      from: pair.open.from,
+      to: pair.close.to,
+      tokens: [toTokenAnchorSnapshot(pair.open), toTokenAnchorSnapshot(pair.close)],
+      emptyInnerRange: { from: pair.open.to, to: pair.close.from },
+      message: `Line ${line}: Box "${id}" wraps empty text.`
+    });
+  }
+  const groups = [];
+  for (const [id, bucket] of tokenOrderById.entries()) {
+    const canonicalStart = bucket.startTokens.length > 0 ? bucket.startTokens[0] : null;
+    const extraStarts = bucket.startTokens.length > 1 ? bucket.startTokens.slice(1) : [];
+    const combinedEnds = extraStarts.length === 0 ? bucket.endTokens : isSortedAsc ? mergeSortedTokens(bucket.endTokens, extraStarts) : [...bucket.endTokens, ...extraStarts].sort((a, b) => a.from - b.from);
+    const startClose = canonicalStart ? pairing.pairs.get(canonicalStart) ?? null : null;
+    const ends = combinedEnds.map((endTok, branchOrdinal) => ({
+      open: endTok,
+      close: pairing.pairs.get(endTok) ?? null,
+      branchOrdinal
+    }));
+    let groupHasError = idsWithBoxError.has(id);
+    if (bucket.startTokens.length >= 2) {
+      groupHasError = true;
+      const firstStart = bucket.startTokens[0];
+      const line = getTokenLine(firstStart);
+      const linesSummary = bucket.startTokens.map((t) => `L${getTokenLine(t)}`).join(", ");
+      pushDiagForToken(firstStart, {
+        id: `duplicate-start:${id}:${firstStart.from}`,
+        code: "duplicate-start",
+        arrowId: id,
+        severity: "error",
+        line,
+        from: firstStart.from,
+        to: firstStart.to,
+        tokens: bucket.startTokens.map(toTokenAnchorSnapshot),
+        relatedEndCount: bucket.endTokens.length,
+        message: `Duplicate source tags for "${id}" (${linesSummary}; ${bucket.endTokens.length} destination tag(s)).`
+      });
+    }
+    if (canonicalStart === null && bucket.endTokens.length > 0) {
+      groupHasError = true;
+      const firstEnd = bucket.endTokens[0];
+      const line = getTokenLine(firstEnd);
+      const linesSummary = bucket.endTokens.map((t) => `L${getTokenLine(t)}`).join(", ");
+      pushDiagForToken(firstEnd, {
+        id: `orphan-end:${id}:${firstEnd.from}`,
+        code: "orphan-end",
+        arrowId: id,
+        severity: "error",
+        line,
+        from: firstEnd.from,
+        to: firstEnd.to,
+        tokens: bucket.endTokens.map(toTokenAnchorSnapshot),
+        relatedEndCount: bucket.endTokens.length,
+        message: `${bucket.endTokens.length} orphan destination tag(s) for "${id}" (${linesSummary}) with no source.`
+      });
+    } else if (bucket.startTokens.length === 1 && bucket.endTokens.length === 0 && !idsWithBoxError.has(id) && canonicalStart !== null && !unclosedSet.has(canonicalStart)) {
+      groupHasError = true;
+      const line = getTokenLine(canonicalStart);
+      pushDiagForToken(canonicalStart, {
+        id: `unpaired-start:${id}:${canonicalStart.from}`,
+        code: "unpaired-start",
+        arrowId: id,
+        severity: "warning",
+        line,
+        from: canonicalStart.from,
+        to: canonicalStart.to,
+        tokens: [toTokenAnchorSnapshot(canonicalStart)],
+        relatedEndCount: 0,
+        message: `Line ${line}: "${id}" has a source but no destination.`
+      });
+    }
+    groups.push({
+      arrowId: id,
+      start: canonicalStart,
+      startClose,
+      ends,
+      duplicateStarts: bucket.startTokens.length >= 2 ? [...bucket.startTokens] : [],
+      hasErrors: groupHasError
+    });
+  }
+  const diagnostics = [];
+  if (isSortedAsc && extraDiags.length === 0) {
+    if (!budget.charge("rangesTokens", tokenCount + totalDiagCount * 2)) {
+      return {
+        report: { groups: [], diagnostics: [], tokenCount: 0 },
+        ok: false
+      };
+    }
+    for (let ordinal = 0; ordinal < tokenCount; ordinal++) {
+      const slot = diagsByOrdinal[ordinal];
+      if (!slot)
+        continue;
+      if (slot.length > 1) {
+        slot.sort((a, b) => a.from - b.from || compareDiagnosticCodesAscii(a.code, b.code));
+      }
+      for (let k = 0; k < slot.length; k++) {
+        diagnostics.push(slot[k]);
+      }
+    }
+  } else {
+    const sortCost = totalDiagCount * Math.max(2, Math.ceil(Math.log2(totalDiagCount + 2))) + totalDiagCount * 2 + extraDiags.length;
+    if (!budget.charge("rangesTokens", sortCost)) {
+      return {
+        report: { groups: [], diagnostics: [], tokenCount: 0 },
+        ok: false
+      };
+    }
+    for (let ordinal = 0; ordinal < tokenCount; ordinal++) {
+      const slot = diagsByOrdinal[ordinal];
+      if (slot)
+        diagnostics.push(...slot);
+    }
+    diagnostics.push(...extraDiags);
+    diagnostics.sort((a, b) => a.from - b.from || compareDiagnosticCodesAscii(a.code, b.code));
+  }
+  return {
+    report: {
+      groups,
+      diagnostics,
+      tokenCount
+    },
+    ok: true
+  };
+}
+function analyzeDocumentArrowsFromTokens(tokens, docText, blockInfo, options) {
+  const budget = new WorkBudget(docText.length, options?.workBudgetOverride, options?.stageWorkCaps);
+  const info = blockInfo ?? analyzeExcludedMarkdown(docText);
+  budget.setStage("relationshipDiagnostics");
+  const built = buildBoundedDiagnosticsReport(tokens, docText, info, budget);
+  if (!built.ok || budget.exhausted) {
+    budget.enterTermination();
+    budget.chargeTermination(Math.max(1, docText.length > 0 ? 4 : 1));
+    return {
+      groups: [],
+      diagnostics: [],
+      tokenCount: 0,
+      work: budget.toMetrics()
+    };
+  }
+  budget.chargeTermination(4);
+  built.report.work = budget.toMetrics();
+  return built.report;
+}
+function getVisibleDiagnostics(report, cursorFrom, cursorTo, hasFocus) {
+  if (!hasFocus || report.diagnostics.length === 0) {
+    return [...report.diagnostics];
+  }
+  const selFrom = Math.min(cursorFrom, cursorTo);
+  const selTo = Math.max(cursorFrom, cursorTo);
+  return report.diagnostics.filter((diag) => {
+    if (diag.code !== "empty-box" || !diag.emptyInnerRange) {
+      return true;
+    }
+    const insideEmptyBox = selFrom >= diag.emptyInnerRange.from && selTo <= diag.emptyInnerRange.to;
+    return !insideEmptyBox;
+  });
+}
+function resolveGroupBranchRefs(docText, arrowId, documentId, docRevision, preScanned) {
+  const report = preScanned ? preScanned.snapshot?.diagnosticsReport ?? analyzeDocumentArrowsFromTokens(preScanned.tokens, docText, preScanned.blockInfo) : analyzeDocumentSnapshot(docText).diagnosticsReport;
+  const group = report.groups.find((g) => g.arrowId === arrowId) ?? null;
+  if (!group || !group.start) {
+    return { group, branches: [], valid: false };
+  }
+  const startOpen = toTokenAnchorSnapshot(group.start);
+  const startClose = group.startClose ? toTokenAnchorSnapshot(group.startClose) : null;
+  const startValid = !group.start.data.isBox || startClose !== null;
+  const branches = group.ends.map((entry) => ({
+    documentId,
+    docRevision,
+    arrowId,
+    branchOrdinal: entry.branchOrdinal,
+    groupEndCount: group.ends.length,
+    startOpen,
+    startClose,
+    endOpen: toTokenAnchorSnapshot(entry.open),
+    endClose: entry.close ? toTokenAnchorSnapshot(entry.close) : null
+  }));
+  const allEndsPaired = group.ends.every((entry) => !entry.open.data.isBox || entry.close !== null);
+  return {
+    group,
+    branches,
+    valid: startValid && allEndsPaired && group.duplicateStarts.length === 0 && group.ends.length > 0
+  };
+}
+function validateBranchRefAgainstDoc(docText, ref, preScanned) {
+  const verifySnapshot = (snap) => {
+    if (!snap)
+      return true;
+    if (snap.from < 0 || snap.to > docText.length || snap.from >= snap.to)
+      return false;
+    return docText.slice(snap.from, snap.to) === snap.raw;
+  };
+  if (!verifySnapshot(ref.startOpen) || !verifySnapshot(ref.startClose) || !verifySnapshot(ref.endOpen) || !verifySnapshot(ref.endClose)) {
+    return { valid: false, reason: "snapshot-text-mismatch" };
+  }
+  const report = preScanned ? preScanned.snapshot?.diagnosticsReport ?? analyzeDocumentArrowsFromTokens(preScanned.tokens, docText, preScanned.blockInfo) : analyzeDocumentSnapshot(docText).diagnosticsReport;
+  const group = report.groups.find((g) => g.arrowId === ref.arrowId);
+  if (!group || !group.start) {
+    return { valid: false, reason: "missing-group" };
+  }
+  if (group.duplicateStarts.length > 0) {
+    return { valid: false, reason: "duplicate-start-present", group };
+  }
+  if (group.start.from !== ref.startOpen.from || group.start.to !== ref.startOpen.to) {
+    return { valid: false, reason: "start-identity-mismatch", group };
+  }
+  const actualStartCloseFrom = group.startClose?.from ?? null;
+  const expectedStartCloseFrom = ref.startClose?.from ?? null;
+  if (actualStartCloseFrom !== expectedStartCloseFrom) {
+    return { valid: false, reason: "start-close-mismatch", group };
+  }
+  const matchedBranch = group.ends.find((e) => e.open.from === ref.endOpen.from && e.open.to === ref.endOpen.to && e.open.raw === ref.endOpen.raw);
+  if (!matchedBranch) {
+    return { valid: false, reason: "end-identity-mismatch", group };
+  }
+  const actualEndCloseFrom = matchedBranch.close?.from ?? null;
+  const expectedEndCloseFrom = ref.endClose?.from ?? null;
+  if (actualEndCloseFrom !== expectedEndCloseFrom) {
+    return { valid: false, reason: "end-close-mismatch", group };
+  }
+  if (matchedBranch.open.data.isBox && !matchedBranch.close) {
+    return { valid: false, reason: "unclosed-box", group };
+  }
+  return {
+    valid: true,
+    currentBranchOrdinal: matchedBranch.branchOrdinal,
+    group
+  };
+}
+function snapEndpointOutOfRelocatedTokens(docText, rawFrom, rawTo, relocatedTokens) {
+  let from = Math.max(0, Math.min(rawFrom, docText.length));
+  let to = Math.max(from, Math.min(rawTo, docText.length));
+  for (const tok of relocatedTokens) {
+    if (from >= tok.from && from <= tok.to) {
+      from = tok.to;
+    }
+    if (to >= tok.from && to <= tok.to) {
+      to = tok.from;
+    }
+  }
+  while (from < to && isWhitespace(docText[from])) {
+    from++;
+  }
+  while (to > from && isWhitespace(docText[to - 1])) {
+    to--;
+  }
+  return { from, to };
+}
+function rangesOverlapTokenSnapshot(from, to, snap) {
+  return from < snap.to && to > snap.from;
+}
+function validateReconnectRange(docText, rawFrom, rawTo, relocatedTokens, stationaryTokens, isBox, options) {
+  if (!Number.isInteger(rawFrom) || !Number.isInteger(rawTo) || rawFrom < 0 || rawTo < rawFrom || rawTo > docText.length) {
+    return {
+      ok: false,
+      reason: "invalid-range",
+      message: "Destination range is out of bounds."
+    };
+  }
+  const { from, to } = snapEndpointOutOfRelocatedTokens(docText, rawFrom, rawTo, relocatedTokens);
+  if (from >= to) {
+    return {
+      ok: false,
+      reason: "empty-destination",
+      message: isBox ? "Select non-empty text for the box destination." : "Select non-empty destination text before reconnecting."
+    };
+  }
+  let strippedProse = "";
+  let scanCursor = from;
+  const sortedRelocated = [...relocatedTokens].sort((a, b) => a.from - b.from);
+  for (const tok of sortedRelocated) {
+    if (tok.from >= scanCursor && tok.to <= to) {
+      strippedProse += docText.slice(scanCursor, tok.from);
+      scanCursor = tok.to;
+    } else if (rangesOverlapTokenSnapshot(from, to, tok)) {
+      return {
+        ok: false,
+        reason: "overlaps-existing-token",
+        message: "Destination selection partially straddles an arrow tag."
+      };
+    }
+  }
+  strippedProse += docText.slice(scanCursor, to);
+  if (strippedProse.trim().length === 0) {
+    return {
+      ok: false,
+      reason: "empty-destination",
+      message: "Select non-empty text before confirming reconnect."
+    };
+  }
+  if (strippedProse.includes("\n") || strippedProse.includes("\r")) {
+    return {
+      ok: false,
+      reason: "multiline-box",
+      message: "Destination selection must stay within a single line."
+    };
+  }
+  const snapshot = options?.snapshot ?? analyzeDocumentSnapshot(docText);
+  const customExcluded = options?.excludedRanges !== void 0 && options.excludedRanges !== snapshot.excludedRanges && isRangeInExcludedMarkdown(docText, from, to, options.excludedRanges);
+  if (Boolean(options?.extraExcluded) || customExcluded || isRangeInUnsafeMarkdown(docText, from, to, snapshot)) {
+    return {
+      ok: false,
+      reason: "excluded-context",
+      message: "Cannot reconnect inside code blocks, inline code, math, ambiguous, or unverified contexts."
+    };
+  }
+  for (const st of stationaryTokens) {
+    if (rangesOverlapTokenSnapshot(from, to, st)) {
+      return {
+        ok: false,
+        reason: "overlaps-existing-token",
+        message: "Destination selection overlaps a stationary endpoint of this arrow."
+      };
+    }
+  }
+  const relocatedKeySet = new Set(relocatedTokens.map((t) => `${t.from}:${t.to}:${t.raw}`));
+  const allTokens = options?.tokens ?? snapshot.tokens;
+  for (const token of allTokens) {
+    const key = `${token.from}:${token.to}:${token.raw}`;
+    if (relocatedKeySet.has(key))
+      continue;
+    if (from < token.to && to > token.from) {
+      return {
+        ok: false,
+        reason: "overlaps-existing-token",
+        message: `Destination overlaps existing arrow tag "${token.data.identifier}".`
+      };
+    }
+  }
+  if (isBox && (strippedProse.includes("{") || strippedProse.includes("}"))) {
+    return {
+      ok: false,
+      reason: "contains-reserved-braces",
+      message: "Box selection cannot contain literal '{' or '}' characters."
+    };
+  }
+  return { ok: true, from, to };
+}
+function coalesceRelocationChanges(docText, deletes, inserts) {
+  const sortedDels = [...deletes].sort((a, b) => a.from - b.from || a.to - b.to);
+  const mergedDels = [];
+  for (const del of sortedDels) {
+    const prev = mergedDels[mergedDels.length - 1];
+    if (prev && del.from <= prev.to) {
+      prev.to = Math.max(prev.to, del.to);
+    } else {
+      mergedDels.push({ ...del });
+    }
+  }
+  const attachedBefore = /* @__PURE__ */ new Map();
+  const attachedAfter = /* @__PURE__ */ new Map();
+  const standaloneByPos = /* @__PURE__ */ new Map();
+  for (const ins of inserts) {
+    let handled = false;
+    for (let di = 0; di < mergedDels.length; di++) {
+      const del = mergedDels[di];
+      if (ins.pos === del.from && ins.side === "before-del") {
+        const arr = attachedBefore.get(di) ?? [];
+        arr.push(ins);
+        attachedBefore.set(di, arr);
+        handled = true;
+        break;
+      }
+      if (ins.pos === del.to && ins.side === "after-del") {
+        const arr = attachedAfter.get(di) ?? [];
+        arr.push(ins);
+        attachedAfter.set(di, arr);
+        handled = true;
+        break;
+      }
+      if (ins.pos > del.from && ins.pos < del.to) {
+        throw new Error(`Insertion at ${ins.pos} falls inside deleted token [${del.from}, ${del.to}]`);
+      }
+    }
+    if (!handled) {
+      const arr = standaloneByPos.get(ins.pos) ?? [];
+      arr.push(ins);
+      standaloneByPos.set(ins.pos, arr);
+    }
+  }
+  const ops = [];
+  for (let di = 0; di < mergedDels.length; di++) {
+    const del = mergedDels[di];
+    const before = attachedBefore.get(di) ?? [];
+    const after = attachedAfter.get(di) ?? [];
+    let insert = "";
+    let openInInsert = null;
+    for (const item of before) {
+      if (item.isRelocatedOpen) {
+        openInInsert = insert.length + (item.text.startsWith(" ") ? 1 : 0);
+      }
+      insert += item.text;
+    }
+    for (const item of after) {
+      if (item.isRelocatedOpen) {
+        openInInsert = insert.length + (item.text.startsWith(" ") ? 1 : 0);
+      }
+      insert += item.text;
+    }
+    ops.push({
+      from: del.from,
+      to: del.to,
+      insert,
+      relocatedOpenOffsetInInsert: openInInsert
+    });
+  }
+  for (const [pos, items] of standaloneByPos.entries()) {
+    const ordered = [...items].sort((a, b) => a.side === b.side ? 0 : a.side === "before-del" ? -1 : 1);
+    let insert = "";
+    let openInInsert = null;
+    for (const item of ordered) {
+      if (item.isRelocatedOpen) {
+        openInInsert = insert.length + (item.text.startsWith(" ") ? 1 : 0);
+      }
+      insert += item.text;
+    }
+    ops.push({
+      from: pos,
+      to: pos,
+      insert,
+      relocatedOpenOffsetInInsert: openInInsert
+    });
+  }
+  ops.sort((a, b) => a.from - b.from || a.to - b.to);
+  let cumulativeDelta = 0;
+  let relocatedExpectedOffset = -1;
+  const finalChanges = [];
+  for (const op of ops) {
+    if (op.relocatedOpenOffsetInInsert !== null) {
+      relocatedExpectedOffset = op.from + cumulativeDelta + op.relocatedOpenOffsetInInsert;
+    }
+    cumulativeDelta += op.insert.length - (op.to - op.from);
+    if (docText.slice(op.from, op.to) !== op.insert) {
+      finalChanges.push({
+        from: op.from,
+        to: op.to,
+        insert: op.insert
+      });
+    }
+  }
+  return { changes: finalChanges, relocatedExpectedOffset };
+}
+function buildReconnectArrowChanges(docText, params) {
+  const { arrowId, role, relocatedOpen, relocatedClose, newFrom, newTo } = params;
+  const checkSnap = (snap) => {
+    if (!snap)
+      return true;
+    return snap.from >= 0 && snap.to <= docText.length && snap.from < snap.to && docText.slice(snap.from, snap.to) === snap.raw;
+  };
+  if (!checkSnap(relocatedOpen) || !checkSnap(relocatedClose)) {
+    return {
+      ok: false,
+      reason: "invalid-anchor-snapshot",
+      message: "Moved anchor no longer matches the document."
+    };
+  }
+  const snapshot = params.precomputedSnapshot ?? analyzeDocumentSnapshot(docText);
+  const tokens = snapshot.tokens;
+  const blockInfo = snapshot.blockInfo;
+  if (snapshot.uncertainArrowIds.has(arrowId)) {
+    return {
+      ok: false,
+      reason: "invalid-anchor-snapshot",
+      message: `Connection "${arrowId}" is affected by an ambiguous or unverified region; resolve it before reconnecting.`
+    };
+  }
+  const report = snapshot.diagnosticsReport;
+  const group = report.groups.find((g) => g.arrowId === arrowId);
+  if (!group || !group.start) {
+    return {
+      ok: false,
+      reason: "invalid-anchor-snapshot",
+      message: `Connection "${arrowId}" could not be resolved in the document.`
+    };
+  }
+  if (group.duplicateStarts.length > 0) {
+    return {
+      ok: false,
+      reason: "duplicate-id",
+      message: `Resolve duplicate start tags for "${arrowId}" before reconnecting.`
+    };
+  }
+  let expectedToken = null;
+  let expectedClose = null;
+  const stationaryTokens = [];
+  if (role === "source") {
+    expectedToken = group.start;
+    expectedClose = group.startClose;
+    for (const branch of group.ends) {
+      stationaryTokens.push(toTokenAnchorSnapshot(branch.open));
+      if (branch.close)
+        stationaryTokens.push(toTokenAnchorSnapshot(branch.close));
+    }
+  } else {
+    const matchedBranch = group.ends.find((e) => e.open.from === relocatedOpen.from && e.open.to === relocatedOpen.to && e.open.raw === relocatedOpen.raw);
+    if (!matchedBranch) {
+      return {
+        ok: false,
+        reason: "invalid-anchor-snapshot",
+        message: "Selected destination branch no longer matches the document."
+      };
+    }
+    expectedToken = matchedBranch.open;
+    expectedClose = matchedBranch.close;
+    stationaryTokens.push(toTokenAnchorSnapshot(group.start));
+    if (group.startClose)
+      stationaryTokens.push(toTokenAnchorSnapshot(group.startClose));
+    for (const branch of group.ends) {
+      if (branch === matchedBranch)
+        continue;
+      stationaryTokens.push(toTokenAnchorSnapshot(branch.open));
+      if (branch.close)
+        stationaryTokens.push(toTokenAnchorSnapshot(branch.close));
+    }
+  }
+  if (!expectedToken || expectedToken.from !== relocatedOpen.from || expectedToken.to !== relocatedOpen.to || expectedToken.raw !== relocatedOpen.raw) {
+    return {
+      ok: false,
+      reason: "invalid-anchor-snapshot",
+      message: "Endpoint snapshot ownership check failed."
+    };
+  }
+  const isBox = Boolean(expectedToken.data.isBox);
+  if (isBox) {
+    if (!expectedClose || !relocatedClose || expectedClose.from !== relocatedClose.from) {
+      return {
+        ok: false,
+        reason: "invalid-anchor-snapshot",
+        message: "Box endpoint has an unmatched closing tag; repair it first."
+      };
+    }
+  }
+  const relocatedTokens = [relocatedOpen];
+  if (isBox && relocatedClose) {
+    relocatedTokens.push(relocatedClose);
+  }
+  const validation = validateReconnectRange(docText, newFrom, newTo, relocatedTokens, stationaryTokens, isBox, {
+    excludedRanges: params.excludedRanges ?? blockInfo.excludedRanges,
+    extraExcluded: params.extraExcluded,
+    tokens,
+    snapshot
+  });
+  if (!validation.ok || validation.from === void 0 || validation.to === void 0) {
+    return {
+      ok: false,
+      reason: validation.reason,
+      message: validation.message
+    };
+  }
+  const destFrom = validation.from;
+  const destTo = validation.to;
+  if (isBox && relocatedClose && destFrom === relocatedOpen.to && destTo === relocatedClose.from) {
+    return {
+      ok: false,
+      reason: "unchanged-destination",
+      message: "Destination matches the current anchor."
+    };
+  }
+  const deletes = [];
+  const inserts = [];
+  if (isBox && relocatedClose) {
+    deletes.push({ from: relocatedOpen.from, to: relocatedOpen.to }, { from: relocatedClose.from, to: relocatedClose.to });
+    inserts.push({
+      pos: destFrom,
+      side: "after-del",
+      text: relocatedOpen.raw,
+      isRelocatedOpen: true
+    }, {
+      pos: destTo,
+      side: "before-del",
+      text: relocatedClose.raw,
+      isRelocatedOpen: false
+    });
+  } else {
+    const removal = getNonBoxRemovalRange(docText, relocatedOpen.from, relocatedOpen.to);
+    deletes.push(removal);
+    const needsLeadingSpace = destTo > 0 && !isWhitespace(docText[destTo - 1]) ? " " : "";
+    inserts.push({
+      pos: destTo,
+      side: "before-del",
+      text: `${needsLeadingSpace}${relocatedOpen.raw}`,
+      isRelocatedOpen: true
+    });
+  }
+  let coalesced;
+  try {
+    coalesced = coalesceRelocationChanges(docText, deletes, inserts);
+  } catch {
+    return {
+      ok: false,
+      reason: "post-validation-failed",
+      message: "Failed to construct non-overlapping text edits."
+    };
+  }
+  if (coalesced.changes.length === 0) {
+    return {
+      ok: false,
+      reason: "unchanged-destination",
+      message: "Destination matches the current anchor."
+    };
+  }
+  let previewDocText = "";
+  try {
+    previewDocText = applyTextChanges(docText, coalesced.changes);
+  } catch {
+    return {
+      ok: false,
+      reason: "post-validation-failed",
+      message: "Reconnect aborted because simulated text changes conflicted."
+    };
+  }
+  const beforeReport = report;
+  const afterScan = analyzeDocumentArrowTokens(previewDocText);
+  if (afterScan.snapshot.uncertainArrowIds.has(arrowId)) {
+    return {
+      ok: false,
+      reason: "post-validation-failed",
+      message: "Simulated reconnect made this connection uncertain; aborted safely."
+    };
+  }
+  const afterReport = afterScan.snapshot.diagnosticsReport;
+  const afterGroup = afterReport.groups.find((g) => g.arrowId === arrowId);
+  if (!afterGroup || !afterGroup.start || afterGroup.ends.length !== group.ends.length) {
+    return {
+      ok: false,
+      reason: "post-validation-failed",
+      message: "Simulated reconnect altered group structure; aborted safely."
+    };
+  }
+  const exactRelocatedOffset = coalesced.relocatedExpectedOffset >= 0 && previewDocText.slice(coalesced.relocatedExpectedOffset, coalesced.relocatedExpectedOffset + relocatedOpen.raw.length) === relocatedOpen.raw ? coalesced.relocatedExpectedOffset : afterScan.tokens.find((t) => t.data.identifier === arrowId && t.raw === relocatedOpen.raw && (role === "source" ? t === afterGroup.start : t !== afterGroup.start))?.from ?? -1;
+  if (role === "source") {
+    if (afterGroup.start.from !== exactRelocatedOffset || afterGroup.start.raw !== relocatedOpen.raw || isBox && (!afterGroup.startClose || afterGroup.startClose.raw !== relocatedClose?.raw)) {
+      return {
+        ok: false,
+        reason: "post-validation-failed",
+        message: "Simulated source verification failed; aborted safely."
+      };
+    }
+    const beforeEnds = group.ends.map((e) => `${e.open.raw}|${e.close?.raw ?? ""}`).sort();
+    const afterEnds = afterGroup.ends.map((e) => `${e.open.raw}|${e.close?.raw ?? ""}`).sort();
+    if (beforeEnds.join("\0") !== afterEnds.join("\0")) {
+      return {
+        ok: false,
+        reason: "post-validation-failed",
+        message: "Unaffected target endpoints changed unexpectedly; aborted safely."
+      };
+    }
+  } else {
+    if (afterGroup.start.raw !== group.start.raw || afterGroup.startClose?.raw !== group.startClose?.raw) {
+      return {
+        ok: false,
+        reason: "post-validation-failed",
+        message: "Source endpoint changed unexpectedly; aborted safely."
+      };
+    }
+    const movedAfterBranch = afterGroup.ends.find((e) => e.open.from === exactRelocatedOffset && e.open.raw === relocatedOpen.raw);
+    if (!movedAfterBranch || isBox && (!movedAfterBranch.close || movedAfterBranch.close.raw !== relocatedClose?.raw)) {
+      return {
+        ok: false,
+        reason: "post-validation-failed",
+        message: "Relocated target verification failed; aborted safely."
+      };
+    }
+    const beforeEndRaws = group.ends.map((e) => `${e.open.raw}|${e.close?.raw ?? ""}`).sort();
+    const afterEndRaws = afterGroup.ends.map((e) => `${e.open.raw}|${e.close?.raw ?? ""}`).sort();
+    if (beforeEndRaws.join("\0") !== afterEndRaws.join("\0")) {
+      return {
+        ok: false,
+        reason: "post-validation-failed",
+        message: "Sibling target endpoints changed unexpectedly; aborted safely."
+      };
+    }
+  }
+  const beforeOtherIds = beforeReport.groups.filter((g) => g.arrowId !== arrowId).map((g) => `${g.arrowId}:${g.start?.raw ?? ""}:${g.ends.map((e) => `${e.open.raw}|${e.close?.raw ?? ""}`).join(",")}`).sort();
+  const afterOtherIds = afterReport.groups.filter((g) => g.arrowId !== arrowId).map((g) => `${g.arrowId}:${g.start?.raw ?? ""}:${g.ends.map((e) => `${e.open.raw}|${e.close?.raw ?? ""}`).join(",")}`).sort();
+  if (beforeOtherIds.join("\0") !== afterOtherIds.join("\0")) {
+    return {
+      ok: false,
+      reason: "post-validation-failed",
+      message: "Unrelated connections changed unexpectedly; aborted safely."
+    };
+  }
+  if (afterReport.diagnostics.length > beforeReport.diagnostics.length) {
+    return {
+      ok: false,
+      reason: "post-validation-failed",
+      message: "Reconnect would introduce a structural diagnostic; aborted safely."
+    };
+  }
+  const beforeExcluded = blockInfo.excludedRanges.map((r) => docText.slice(r.from, r.to));
+  const afterExcluded = afterScan.blockInfo.excludedRanges.map((r) => previewDocText.slice(r.from, r.to));
+  if (beforeExcluded.length !== afterExcluded.length || beforeExcluded.some((chunk, idx) => chunk !== afterExcluded[idx])) {
+    return {
+      ok: false,
+      reason: "post-validation-failed",
+      message: "Reconnect would alter Markdown code/math context; aborted safely."
+    };
+  }
+  return {
+    ok: true,
+    changes: coalesced.changes,
+    relocatedExpectedOffset: exactRelocatedOffset
+  };
+}
+function buildDeleteBranchChanges(docText, ref, precomputedSnapshot) {
+  const snapshot = precomputedSnapshot ?? analyzeDocumentSnapshot(docText);
+  if (!snapshot.inventoryComplete || snapshot.uncertainArrowIds.has(ref.arrowId)) {
+    return {
+      ok: false,
+      reason: "invalid-branch-ref",
+      message: `Connection "${ref.arrowId}" cannot be deleted safely inside an unverified or ambiguous region.`
+    };
+  }
+  const check = validateBranchRefAgainstDoc(docText, ref, {
+    tokens: snapshot.tokens,
+    blockInfo: snapshot.blockInfo,
+    snapshot
+  });
+  if (!check.valid || !check.group) {
+    return {
+      ok: false,
+      reason: check.reason ?? "invalid-branch-ref",
+      message: "Selected connection branch changed; refresh before deleting."
+    };
+  }
+  if (check.group.ends.length <= 1) {
+    const changes = buildDeleteArrowChanges(docText, ref.arrowId, { precomputedSnapshot: snapshot });
+    return {
+      ok: changes.length > 0,
+      scope: "group",
+      changes
+    };
+  }
+  const deletions = [];
+  const endData = arrowSourceToArrowIdentifierData(ref.endOpen.raw.slice(1, -1));
+  if (endData.isBox) {
+    deletions.push({ from: ref.endOpen.from, to: ref.endOpen.to });
+    if (ref.endClose) {
+      deletions.push({ from: ref.endClose.from, to: ref.endClose.to });
+    }
+  } else {
+    deletions.push(getNonBoxRemovalRange(docText, ref.endOpen.from, ref.endOpen.to));
+  }
+  deletions.sort((a, b) => a.from - b.from || a.to - b.to);
+  const merged = [];
+  for (const del of deletions) {
+    const prev = merged[merged.length - 1];
+    if (prev && del.from <= prev.to) {
+      prev.to = Math.max(prev.to, del.to);
+    } else {
+      merged.push({ from: del.from, to: del.to, insert: "" });
+    }
+  }
+  if (merged.length === 0) {
+    return {
+      ok: false,
+      reason: "invalid-branch-ref",
+      message: "No changes required to remove this branch."
+    };
+  }
+  try {
+    const previewDoc = applyTextChanges(docText, merged);
+    const postSnap = analyzeDocumentSnapshot(previewDoc);
+    if (!postSnap.inventoryComplete || postSnap.uncertainArrowIds.has(ref.arrowId)) {
+      return {
+        ok: false,
+        reason: "post-validation-failed",
+        message: "Branch deletion failed post-validation; aborted without changes."
+      };
+    }
+    const postGroup = postSnap.diagnosticsReport.groups.find((g) => g.arrowId === ref.arrowId);
+    if (!postGroup || !postGroup.start || postGroup.ends.length !== check.group.ends.length - 1) {
+      return {
+        ok: false,
+        reason: "post-validation-failed",
+        message: "Branch deletion altered remaining endpoints unexpectedly; aborted safely."
+      };
+    }
+  } catch {
+    return {
+      ok: false,
+      reason: "post-validation-failed",
+      message: "Branch deletion post-validation failed; aborted without changes."
+    };
+  }
+  return {
+    ok: true,
+    scope: "branch",
+    changes: merged
+  };
+}
+function buildGuidedRepairChanges(docText, action, precomputedSnapshot) {
+  const snapshot = precomputedSnapshot ?? analyzeDocumentSnapshot(docText);
+  const tokens = snapshot.tokens;
+  const blockInfo = snapshot.blockInfo;
+  if (!snapshot.inventoryComplete || snapshot.uncertainArrowIds.has(action.arrowId)) {
+    return {
+      ok: false,
+      reason: "stale-diagnostic",
+      message: `Connection "${action.arrowId}" is currently suppressed inside an ambiguous or unverified region.`
+    };
+  }
+  const pairing = snapshot.boxPairing;
+  const report = snapshot.diagnosticsReport;
+  const findExactToken = (snap) => tokens.find((t) => t.from === snap.from && t.to === snap.to && t.raw === snap.raw);
+  switch (action.kind) {
+    case "remove-stray-closing": {
+      const tok = findExactToken(action.token);
+      if (!tok || !pairing.strayClosings.includes(tok) || tok.data.identifier !== action.arrowId) {
+        return {
+          ok: false,
+          reason: "stale-diagnostic",
+          message: "Stray closing tag no longer matches the document."
+        };
+      }
+      const line = getLineNumberAtOffset(docText, tok.from, blockInfo);
+      return {
+        ok: true,
+        changes: [{ from: tok.from, to: tok.to, insert: "" }],
+        scopePreview: `Remove stray tag ${tok.raw} on Line ${line} (prose kept).`,
+        requiresConfirmation: false
+      };
+    }
+    case "remove-orphan-end": {
+      const tok = findExactToken(action.token);
+      const group = report.groups.find((g) => g.arrowId === action.arrowId);
+      if (!tok || !group || group.start !== null || tok.data.identifier !== action.arrowId) {
+        return {
+          ok: false,
+          reason: "stale-diagnostic",
+          message: "Orphan destination tag no longer matches the document."
+        };
+      }
+      const changes = [];
+      if (tok.data.isBox) {
+        changes.push({ from: tok.from, to: tok.to, insert: "" });
+        const close = pairing.pairs.get(tok);
+        if (close)
+          changes.push({ from: close.from, to: close.to, insert: "" });
+      } else {
+        const del = getNonBoxRemovalRange(docText, tok.from, tok.to);
+        changes.push({ from: del.from, to: del.to, insert: "" });
+      }
+      changes.sort((a, b) => a.from - b.from);
+      const line = getLineNumberAtOffset(docText, tok.from, blockInfo);
+      return {
+        ok: true,
+        changes,
+        scopePreview: `Remove 1 orphan destination tag ${tok.raw} on Line ${line} (prose kept).`,
+        requiresConfirmation: false
+      };
+    }
+    case "remove-all-orphans": {
+      const group = report.groups.find((g) => g.arrowId === action.arrowId);
+      if (!group || group.start !== null || group.ends.length === 0) {
+        return {
+          ok: false,
+          reason: "stale-diagnostic",
+          message: "Orphan destination tags no longer exist."
+        };
+      }
+      const changes = buildDeleteArrowChanges(docText, action.arrowId, {
+        precomputedSnapshot: snapshot
+      });
+      const lines = group.ends.map((e) => `L${getLineNumberAtOffset(docText, e.open.from, blockInfo)}`).join(", ");
+      return {
+        ok: changes.length > 0,
+        changes,
+        scopePreview: `Remove all ${group.ends.length} orphan tag(s) for "${action.arrowId}" (${lines}); wrapped prose is preserved.`,
+        requiresConfirmation: true
+      };
+    }
+    case "delete-unpaired-start": {
+      const tok = findExactToken(action.token);
+      const group = report.groups.find((g) => g.arrowId === action.arrowId);
+      if (!tok || !group || group.start !== tok || group.ends.length > 0) {
+        return {
+          ok: false,
+          reason: "stale-diagnostic",
+          message: "Unpaired source tag no longer matches the document."
+        };
+      }
+      const changes = [];
+      if (tok.data.isBox) {
+        changes.push({ from: tok.from, to: tok.to, insert: "" });
+        if (group.startClose) {
+          changes.push({ from: group.startClose.from, to: group.startClose.to, insert: "" });
+        }
+      } else {
+        const del = getNonBoxRemovalRange(docText, tok.from, tok.to);
+        changes.push({ from: del.from, to: del.to, insert: "" });
+      }
+      changes.sort((a, b) => a.from - b.from);
+      const line = getLineNumberAtOffset(docText, tok.from, blockInfo);
+      return {
+        ok: true,
+        changes,
+        scopePreview: `Delete unpaired source tag ${tok.raw} on Line ${line} (wrapped prose preserved).`,
+        requiresConfirmation: true
+      };
+    }
+    case "convert-duplicate-start-to-end": {
+      const tok = findExactToken(action.token);
+      const group = report.groups.find((g) => g.arrowId === action.arrowId);
+      if (!tok || !group || group.duplicateStarts.length < 2 || !group.duplicateStarts.includes(tok)) {
+        return {
+          ok: false,
+          reason: "stale-diagnostic",
+          message: "Duplicate source tag no longer matches the document."
+        };
+      }
+      if (tok.data.isBox && (!pairing.pairs.has(tok) || pairing.ambiguousTokens.has(tok))) {
+        return {
+          ok: false,
+          reason: "ambiguous-unclosed-box",
+          message: "Selected box opening is unclosed or ambiguous; fix box tags before converting."
+        };
+      }
+      const converted = serializeArrowEndTag({
+        identifier: action.arrowId,
+        isBox: Boolean(tok.data.isBox),
+        arrowArrowhead: tok.data.arrowArrowhead && tok.data.arrowArrowhead !== NOARROW ? tok.data.arrowArrowhead : void 0,
+        boxColor: tok.data.boxColor
+      });
+      const line = getLineNumberAtOffset(docText, tok.from, blockInfo);
+      return {
+        ok: true,
+        changes: [{ from: tok.from, to: tok.to, insert: converted }],
+        scopePreview: `Convert start tag ${tok.raw} on Line ${line} into destination ${converted} (paired closing tag & text kept).`,
+        requiresConfirmation: true
+      };
+    }
+    case "split-duplicate-start-to-new-id": {
+      const tok = findExactToken(action.token);
+      const group = report.groups.find((g) => g.arrowId === action.arrowId);
+      if (!tok || !group || group.duplicateStarts.length < 2 || !group.duplicateStarts.includes(tok)) {
+        return {
+          ok: false,
+          reason: "stale-diagnostic",
+          message: "Duplicate source tag no longer matches the document."
+        };
+      }
+      const pairedClose = tok.data.isBox ? pairing.pairs.get(tok) ?? null : null;
+      if (tok.data.isBox && (!pairedClose || pairing.ambiguousTokens.has(tok))) {
+        return {
+          ok: false,
+          reason: "ambiguous-unclosed-box",
+          message: "Cannot safely split because the box opening is unclosed or ambiguous in this block."
+        };
+      }
+      const allocatedNewId = allocateNextArrowIdFromSnapshot(snapshot);
+      if (!allocatedNewId) {
+        return {
+          ok: false,
+          reason: "analysis-incomplete",
+          message: "Cannot split into a new ID because document ID inventory is incomplete."
+        };
+      }
+      const newStartRaw = `{${allocatedNewId}${tok.raw.slice(1 + action.arrowId.length)}`;
+      const changes = [{ from: tok.from, to: tok.to, insert: newStartRaw }];
+      if (pairedClose) {
+        changes.push({
+          from: pairedClose.from,
+          to: pairedClose.to,
+          insert: serializeArrowBoxClosingTag(allocatedNewId)
+        });
+      }
+      changes.sort((a, b) => a.from - b.from);
+      const line = getLineNumberAtOffset(docText, tok.from, blockInfo);
+      return {
+        ok: true,
+        changes,
+        allocatedNewId,
+        scopePreview: `Split ONLY ${tok.raw} on Line ${line} into new ID "${allocatedNewId}" (existing destinations on "${action.arrowId}" remain untouched).`,
+        requiresConfirmation: true
+      };
+    }
+    case "remove-unclosed-box-open": {
+      const tok = findExactToken(action.token);
+      if (!tok || !pairing.unclosedOpens.includes(tok) || tok.data.identifier !== action.arrowId) {
+        return {
+          ok: false,
+          reason: "stale-diagnostic",
+          message: "Unclosed box tag no longer matches the document."
+        };
+      }
+      if (pairing.ambiguousTokens.has(tok)) {
+        return {
+          ok: false,
+          reason: "ambiguous-unclosed-box",
+          message: "Aborted safely: ambiguous interleaved same-ID box tags in this block."
+        };
+      }
+      const line = getLineNumberAtOffset(docText, tok.from, blockInfo);
+      return {
+        ok: true,
+        changes: [{ from: tok.from, to: tok.to, insert: "" }],
+        scopePreview: `Remove broken opening tag ${tok.raw} on Line ${line} (all prose preserved).`,
+        requiresConfirmation: true
+      };
+    }
+    case "attach-missing-target": {
+      const group = report.groups.find((g) => g.arrowId === action.arrowId);
+      if (!group || !group.start) {
+        return {
+          ok: false,
+          reason: "stale-diagnostic",
+          message: `Source "${action.arrowId}" could not be resolved.`
+        };
+      }
+      const isBox = Boolean(group.start.data.isBox);
+      const check = validateReconnectRange(docText, action.targetFrom, action.targetTo, [], [], isBox, {
+        excludedRanges: blockInfo.excludedRanges,
+        extraExcluded: action.extraExcluded,
+        tokens,
+        snapshot
+      });
+      if (!check.ok || check.from === void 0 || check.to === void 0) {
+        return {
+          ok: false,
+          reason: check.reason,
+          message: check.message
+        };
+      }
+      const endTag = serializeArrowEndTag({ identifier: action.arrowId, isBox });
+      const changes = isBox ? [
+        { from: check.from, to: check.from, insert: endTag },
+        {
+          from: check.to,
+          to: check.to,
+          insert: serializeArrowBoxClosingTag(action.arrowId)
+        }
+      ] : [
+        {
+          from: check.to,
+          to: check.to,
+          insert: `${check.to > 0 && !isWhitespace(docText[check.to - 1]) ? " " : ""}${endTag}`
+        }
+      ];
+      return {
+        ok: true,
+        changes,
+        scopePreview: `Attach missing destination ${endTag} to "${action.arrowId}" without altering source.`,
+        requiresConfirmation: false
+      };
+    }
+    case "attach-missing-source": {
+      const group = report.groups.find((g) => g.arrowId === action.arrowId);
+      if (!group || group.start !== null || group.ends.length === 0) {
+        return {
+          ok: false,
+          reason: "stale-diagnostic",
+          message: `Orphan group "${action.arrowId}" could not be resolved.`
+        };
+      }
+      const isBox = Boolean(action.style.arrowType && action.style.arrowType.toLowerCase().includes(BOX));
+      const check = validateReconnectRange(docText, action.targetFrom, action.targetTo, [], [], isBox, {
+        excludedRanges: blockInfo.excludedRanges,
+        extraExcluded: action.extraExcluded,
+        tokens,
+        snapshot
+      });
+      if (!check.ok || check.from === void 0 || check.to === void 0) {
+        return {
+          ok: false,
+          reason: check.reason,
+          message: check.message
+        };
+      }
+      const startTag = serializeArrowStartTag({
+        identifier: action.arrowId,
+        color: action.style.color,
+        boxColor: isBox ? action.style.boxColor : void 0,
+        type: action.style.arrowType,
+        isBox,
+        lineStyle: action.style.lineStyle,
+        arrowArrowhead: action.style.arrowhead === "double" ? ARROW : void 0,
+        labelOrientation: action.style.labelOrientation
+      }, action.style.defaultLabelOrientation);
+      const changes = isBox ? [
+        { from: check.from, to: check.from, insert: startTag },
+        {
+          from: check.to,
+          to: check.to,
+          insert: serializeArrowBoxClosingTag(action.arrowId)
+        }
+      ] : [
+        {
+          from: check.to,
+          to: check.to,
+          insert: `${check.to > 0 && !isWhitespace(docText[check.to - 1]) ? " " : ""}${startTag}`
+        }
+      ];
+      const targetCount = group.ends.length;
+      return {
+        ok: true,
+        changes,
+        scopePreview: targetCount > 1 ? `Attach shared source ${startTag} for all ${targetCount} destinations of "${action.arrowId}".` : `Attach source ${startTag} for "${action.arrowId}".`,
+        requiresConfirmation: targetCount > 1
+      };
+    }
+    case "reselect-unclosed-box": {
+      const tok = findExactToken(action.token);
+      if (!tok || !pairing.unclosedOpens.includes(tok) || tok.data.identifier !== action.arrowId) {
+        return {
+          ok: false,
+          reason: "stale-diagnostic",
+          message: "Unclosed box tag no longer matches the document."
+        };
+      }
+      if (pairing.ambiguousTokens.has(tok)) {
+        return {
+          ok: false,
+          reason: "ambiguous-unclosed-box",
+          message: "Aborted safely: ambiguous interleaved same-ID box tags in this block."
+        };
+      }
+      const relocatedSnap = toTokenAnchorSnapshot(tok);
+      const check = validateReconnectRange(docText, action.targetFrom, action.targetTo, [relocatedSnap], [], true, {
+        excludedRanges: blockInfo.excludedRanges,
+        extraExcluded: action.extraExcluded,
+        tokens,
+        snapshot
+      });
+      if (!check.ok || check.from === void 0 || check.to === void 0) {
+        return {
+          ok: false,
+          reason: check.reason,
+          message: check.message
+        };
+      }
+      try {
+        const coalesced = coalesceRelocationChanges(docText, [{ from: tok.from, to: tok.to }], [
+          {
+            pos: check.from,
+            side: "after-del",
+            text: tok.raw,
+            isRelocatedOpen: true
+          },
+          {
+            pos: check.to,
+            side: "before-del",
+            text: serializeArrowBoxClosingTag(action.arrowId)
+          }
+        ]);
+        if (coalesced.changes.length === 0) {
+          return {
+            ok: false,
+            reason: "unchanged-destination",
+            message: "No changes required for this box."
+          };
+        }
+        const previewText = applyTextChanges(docText, coalesced.changes);
+        const afterScan = analyzeDocumentArrowTokens(previewText);
+        const afterPairing = afterScan.snapshot.boxPairing;
+        const expectedOpen = afterScan.tokens.find((t) => t.from === coalesced.relocatedExpectedOffset && t.raw === tok.raw);
+        if (!expectedOpen || !afterPairing.pairs.has(expectedOpen)) {
+          return {
+            ok: false,
+            reason: "post-validation-failed",
+            message: "Re-wrapped box failed post-validation; aborted safely."
+          };
+        }
+        const beforeOtherUnclosed = pairing.unclosedOpens.filter((u) => u.data.identifier !== action.arrowId).length;
+        const afterOtherUnclosed = afterPairing.unclosedOpens.filter((u) => u.data.identifier !== action.arrowId).length;
+        if (afterOtherUnclosed > beforeOtherUnclosed) {
+          return {
+            ok: false,
+            reason: "post-validation-failed",
+            message: "Re-wrapping introduced an error on another box; aborted safely."
+          };
+        }
+        return {
+          ok: true,
+          changes: coalesced.changes,
+          scopePreview: `Re-wrap selected text with ${tok.raw}...{/${action.arrowId}}.`,
+          requiresConfirmation: false
+        };
+      } catch {
+        return {
+          ok: false,
+          reason: "post-validation-failed",
+          message: "Failed to coalesce box repair changes safely."
+        };
+      }
+    }
+  }
 }
 
 // src/arrowsViewPlugin.ts
 var refreshAllArrows = import_state2.StateEffect.define();
+var GLOBAL_SCAN_CACHE_KEY = "__maLivePreviewScanCache";
+var livePreviewScanCache = globalThis[GLOBAL_SCAN_CACHE_KEY] ?? (globalThis[GLOBAL_SCAN_CACHE_KEY] = /* @__PURE__ */ new WeakMap());
+function getCachedLivePreviewScan(state) {
+  return livePreviewScanCache.get(state.doc) ?? null;
+}
+function getOrComputeLivePreviewScan(state) {
+  let cached = livePreviewScanCache.get(state.doc);
+  if (!cached) {
+    const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const snapshot = analyzeDocumentSnapshot(state.doc.toString());
+    const endedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+    cached = {
+      tokens: snapshot.tokens,
+      blockInfo: snapshot.blockInfo,
+      snapshot,
+      scanMs: Math.max(0, endedAt - startedAt)
+    };
+    livePreviewScanCache.set(state.doc, cached);
+  }
+  return cached;
+}
 function scanLivePreviewArrowPosData(state) {
-  const tokens = scanDocumentArrowTokens(state.doc.toString());
+  const cached = getOrComputeLivePreviewScan(state);
   const arrowIdentifierPosData = [];
-  for (const token of tokens) {
+  for (const token of cached.tokens) {
     if (rangeWithinExcludedContext(token.from, token.to, state)) {
       continue;
     }
@@ -3301,9 +8458,50 @@ function scanLivePreviewArrowPosData(state) {
   }
   return arrowIdentifierPosData;
 }
-function pairBoxDecorationsInDocumentOrder(collection) {
+function pairBoxDecorationsInDocumentOrder(collection, docText, blockInfo) {
   if (collection.boxClosings.length === 0)
     return [];
+  if (docText !== void 0) {
+    const posByDocToken = /* @__PURE__ */ new Map();
+    const tokens = [];
+    const makeDocToken = (posData, isStart) => {
+      const tok = {
+        from: posData.from,
+        to: posData.to,
+        raw: docText.slice(posData.from, posData.to),
+        data: posData.arrowData
+      };
+      posByDocToken.set(tok, { posData, isStart });
+      tokens.push(tok);
+    };
+    if (collection.start && collection.start.arrowData.isBox) {
+      makeDocToken(collection.start, true);
+    }
+    for (const end of collection.ends) {
+      if (end.arrowData.isBox) {
+        makeDocToken(end, false);
+      }
+    }
+    for (const close of collection.boxClosings) {
+      makeDocToken(close, false);
+    }
+    tokens.sort((a, b) => a.from - b.from);
+    const pairing = pairBoxTokensWithinBlocks(tokens, docText, blockInfo);
+    const pairs2 = [];
+    for (const [openTok, closeTok] of pairing.pairs.entries()) {
+      const openEntry = posByDocToken.get(openTok);
+      const closeEntry = posByDocToken.get(closeTok);
+      if (!openEntry || !closeEntry)
+        continue;
+      pairs2.push({
+        open: openEntry.posData,
+        close: closeEntry.posData,
+        isStart: openEntry.isStart
+      });
+    }
+    pairs2.sort((a, b) => a.open.from - b.open.from);
+    return pairs2;
+  }
   const events = [];
   if (collection.start && collection.start.arrowData.isBox) {
     events.push({ kind: "open", token: collection.start, isStart: true });
@@ -3470,6 +8668,16 @@ var ArrowsViewPlugin = class {
   }
   arrowIdentifierCollectionsToDecos(arrowIdentifierCollections, view) {
     const decos = [];
+    const docText = view.state.doc.toString();
+    const cachedScan = getCachedLivePreviewScan(view.state);
+    const blockInfo = cachedScan?.blockInfo;
+    let snapshotGroupById = null;
+    if (cachedScan?.snapshot?.diagnosticsReport) {
+      snapshotGroupById = /* @__PURE__ */ new Map();
+      for (const g of cachedScan.snapshot.diagnosticsReport.groups) {
+        snapshotGroupById.set(g.arrowId, g);
+      }
+    }
     for (const arrowIdentifierCollection of arrowIdentifierCollections) {
       const isResolved = arrowIdentifierCollectionIsResolved(arrowIdentifierCollection);
       const allArrowIdentifiers = [
@@ -3490,7 +8698,44 @@ var ArrowsViewPlugin = class {
         if (startBoxColor)
           boxColor = startBoxColor;
         if (arrowIdentifierCollection.boxClosings.length > 0) {
-          const pairedBoxes = pairBoxDecorationsInDocumentOrder(arrowIdentifierCollection);
+          const snapGroup = snapshotGroupById?.get(arrowIdentifierCollection.identifier);
+          let pairedBoxes;
+          if (snapGroup) {
+            const posByFrom = /* @__PURE__ */ new Map();
+            if (arrowIdentifierCollection.start) {
+              posByFrom.set(arrowIdentifierCollection.start.from, arrowIdentifierCollection.start);
+            }
+            for (const end of arrowIdentifierCollection.ends) {
+              posByFrom.set(end.from, end);
+            }
+            for (const close of arrowIdentifierCollection.boxClosings) {
+              posByFrom.set(close.from, close);
+            }
+            pairedBoxes = [];
+            if (snapGroup.start && snapGroup.startClose) {
+              const openPos = posByFrom.get(snapGroup.start.from);
+              const closePos = posByFrom.get(snapGroup.startClose.from);
+              if (openPos && closePos && openPos.arrowData.isBox) {
+                pairedBoxes.push({ open: openPos, close: closePos, isStart: true });
+              }
+            }
+            for (const branch of snapGroup.ends) {
+              if (!branch.close)
+                continue;
+              const openPos = posByFrom.get(branch.open.from);
+              const closePos = posByFrom.get(branch.close.from);
+              if (openPos && closePos && openPos.arrowData.isBox) {
+                pairedBoxes.push({ open: openPos, close: closePos, isStart: false });
+              }
+            }
+            if (pairedBoxes.length > 1) {
+              pairedBoxes.sort((a, b) => a.open.from - b.open.from);
+            }
+          } else if (snapshotGroupById !== null) {
+            pairedBoxes = [];
+          } else {
+            pairedBoxes = pairBoxDecorationsInDocumentOrder(arrowIdentifierCollection, docText, blockInfo);
+          }
           for (const pair of pairedBoxes) {
             const effectiveBoxColor = pair.isStart ? boxColor ? colorToEffectiveColor(boxColor, getArrowConfigFromView(view)) : colorToEffectiveColor(color, getArrowConfigFromView(view)) : pair.open.arrowData.boxColor ? colorToEffectiveColor(pair.open.arrowData.boxColor, getArrowConfigFromView(view)) : boxColor ? colorToEffectiveColor(boxColor, getArrowConfigFromView(view)) : color ? colorToEffectiveColor(color, getArrowConfigFromView(view)) : "var(--text-normal)";
             const boxDeco = import_view2.Decoration.mark({
@@ -3534,12 +8779,15 @@ var ArrowsViewPlugin = class {
           continue;
         }
         let deco;
+        const role = arrowIdentifier === arrowIdentifierCollection.start ? "start" : "end";
+        const endBranchOrdinal = role === "end" ? arrowIdentifierCollection.ends.indexOf(arrowIdentifier) : -1;
+        const branchAttr = role === "start" ? "start" : String(Math.max(0, endBranchOrdinal));
         if (isResolved && !shouldUnravel) {
           const nextArrowIdentifier = allArrowIdentifiers[(index + 1) % allArrowIdentifiers.length];
           const scrollTo = nextArrowIdentifier?.from;
           if (arrowIdentifier.arrowData.isBox) {
             deco = import_view2.Decoration.replace({
-              widget: new InvisibleCircle(arrowIdentifier.arrowData, arrowIdentifier.from),
+              widget: new InvisibleCircle(arrowIdentifier.arrowData, arrowIdentifier.from, role, branchAttr),
               inclusive: false,
               block: false,
               arrowIdentifierPosData: arrowIdentifier,
@@ -3547,11 +8795,13 @@ var ArrowsViewPlugin = class {
             }).range(arrowIdentifier.from, arrowIdentifier.to);
           } else {
             deco = import_view2.Decoration.replace({
-              widget: new PrettifiedCircle(color, arrowIdentifier.arrowData, arrowIdentifier.from),
+              widget: new PrettifiedCircle(color, arrowIdentifier.arrowData, arrowIdentifier.from, role, branchAttr),
               inclusive: false,
               block: false,
               arrowIdentifierPosData: arrowIdentifier,
-              scrollTo
+              scrollTo,
+              arrowRole: role,
+              branchOrdinal: role === "end" ? Math.max(0, endBranchOrdinal) : null
             }).range(arrowIdentifier.from, arrowIdentifier.to);
           }
         } else {
@@ -3560,7 +8810,9 @@ var ArrowsViewPlugin = class {
             class: ARROW_IDENTIFIER_CLASS,
             attributes: {
               "data-arrow-pos": String(arrowIdentifier.from),
-              "data-arrow-id": arrowIdentifier.arrowData.identifier
+              "data-arrow-id": arrowIdentifier.arrowData.identifier,
+              "data-arrow-role": role,
+              "data-arrow-branch": branchAttr
             },
             arrowIdentifierPosData: arrowIdentifier
           }).range(arrowIdentifier.from, arrowIdentifier.to);
@@ -3591,23 +8843,52 @@ var arrowsViewPlugin = import_view2.ViewPlugin.fromClass(ArrowsViewPlugin, {
       const deco = rangeCursor.value;
       if (deco == null)
         return;
-      const scrollTo = deco.spec.scrollTo;
-      view.dispatch({
-        effects: import_view2.EditorView.scrollIntoView(scrollTo, { y: "center" })
-      });
-      event.preventDefault();
+      if (event.altKey) {
+        const scrollTo = deco.spec.scrollTo;
+        if (typeof scrollTo === "number") {
+          view.dispatch({
+            effects: import_view2.EditorView.scrollIntoView(scrollTo, { y: "center" })
+          });
+        }
+        event.preventDefault();
+        return;
+      }
+      if (!view.dom.closest(".more-arrows-connection-mode")) {
+        return;
+      }
+      const arrowId = target.getAttribute("data-arrow-id");
+      const roleAttr = target.getAttribute("data-arrow-role");
+      const branchAttr = target.getAttribute("data-arrow-branch");
+      const parsedBranch = roleAttr === "end" && branchAttr !== null && branchAttr !== "start" ? Number(branchAttr) : null;
+      if (arrowId) {
+        view.dom.dispatchEvent(new CustomEvent("more-arrows-dot-select", {
+          bubbles: true,
+          detail: {
+            arrowId,
+            role: roleAttr === "start" ? "start" : "end",
+            branchOrdinal: Number.isFinite(parsedBranch) ? parsedBranch : null,
+            clientX: event.clientX,
+            clientY: event.clientY,
+            pos
+          }
+        }));
+        event.preventDefault();
+        event.stopPropagation();
+      }
     }
   }
 });
 var PrettifiedCircle = class extends import_view2.WidgetType {
-  constructor(color, arrowIdentifierData, pos) {
+  constructor(color, arrowIdentifierData, pos, role = "end", branchAttr = "0") {
     super();
     this.color = color;
     this.arrowIdentifierData = arrowIdentifierData;
     this.pos = pos;
+    this.role = role;
+    this.branchAttr = branchAttr;
   }
   eq(other) {
-    return other.color === this.color && other.pos === this.pos && other.arrowIdentifierData.identifier === this.arrowIdentifierData.identifier;
+    return other.color === this.color && other.pos === this.pos && other.role === this.role && other.branchAttr === this.branchAttr && other.arrowIdentifierData.identifier === this.arrowIdentifierData.identifier;
   }
   toDOM() {
     const span = document.createElement("span");
@@ -3615,6 +8896,8 @@ var PrettifiedCircle = class extends import_view2.WidgetType {
     span.className = ARROW_IDENTIFIER_PRETTIFIED_CIRCLE_CLASS;
     span.setAttribute("data-arrow-pos", String(this.pos));
     span.setAttribute("data-arrow-id", this.arrowIdentifierData.identifier);
+    span.setAttribute("data-arrow-role", this.role);
+    span.setAttribute("data-arrow-branch", this.branchAttr);
     span.textContent = "\u25CF";
     return span;
   }
@@ -3639,19 +8922,23 @@ var EmptyWidget = class extends import_view2.WidgetType {
   }
 };
 var InvisibleCircle = class extends import_view2.WidgetType {
-  constructor(arrowIdentifierData, pos) {
+  constructor(arrowIdentifierData, pos, role = "end", branchAttr = "0") {
     super();
     this.arrowIdentifierData = arrowIdentifierData;
     this.pos = pos;
+    this.role = role;
+    this.branchAttr = branchAttr;
   }
   eq(other) {
-    return other.pos === this.pos && other.arrowIdentifierData.identifier === this.arrowIdentifierData.identifier;
+    return other.pos === this.pos && other.role === this.role && other.branchAttr === this.branchAttr && other.arrowIdentifierData.identifier === this.arrowIdentifierData.identifier;
   }
   toDOM() {
     const span = document.createElement("span");
     span.className = ARROW_IDENTIFIER_PRETTIFIED_CIRCLE_CLASS;
     span.setAttribute("data-arrow-pos", String(this.pos));
     span.setAttribute("data-arrow-id", this.arrowIdentifierData.identifier);
+    span.setAttribute("data-arrow-role", this.role);
+    span.setAttribute("data-arrow-branch", this.branchAttr);
     span.style.opacity = "0";
     span.style.width = "0";
     span.style.height = "0";
@@ -3698,6 +8985,7 @@ var ReadingViewDocumentState = class {
     this.docMetaDirty = true;
     this.docMetaResolved = false;
     this.lastDocText = null;
+    this.lastAnalysisIncomplete = false;
     this.awaitingFreshDom = false;
   }
   syncDocument(nextDocumentId, hasFreshDom = false) {
@@ -3728,14 +9016,16 @@ var ReadingViewDocumentState = class {
   isAsyncCallbackValid(expectedGeneration, expectedDocumentId) {
     return expectedGeneration === this.generation && expectedDocumentId === this.documentId;
   }
-  updateDocMeta(docText) {
+  updateDocMeta(docText, snapshot) {
     if (typeof docText !== "string")
       return;
     if (!this.docMetaDirty && this.docMetaResolved && docText === this.lastDocText) {
       return;
     }
-    this.docArrowMeta = parseDocArrowMeta(docText);
+    const resolvedSnap = snapshot ?? analyzeDocumentSnapshot(docText);
+    this.docArrowMeta = parseDocArrowMeta(docText, resolvedSnap);
     this.lastDocText = docText;
+    this.lastAnalysisIncomplete = resolvedSnap.analysisIncomplete;
     this.docMetaDirty = false;
     this.docMetaResolved = true;
     for (const cachedId of Array.from(this.anchorCache.keys())) {
@@ -3769,46 +9059,16 @@ var ReadingViewDocumentState = class {
     return validIds;
   }
 };
-function parseDocArrowMeta(docText) {
-  const tokens = scanDocumentArrowTokens(docText);
-  const temp = /* @__PURE__ */ new Map();
-  for (const token of tokens) {
-    const { data, from } = token;
-    if (!data.identifier || data.isBoxClosing)
-      continue;
-    let entry = temp.get(data.identifier);
-    if (!entry) {
-      entry = { ends: [] };
-      temp.set(data.identifier, entry);
-    }
-    if (data.isStart) {
-      if (entry.start && data.isBox) {
-        if (entry.firstEndIdx === void 0)
-          entry.firstEndIdx = from;
-        entry.ends.push(data);
-      } else if (!entry.start) {
-        entry.start = data;
-        entry.startIdx = from;
-      } else {
-        if (entry.firstEndIdx === void 0)
-          entry.firstEndIdx = from;
-        entry.ends.push(data);
-      }
-    } else {
-      if (entry.firstEndIdx === void 0)
-        entry.firstEndIdx = from;
-      entry.ends.push(data);
-    }
-  }
+function parseDocArrowMeta(docText, snapshot) {
+  const groups = (snapshot ?? analyzeDocumentSnapshot(docText)).diagnosticsReport.groups;
   const result = /* @__PURE__ */ new Map();
-  for (const [id, entry] of temp.entries()) {
-    if (!entry.start || entry.ends.length === 0)
+  for (const group of groups) {
+    if (!group.start || group.ends.length === 0)
       continue;
-    const startBeforeEnd = entry.startIdx !== void 0 && entry.firstEndIdx !== void 0 ? entry.startIdx <= entry.firstEndIdx : true;
-    result.set(id, {
-      start: entry.start,
-      ends: entry.ends,
-      startBeforeEnd
+    result.set(group.arrowId, {
+      start: group.start.data,
+      ends: group.ends.map((entry) => entry.open.data),
+      startBeforeEnd: group.start.from <= group.ends[0].open.from
     });
   }
   return result;
@@ -4085,7 +9345,7 @@ var ReadingViewInstance = class {
       this.lastPreviewWidth = previewWidth;
       this.lastHostWidth = hostWidth;
       if (liveContext) {
-        this.docState.updateDocMeta(liveContext.docText);
+        this.docState.updateDocMeta(liveContext.docText, liveContext.snapshot);
       }
       if (this.docState.awaitingFreshDom || this.docState.docMetaResolved && this.docState.docArrowMeta.size === 0) {
         this.docState.anchorCache.clear();
@@ -4233,7 +9493,11 @@ var ReadingViewInstance = class {
             ...domCol.ends
           ];
           cycleItems.forEach((item, index) => {
+            const isStartItem = domCol.start === item;
+            const endBranchIdx = isStartItem ? -1 : domCol.ends.indexOf(item);
             item.el.setAttribute("data-arrow-id", id);
+            item.el.setAttribute("data-arrow-role", isStartItem ? "start" : "end");
+            item.el.setAttribute("data-arrow-branch", isStartItem ? "start" : String(Math.max(0, endBranchIdx)));
             if (item.isBoxElement) {
               const itemBoxColor = item.arrowData.boxColor ? colorToEffectiveColor(item.arrowData.boxColor, settings) : startBoxColor;
               item.el.classList.add(ARROW_BOX_CLASS);
@@ -4246,10 +9510,32 @@ var ReadingViewInstance = class {
               if (item.el.textContent !== "\u25CF") {
                 item.el.textContent = "\u25CF";
               }
-              const isStartItem = domCol.start === item;
               const nextDomItem = cycleItems.length > 1 ? cycleItems[(index + 1) % cycleItems.length] : null;
               const fallbackRect = isStartItem ? cached?.ends[0]?.rect : cached?.startRect;
               item.el.onclick = (ev) => {
+                if (!ev.altKey) {
+                  if (!item.el.closest(".more-arrows-connection-mode")) {
+                    return;
+                  }
+                  ev.preventDefault();
+                  ev.stopPropagation();
+                  const selectEv = new CustomEvent("more-arrows-dot-select", {
+                    bubbles: true,
+                    cancelable: true,
+                    detail: {
+                      arrowId: id,
+                      role: isStartItem ? "start" : "end",
+                      branchOrdinal: !isStartItem && endBranchIdx >= 0 ? endBranchIdx : null,
+                      clientX: ev.clientX,
+                      clientY: ev.clientY,
+                      hostType: "reading-view"
+                    }
+                  });
+                  item.el.dispatchEvent(selectEv);
+                  if (selectEv.defaultPrevented) {
+                    return;
+                  }
+                }
                 ev.preventDefault();
                 if (nextDomItem && nextDomItem !== item) {
                   nextDomItem.el.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -4472,6 +9758,7 @@ var ReadingViewInstance = class {
             pendingMargins.push({
               key: `rv::${id}::${endIndex}`,
               arrowId: id,
+              branchIndex: endIndex,
               groupKey: id,
               startPoint,
               endPoint,
@@ -4503,6 +9790,7 @@ var ReadingViewInstance = class {
           specs.push({
             key: `rv::${id}::${endIndex}`,
             arrowId: id,
+            branchIndex: endIndex,
             pathD: generated.d,
             color: effectiveColor,
             opacity: effectiveStartData.opacity.toString(),
@@ -4531,6 +9819,7 @@ var ReadingViewInstance = class {
           specs.push({
             key: item.key,
             arrowId: item.arrowId,
+            branchIndex: item.branchIndex,
             pathD: generated.d,
             color: item.color,
             opacity: item.opacity,
@@ -4559,6 +9848,9 @@ var ReadingViewInstance = class {
       this.mutationObserver?.takeRecords();
       this.isRendering = false;
     }
+  }
+  setExternalSelection(arrowId) {
+    this.renderer.setExternalSelection(arrowId);
   }
   applyUnresolvedState(collection) {
     const items = [
@@ -4879,6 +10171,12 @@ var ReadingViewArrowsManager = class {
       }
     });
   }
+  setExternalSelection(arrowId) {
+    this.pruneDisconnected();
+    this.instances.forEach((instance) => {
+      instance.setExternalSelection(arrowId);
+    });
+  }
   getDebugSnapshots() {
     this.pruneDisconnected();
     return Array.from(this.instances.values()).map((instance) => instance.getDebugSnapshot());
@@ -5107,6 +10405,10 @@ var ReadingViewArrowsManager = class {
 
 // src/quickInsertModal.ts
 var import_obsidian4 = require("obsidian");
+var import_state3 = require("@codemirror/state");
+var import_commands = require("@codemirror/commands");
+var import_view3 = require("@codemirror/view");
+var MORE_ARROWS_TX_ANNOTATION = import_state3.Annotation.define();
 var COLOR_PRESETS = [
   { label: "Blue", value: "#1e90ff", swatch: "#1e90ff" },
   { label: "Red", value: "#ef4444", swatch: "#ef4444" },
@@ -5117,16 +10419,16 @@ var COLOR_PRESETS = [
   { label: "Cyan", value: "#06b6d4", swatch: "#06b6d4" },
   { label: "Theme", value: "var(--text-normal)", swatch: "var(--text-normal)" }
 ];
-function scanNoteArrowIds(docText) {
-  const tokens = scanDocumentArrowTokens(docText);
-  const allIds = /* @__PURE__ */ new Set();
+function scanNoteArrowIds(docText, precomputedSnapshot) {
+  const snapshot = precomputedSnapshot ?? analyzeDocumentSnapshot(docText);
+  const tokens = snapshot.tokens;
+  const allIds = snapshot.lexicalIdInventory;
   const starts = /* @__PURE__ */ new Map();
   const endedIds = /* @__PURE__ */ new Set();
   for (const token of tokens) {
     const { data } = token;
     if (!data.identifier)
       continue;
-    allIds.add(data.identifier);
     if (data.isBoxClosing)
       continue;
     if (data.isStart) {
@@ -5141,90 +10443,570 @@ function scanNoteArrowIds(docText) {
   }
   const allStartIds = Array.from(starts.keys());
   const pendingStartIds = allStartIds.filter((id) => !endedIds.has(id));
-  let n = 1;
-  while (allIds.has(`a${n}`)) {
-    n++;
-  }
+  const nextAutoId = allocateNextArrowIdFromSnapshot(snapshot);
   return {
     allIds,
     starts,
     pendingStartIds,
     allStartIds,
-    nextAutoId: `a${n}`
+    nextAutoId,
+    inventoryComplete: snapshot.inventoryComplete,
+    analysisIncomplete: snapshot.analysisIncomplete,
+    uncertainArrowIds: snapshot.uncertainArrowIds
   };
 }
-function insertMatchingArrowEnd(editor, plugin) {
-  const scanned = scanNoteArrowIds(editor.getValue());
-  const last = plugin.lastInsertedArrow;
-  let targetId = null;
-  let isBox = false;
-  if (last && scanned.pendingStartIds.includes(last.id)) {
-    targetId = last.id;
-    isBox = last.isBox;
-  } else if (scanned.pendingStartIds.length > 0) {
-    targetId = scanned.pendingStartIds[scanned.pendingStartIds.length - 1];
-    isBox = scanned.starts.get(targetId)?.isBox ?? false;
-  } else if (last && scanned.starts.has(last.id)) {
-    targetId = last.id;
-    isBox = last.isBox;
-  } else if (scanned.allStartIds.length > 0) {
-    targetId = scanned.allStartIds[scanned.allStartIds.length - 1];
-    isBox = scanned.starts.get(targetId)?.isBox ?? false;
+function readSelectionBoundsForRevision(editor, docText) {
+  try {
+    const cm = editor?.cm;
+    const main = cm?.state?.selection?.main;
+    if (main && typeof main.from === "number" && typeof main.to === "number") {
+      return {
+        from: Math.min(main.from, main.to),
+        to: Math.max(main.from, main.to)
+      };
+    }
+  } catch {
   }
-  if (!targetId) {
-    new import_obsidian4.Notice("No arrow start found in this note. Run 'Insert arrow (Quick Insert)' first.");
-    return;
+  try {
+    if (typeof editor?.posToOffset === "function" && typeof editor?.getCursor === "function") {
+      const a = editor.posToOffset(editor.getCursor("from"));
+      const b = editor.posToOffset(editor.getCursor("to"));
+      if (Number.isInteger(a) && Number.isInteger(b)) {
+        return { from: Math.min(a, b), to: Math.max(a, b) };
+      }
+    }
+  } catch {
   }
-  const selection = editor.getSelection();
-  if (isBox) {
-    const openTag = serializeArrowEndTag({ identifier: targetId, isBox: true });
-    const closeTag = serializeArrowBoxClosingTag(targetId);
-    if (selection) {
-      editor.replaceSelection(`${openTag}${selection}${closeTag}`);
-    } else {
-      const cursor = editor.getCursor();
-      editor.replaceSelection(`${openTag}${closeTag}`);
-      editor.setCursor({ line: cursor.line, ch: cursor.ch + openTag.length });
+  return { from: 0, to: Math.min(0, docText.length) };
+}
+function captureAuthoritativeEditorRevision(editor, markdownView) {
+  const cm = editor?.cm ?? null;
+  let docRef = null;
+  let docText = "";
+  try {
+    if (cm?.state && typeof cm.state.doc?.toString === "function") {
+      docRef = cm.state.doc;
+      docText = cm.state.doc.toString();
+    } else if (typeof editor?.getValue === "function") {
+      docText = editor.getValue();
+    }
+  } catch {
+    docRef = null;
+  }
+  const sel = readSelectionBoundsForRevision(editor, docText);
+  const leafId = markdownView?.leaf?.id;
+  const documentId = markdownView ? markdownView.file?.path ?? (leafId ? `untitled:${leafId}` : "active") : null;
+  const getDocumentId = markdownView ? () => {
+    const lId = markdownView.leaf?.id;
+    return markdownView.file?.path ?? (lId ? `untitled:${lId}` : "active");
+  } : void 0;
+  return {
+    cm,
+    docRef,
+    docText,
+    selectionFrom: sel.from,
+    selectionTo: sel.to,
+    documentId,
+    composing: Boolean(cm?.composing),
+    getDocumentId
+  };
+}
+function isCapturedRevisionCurrent(editor, expected, requireSelectionMatch = false) {
+  let liveCm = null;
+  try {
+    liveCm = editor?.cm ?? null;
+  } catch {
+    return { ok: false, reason: "authoritative-identity-changed" };
+  }
+  if (liveCm?.composing) {
+    return { ok: false, reason: "ime-composing" };
+  }
+  if (expected.cm !== null && expected.cm !== void 0 && liveCm !== expected.cm) {
+    return { ok: false, reason: "authoritative-identity-changed" };
+  }
+  if (expected.documentId !== null && expected.documentId !== void 0 && expected.getDocumentId) {
+    try {
+      if (expected.getDocumentId() !== expected.documentId) {
+        return { ok: false, reason: "authoritative-identity-changed" };
+      }
+    } catch {
+      return { ok: false, reason: "authoritative-identity-changed" };
+    }
+  }
+  const cmState = liveCm?.state;
+  if (cmState?.doc) {
+    if (expected.docRef !== null && expected.docRef !== void 0 && cmState.doc !== expected.docRef) {
+      return { ok: false, reason: "stale-revision" };
+    }
+    const liveText = typeof cmState.doc.toString === "function" ? cmState.doc.toString() : null;
+    if (liveText !== expected.docText) {
+      return { ok: false, reason: "stale-revision" };
     }
   } else {
-    const endTag = serializeArrowEndTag({ identifier: targetId, isBox: false });
-    editor.replaceSelection(selection ? `${selection} ${endTag}` : endTag);
+    let liveText = null;
+    try {
+      liveText = typeof editor?.getValue === "function" ? editor.getValue() : null;
+    } catch {
+      liveText = null;
+    }
+    if (liveText !== expected.docText) {
+      return { ok: false, reason: "stale-revision" };
+    }
   }
-  plugin.lastInsertedArrow = { id: targetId, isBox };
-  new import_obsidian4.Notice(`Inserted arrow end: ${targetId}`);
+  if (requireSelectionMatch) {
+    const liveSel = readSelectionBoundsForRevision(editor, expected.docText);
+    if (liveSel.from !== expected.selectionFrom || liveSel.to !== expected.selectionTo) {
+      return { ok: false, reason: "selection-changed" };
+    }
+  }
+  return { ok: true };
 }
-function applyAtomicTextChanges(editor, changes) {
-  if (changes.length === 0)
+function insertMatchingArrowEnd(editor, plugin, capturedRevision) {
+  const rev = capturedRevision ?? captureAuthoritativeEditorRevision(editor);
+  const currentCheck = isCapturedRevisionCurrent(editor, rev, true);
+  if (!currentCheck.ok) {
+    new import_obsidian4.Notice(currentCheck.reason === "ime-composing" ? "Finish IME composition before inserting arrow end." : "Note changed before inserting matching arrow end; cancelled cleanly.");
     return false;
-  const cm = editor.cm;
-  if (cm && typeof cm.dispatch === "function") {
-    cm.dispatch({ changes });
-    return true;
   }
-  return false;
+  const cm = rev.cm;
+  const lpCached = cm?.state ? getCachedLivePreviewScan(cm.state)?.snapshot : void 0;
+  const preSnapshot = lpCached && cm?.state?.doc === rev.docRef ? lpCached : void 0;
+  const built = buildInsertMatchingEndChanges(rev.docText, {
+    selectionFrom: rev.selectionFrom,
+    selectionTo: rev.selectionTo,
+    preferredArrowId: plugin.lastInsertedArrow?.id ?? null,
+    precomputedSnapshot: preSnapshot
+  });
+  if (!built.ok) {
+    new import_obsidian4.Notice(built.message);
+    return false;
+  }
+  const outcome = applyAtomicTextChangesWithOutcome(editor, built.changes, {
+    expectedCm: rev.cm ?? void 0,
+    expectedDocumentId: rev.documentId,
+    getDocumentId: rev.getDocumentId,
+    expectedDocRef: rev.docRef ?? void 0,
+    expectedDocText: rev.docText,
+    requireNotComposing: true,
+    selectionAfterDispatch: built.selectionAfterDispatch
+  });
+  if (outcome.status === "INDETERMINATE") {
+    new import_obsidian4.Notice(`Insert matching end outcome for "${built.arrowId}" could not be verified; please review the note without retrying.`);
+    return false;
+  }
+  if (outcome.status !== "COMMITTED") {
+    new import_obsidian4.Notice(outcome.reason === "stale-revision" || outcome.reason === "authoritative-identity-changed" ? "Note changed before inserting matching arrow end; cancelled cleanly." : `Cannot insert matching arrow end "${built.arrowId}": atomic editor transaction unavailable.`);
+    return false;
+  }
+  plugin.lastInsertedArrow = { id: built.arrowId, isBox: built.isBox };
+  new import_obsidian4.Notice(`Inserted arrow end: ${built.arrowId}`);
+  return true;
 }
-function executeEditArrow(editor, oldId, updatedStart, newId, defaultOrientation) {
-  const changes = buildEditArrowChanges(editor.getValue(), oldId, updatedStart, newId, defaultOrientation);
+function applyAtomicTextChangesWithOutcome(editor, changes, identityCheck) {
+  if (changes.length === 0) {
+    return {
+      status: "NOT_COMMITTED",
+      threw: false,
+      beforeDocLength: null,
+      afterDocLength: null,
+      expectedAfterDocLength: null,
+      authoritativeSource: "none",
+      authoritativeAvailable: false,
+      reason: "empty-changes"
+    };
+  }
+  let cm;
+  try {
+    cm = editor?.cm;
+  } catch {
+    return {
+      status: "NOT_COMMITTED",
+      threw: true,
+      errorCode: "DISPATCH_UNAVAILABLE",
+      beforeDocLength: null,
+      afterDocLength: null,
+      expectedAfterDocLength: null,
+      authoritativeSource: "none",
+      authoritativeAvailable: false,
+      reason: "dispatch-unavailable"
+    };
+  }
+  if (identityCheck?.expectedCm !== void 0 && cm !== identityCheck.expectedCm) {
+    return {
+      status: "NOT_COMMITTED",
+      threw: false,
+      errorCode: "AUTHORITATIVE_IDENTITY_CHANGED",
+      beforeDocLength: null,
+      afterDocLength: null,
+      expectedAfterDocLength: null,
+      authoritativeSource: "none",
+      authoritativeAvailable: false,
+      reason: "authoritative-identity-changed"
+    };
+  }
+  if (!cm || typeof cm.dispatch !== "function") {
+    return {
+      status: "NOT_COMMITTED",
+      threw: false,
+      errorCode: "DISPATCH_UNAVAILABLE",
+      beforeDocLength: null,
+      afterDocLength: null,
+      expectedAfterDocLength: null,
+      authoritativeSource: "none",
+      authoritativeAvailable: false,
+      reason: "dispatch-unavailable"
+    };
+  }
+  if (identityCheck?.requireNotComposing && Boolean(cm?.composing)) {
+    return {
+      status: "NOT_COMMITTED",
+      threw: false,
+      beforeDocLength: null,
+      afterDocLength: null,
+      expectedAfterDocLength: null,
+      authoritativeSource: "cm6",
+      authoritativeAvailable: true,
+      reason: "ime-composing"
+    };
+  }
+  let authoritativeSource = "none";
+  let beforeDoc = null;
+  let beforeDocRef = null;
+  let beforeReadThrew = false;
+  try {
+    const preState = cm.state;
+    if (preState !== void 0 && preState !== null) {
+      authoritativeSource = "cm6";
+      beforeDocRef = preState?.doc ?? null;
+      if (typeof preState?.doc?.toString === "function") {
+        const raw = preState.doc.toString();
+        if (typeof raw === "string") {
+          beforeDoc = raw;
+        }
+      }
+    }
+  } catch {
+    authoritativeSource = "cm6";
+    beforeReadThrew = true;
+  }
+  if (authoritativeSource === "none" && !beforeReadThrew && typeof editor?.getValue === "function") {
+    authoritativeSource = "editor-wrapper";
+    try {
+      const raw = editor.getValue();
+      if (typeof raw === "string") {
+        beforeDoc = raw;
+      }
+    } catch {
+      beforeReadThrew = true;
+    }
+  }
+  if (beforeDoc === null) {
+    return {
+      status: "NOT_COMMITTED",
+      threw: beforeReadThrew,
+      errorCode: "AUTHORITATIVE_STATE_UNAVAILABLE",
+      beforeDocLength: null,
+      afterDocLength: null,
+      expectedAfterDocLength: null,
+      authoritativeSource,
+      authoritativeAvailable: false,
+      reason: "doc-unreadable-before-dispatch"
+    };
+  }
+  const expectedCm = cm;
+  const beforeDom = cm.dom;
+  const expectedDocumentId = identityCheck?.expectedDocumentId;
+  if (expectedDocumentId !== void 0 && expectedDocumentId !== null && identityCheck?.getDocumentId) {
+    try {
+      if (identityCheck.getDocumentId() !== expectedDocumentId) {
+        return {
+          status: "NOT_COMMITTED",
+          threw: false,
+          errorCode: "AUTHORITATIVE_IDENTITY_CHANGED",
+          beforeDocLength: beforeDoc.length,
+          afterDocLength: null,
+          expectedAfterDocLength: null,
+          authoritativeSource,
+          authoritativeAvailable: false,
+          reason: "authoritative-identity-changed"
+        };
+      }
+    } catch {
+      return {
+        status: "NOT_COMMITTED",
+        threw: true,
+        errorCode: "AUTHORITATIVE_IDENTITY_CHANGED",
+        beforeDocLength: beforeDoc.length,
+        afterDocLength: null,
+        expectedAfterDocLength: null,
+        authoritativeSource,
+        authoritativeAvailable: false,
+        reason: "authoritative-identity-changed"
+      };
+    }
+  }
+  if (authoritativeSource === "cm6" && identityCheck?.expectedDocRef !== void 0 && identityCheck.expectedDocRef !== null && beforeDocRef !== identityCheck.expectedDocRef) {
+    return {
+      status: "NOT_COMMITTED",
+      threw: false,
+      beforeDocLength: beforeDoc.length,
+      afterDocLength: beforeDoc.length,
+      expectedAfterDocLength: null,
+      authoritativeSource,
+      authoritativeAvailable: true,
+      reason: "stale-revision"
+    };
+  }
+  if (identityCheck?.expectedDocText !== void 0 && beforeDoc !== identityCheck.expectedDocText) {
+    return {
+      status: "NOT_COMMITTED",
+      threw: false,
+      beforeDocLength: beforeDoc.length,
+      afterDocLength: beforeDoc.length,
+      expectedAfterDocLength: null,
+      authoritativeSource,
+      authoritativeAvailable: true,
+      reason: "stale-revision"
+    };
+  }
+  let expectedAfterDoc;
+  try {
+    expectedAfterDoc = applyTextChanges(beforeDoc, changes);
+  } catch {
+    return {
+      status: "NOT_COMMITTED",
+      threw: true,
+      errorCode: "PRE_DISPATCH_VALIDATION_EXCEPTION",
+      beforeDocLength: beforeDoc.length,
+      afterDocLength: beforeDoc.length,
+      expectedAfterDocLength: null,
+      authoritativeSource,
+      authoritativeAvailable: true,
+      reason: "unmodified-after-throw"
+    };
+  }
+  const annotations = [MORE_ARROWS_TX_ANNOTATION.of("atomic-edit")];
+  if (import_commands.isolateHistory?.of) {
+    annotations.push(import_commands.isolateHistory.of("full"));
+  }
+  let threw = false;
+  try {
+    cm.dispatch({
+      changes,
+      ...identityCheck?.selectionAfterDispatch ? { selection: identityCheck.selectionAfterDispatch } : {},
+      annotations
+    });
+  } catch {
+    threw = true;
+  }
+  try {
+    const postCm = editor?.cm;
+    if (postCm !== expectedCm) {
+      return {
+        status: "INDETERMINATE",
+        threw,
+        errorCode: "AUTHORITATIVE_IDENTITY_CHANGED",
+        beforeDocLength: beforeDoc.length,
+        afterDocLength: null,
+        expectedAfterDocLength: expectedAfterDoc.length,
+        authoritativeSource,
+        authoritativeAvailable: false,
+        reason: "authoritative-identity-changed"
+      };
+    }
+    if (beforeDom !== void 0 && expectedCm.dom !== beforeDom) {
+      return {
+        status: "INDETERMINATE",
+        threw,
+        errorCode: "AUTHORITATIVE_IDENTITY_CHANGED",
+        beforeDocLength: beforeDoc.length,
+        afterDocLength: null,
+        expectedAfterDocLength: expectedAfterDoc.length,
+        authoritativeSource,
+        authoritativeAvailable: false,
+        reason: "authoritative-identity-changed"
+      };
+    }
+    if (expectedDocumentId !== void 0 && expectedDocumentId !== null && identityCheck?.getDocumentId) {
+      if (identityCheck.getDocumentId() !== expectedDocumentId) {
+        return {
+          status: "INDETERMINATE",
+          threw,
+          errorCode: "AUTHORITATIVE_IDENTITY_CHANGED",
+          beforeDocLength: beforeDoc.length,
+          afterDocLength: null,
+          expectedAfterDocLength: expectedAfterDoc.length,
+          authoritativeSource,
+          authoritativeAvailable: false,
+          reason: "authoritative-identity-changed"
+        };
+      }
+    }
+  } catch {
+    return {
+      status: "INDETERMINATE",
+      threw: true,
+      errorCode: "AUTHORITATIVE_IDENTITY_CHANGED",
+      beforeDocLength: beforeDoc.length,
+      afterDocLength: null,
+      expectedAfterDocLength: expectedAfterDoc.length,
+      authoritativeSource,
+      authoritativeAvailable: false,
+      reason: "authoritative-identity-changed"
+    };
+  }
+  let afterDoc = null;
+  let afterReadThrew = false;
+  if (authoritativeSource === "cm6") {
+    try {
+      const postState = expectedCm.state;
+      if (postState && typeof postState?.doc?.toString === "function") {
+        const raw = postState.doc.toString();
+        if (typeof raw === "string") {
+          afterDoc = raw;
+        }
+      }
+    } catch {
+      afterReadThrew = true;
+    }
+  } else if (authoritativeSource === "editor-wrapper") {
+    try {
+      if (expectedCm.state != null) {
+        afterReadThrew = true;
+      } else if (typeof editor?.getValue === "function") {
+        const raw = editor.getValue();
+        if (typeof raw === "string") {
+          afterDoc = raw;
+        }
+      }
+    } catch {
+      afterReadThrew = true;
+    }
+  }
+  if (afterDoc === null) {
+    return {
+      status: "INDETERMINATE",
+      threw: threw || afterReadThrew,
+      errorCode: "AUTHORITATIVE_STATE_UNAVAILABLE",
+      beforeDocLength: beforeDoc.length,
+      afterDocLength: null,
+      expectedAfterDocLength: expectedAfterDoc.length,
+      authoritativeSource,
+      authoritativeAvailable: false,
+      reason: "doc-unreadable-after-dispatch"
+    };
+  }
+  if (afterDoc === expectedAfterDoc) {
+    if (expectedAfterDoc === beforeDoc && threw) {
+      return {
+        status: "NOT_COMMITTED",
+        threw: true,
+        errorCode: "DISPATCH_EXCEPTION",
+        beforeDocLength: beforeDoc.length,
+        afterDocLength: afterDoc.length,
+        expectedAfterDocLength: expectedAfterDoc.length,
+        authoritativeSource,
+        authoritativeAvailable: true,
+        reason: "unmodified-after-throw"
+      };
+    }
+    return {
+      status: "COMMITTED",
+      threw,
+      ...threw ? { errorCode: "DISPATCH_EXCEPTION" } : {},
+      beforeDocLength: beforeDoc.length,
+      afterDocLength: afterDoc.length,
+      expectedAfterDocLength: expectedAfterDoc.length,
+      authoritativeSource,
+      authoritativeAvailable: true,
+      reason: "verified-doc-match"
+    };
+  }
+  if (afterDoc === beforeDoc) {
+    return {
+      status: "NOT_COMMITTED",
+      threw,
+      errorCode: threw ? "DISPATCH_EXCEPTION" : "UNMODIFIED_AFTER_DISPATCH",
+      beforeDocLength: beforeDoc.length,
+      afterDocLength: afterDoc.length,
+      expectedAfterDocLength: expectedAfterDoc.length,
+      authoritativeSource,
+      authoritativeAvailable: true,
+      reason: threw ? "unmodified-after-throw" : "unmodified-after-dispatch"
+    };
+  }
+  return {
+    status: "INDETERMINATE",
+    threw,
+    errorCode: "DOCUMENT_DIVERGED",
+    beforeDocLength: beforeDoc.length,
+    afterDocLength: afterDoc.length,
+    expectedAfterDocLength: expectedAfterDoc.length,
+    authoritativeSource,
+    authoritativeAvailable: true,
+    reason: "doc-diverged"
+  };
+}
+function executeEditArrow(editor, oldId, updatedStart, newId, defaultOrientation, capturedRevision, precomputedSnapshot) {
+  const rev = capturedRevision ?? captureAuthoritativeEditorRevision(editor);
+  const currentCheck = isCapturedRevisionCurrent(editor, rev, false);
+  if (!currentCheck.ok) {
+    return "stale";
+  }
+  const changes = buildEditArrowChanges(rev.docText, oldId, updatedStart, newId, defaultOrientation, precomputedSnapshot ? { precomputedSnapshot } : void 0);
   if (changes.length === 0) {
     return "no-changes";
   }
-  return applyAtomicTextChanges(editor, changes) ? "applied" : "unavailable";
+  const outcome = applyAtomicTextChangesWithOutcome(editor, changes, {
+    expectedCm: rev.cm ?? void 0,
+    expectedDocumentId: rev.documentId,
+    getDocumentId: rev.getDocumentId,
+    expectedDocRef: rev.docRef ?? void 0,
+    expectedDocText: rev.docText,
+    requireNotComposing: true
+  });
+  if (outcome.status === "COMMITTED")
+    return "applied";
+  if (outcome.status === "INDETERMINATE")
+    return "indeterminate";
+  if (outcome.reason === "stale-revision" || outcome.reason === "authoritative-identity-changed" || outcome.reason === "ime-composing") {
+    return "stale";
+  }
+  return "unavailable";
 }
-function executeDeleteArrow(editor, targetId) {
-  const changes = buildDeleteArrowChanges(editor.getValue(), targetId);
-  if (changes.length === 0) {
-    new import_obsidian4.Notice(`No tags found for arrow: ${targetId}`);
+function executeDeleteArrow(editor, targetId, capturedRevision, precomputedSnapshot) {
+  const rev = capturedRevision ?? captureAuthoritativeEditorRevision(editor);
+  const currentCheck = isCapturedRevisionCurrent(editor, rev, false);
+  if (!currentCheck.ok) {
+    new import_obsidian4.Notice(currentCheck.reason === "ime-composing" ? "Finish IME composition before deleting arrow." : `Note changed before deleting arrow "${targetId}"; cancelled without changes.`);
     return false;
   }
-  if (!applyAtomicTextChanges(editor, changes)) {
-    new import_obsidian4.Notice(`Cannot delete arrow "${targetId}": atomic editor transaction unavailable.`);
+  const changes = buildDeleteArrowChanges(rev.docText, targetId, precomputedSnapshot ? { precomputedSnapshot } : void 0);
+  if (changes.length === 0) {
+    new import_obsidian4.Notice(`Cannot delete arrow "${targetId}" safely (no eligible tags or unverified region).`);
+    return false;
+  }
+  const outcome = applyAtomicTextChangesWithOutcome(editor, changes, {
+    expectedCm: rev.cm ?? void 0,
+    expectedDocumentId: rev.documentId,
+    getDocumentId: rev.getDocumentId,
+    expectedDocRef: rev.docRef ?? void 0,
+    expectedDocText: rev.docText,
+    requireNotComposing: true
+  });
+  if (outcome.status === "INDETERMINATE") {
+    new import_obsidian4.Notice(`Delete outcome for arrow "${targetId}" could not be verified; please review the note without retrying.`);
+    return false;
+  }
+  if (outcome.status !== "COMMITTED") {
+    new import_obsidian4.Notice(outcome.reason === "stale-revision" || outcome.reason === "authoritative-identity-changed" ? `Note changed before deleting arrow "${targetId}"; cancelled without changes.` : `Cannot delete arrow "${targetId}": atomic editor transaction unavailable.`);
     return false;
   }
   new import_obsidian4.Notice(`Deleted arrow: ${targetId}`);
   return true;
 }
 var QuickInsertArrowModal = class extends import_obsidian4.Modal {
-  constructor(app, editor, plugin, presetMode = "auto", editTargetId) {
+  constructor(app, editor, plugin, presetMode = "auto", editTargetId, capturedRevision) {
     super(app);
     this.editTargetId = null;
     this.editEndCount = 0;
@@ -5234,13 +11016,16 @@ var QuickInsertArrowModal = class extends import_obsidian4.Modal {
     this.activePresetId = null;
     this.editor = editor;
     this.plugin = plugin;
-    const docText = editor.getValue();
-    this.scanned = scanNoteArrowIds(docText);
+    this.capturedRev = capturedRevision ?? captureAuthoritativeEditorRevision(editor);
+    const cm = this.capturedRev.cm;
+    const cached = cm?.state ? getCachedLivePreviewScan(cm.state)?.snapshot : void 0;
+    this.initialSnapshot = cached && cm?.state?.doc === this.capturedRev.docRef ? cached : analyzeDocumentSnapshot(this.capturedRev.docText);
+    this.scanned = scanNoteArrowIds(this.capturedRev.docText, this.initialSnapshot);
     this.isEditMode = presetMode === "edit" || Boolean(editTargetId);
     this.editTargetId = editTargetId ?? null;
-    const hasSelection = editor.getSelection().length > 0;
+    const hasSelection = this.capturedRev.selectionFrom < this.capturedRev.selectionTo;
     this.role = "start";
-    this.arrowId = this.scanned.nextAutoId;
+    this.arrowId = this.scanned.nextAutoId ?? "";
     this.arrowType = presetMode === "box" || hasSelection ? "straight,box" : "margin";
     this.color = "#1e90ff";
     this.boxColor = "";
@@ -5252,7 +11037,7 @@ var QuickInsertArrowModal = class extends import_obsidian4.Modal {
     this.arrowhead = "default";
     this.endIsBox = presetMode === "box" || hasSelection;
     if (this.isEditMode) {
-      const initial = this.editTargetId ? getArrowEditInitialState(docText, this.editTargetId) : null;
+      const initial = this.editTargetId ? getArrowEditInitialState(this.capturedRev.docText, this.editTargetId, this.initialSnapshot) : null;
       if (initial) {
         this.role = "start";
         this.arrowId = initial.identifier;
@@ -5353,7 +11138,7 @@ var QuickInsertArrowModal = class extends import_obsidian4.Modal {
             this.endIsBox = this.scanned.starts.get(preferred)?.isBox ?? this.endIsBox;
           }
         } else if (this.scanned.starts.has(this.arrowId)) {
-          this.arrowId = this.scanned.nextAutoId;
+          this.arrowId = this.scanned.nextAutoId ?? "";
         }
         this.renderForm();
       }));
@@ -5548,20 +11333,30 @@ var QuickInsertArrowModal = class extends import_obsidian4.Modal {
     return { input, isBox };
   }
   submit() {
+    const revCheck = isCapturedRevisionCurrent(this.editor, this.capturedRev, !this.isEditMode);
+    if (!revCheck.ok) {
+      new import_obsidian4.Notice(revCheck.reason === "ime-composing" ? "Finish IME composition before applying changes." : "Note or selection changed since modal opened; cancelled without changes.");
+      this.close();
+      return;
+    }
     if (this.isEditMode && this.editTargetId) {
       const newId = this.arrowId.trim() || this.editTargetId;
       if (newId !== this.editTargetId && this.scanned.allIds.has(newId)) {
         new import_obsidian4.Notice(`Arrow ID "${newId}" already exists in this note. Please choose a different ID.`);
         return;
       }
-      const { input, isBox } = this.buildStartTagInput(newId);
-      const result = executeEditArrow(this.editor, this.editTargetId, input, newId, this.getDefaultLabelOrientationForType(this.arrowType));
+      const { input, isBox: isBox2 } = this.buildStartTagInput(newId);
+      const result = executeEditArrow(this.editor, this.editTargetId, input, newId, this.getDefaultLabelOrientationForType(this.arrowType), this.capturedRev, this.initialSnapshot);
       if (result === "no-changes") {
         new import_obsidian4.Notice(`No changes made to arrow: ${this.editTargetId}`);
+      } else if (result === "stale") {
+        new import_obsidian4.Notice(`Note changed while editing "${this.editTargetId}"; cancelled without changes.`);
       } else if (result === "unavailable") {
         new import_obsidian4.Notice(`Cannot update arrow "${this.editTargetId}": atomic editor transaction unavailable.`);
+      } else if (result === "indeterminate") {
+        new import_obsidian4.Notice(`Edit outcome for arrow "${this.editTargetId}" could not be verified; please review the note.`);
       } else {
-        this.plugin.lastInsertedArrow = { id: newId, isBox };
+        this.plugin.lastInsertedArrow = { id: newId, isBox: isBox2 };
         if (newId !== this.editTargetId) {
           new import_obsidian4.Notice(`Updated arrow: ${this.editTargetId} \u2192 ${newId}`);
         } else {
@@ -5571,47 +11366,46 @@ var QuickInsertArrowModal = class extends import_obsidian4.Modal {
       this.close();
       return;
     }
-    const id = this.arrowId.trim() || this.scanned.nextAutoId;
-    const selection = this.editor.getSelection();
-    if (this.role === "start") {
-      const { input, isBox } = this.buildStartTagInput(id);
-      const openTag = serializeArrowStartTag(input, this.getDefaultLabelOrientationForType(this.arrowType));
-      if (isBox) {
-        const closeTag = serializeArrowBoxClosingTag(id);
-        if (selection) {
-          this.editor.replaceSelection(`${openTag}${selection}${closeTag}`);
-        } else {
-          const cursor = this.editor.getCursor();
-          this.editor.replaceSelection(`${openTag}${closeTag}`);
-          this.editor.setCursor({ line: cursor.line, ch: cursor.ch + openTag.length });
-        }
-      } else {
-        this.editor.replaceSelection(selection ? `${selection} ${openTag}` : openTag);
-      }
-      this.plugin.lastInsertedArrow = { id, isBox };
-      new import_obsidian4.Notice(`Inserted arrow start: ${id}`);
-    } else {
-      const isBox = this.endIsBox;
-      const endTag = serializeArrowEndTag({
-        identifier: id,
-        isBox,
-        arrowArrowhead: this.arrowhead === "no-arrow" ? "no-arrow" : void 0
-      });
-      if (isBox) {
-        const closeTag = serializeArrowBoxClosingTag(id);
-        if (selection) {
-          this.editor.replaceSelection(`${endTag}${selection}${closeTag}`);
-        } else {
-          const cursor = this.editor.getCursor();
-          this.editor.replaceSelection(`${endTag}${closeTag}`);
-          this.editor.setCursor({ line: cursor.line, ch: cursor.ch + endTag.length });
-        }
-      } else {
-        this.editor.replaceSelection(selection ? `${selection} ${endTag}` : endTag);
-      }
-      this.plugin.lastInsertedArrow = { id, isBox };
-      new import_obsidian4.Notice(`Inserted arrow end: ${id}`);
+    const requestedId = this.arrowId.trim() || (this.scanned.nextAutoId ?? "");
+    const defaultOrient = this.role === "start" ? this.getDefaultLabelOrientationForType(this.arrowType) : void 0;
+    const startBuilt = this.role === "start" ? this.buildStartTagInput(requestedId || "a1") : null;
+    const isBox = this.role === "start" ? Boolean(startBuilt?.isBox) : this.endIsBox;
+    const built = buildQuickInsertArrowChanges(this.capturedRev.docText, {
+      role: this.role,
+      selectionFrom: this.capturedRev.selectionFrom,
+      selectionTo: this.capturedRev.selectionTo,
+      arrowId: this.role === "start" ? this.arrowId.trim() || void 0 : requestedId,
+      isBox,
+      style: startBuilt?.input,
+      endArrowhead: this.role === "end" && this.arrowhead === "no-arrow" ? "no-arrow" : void 0,
+      defaultLabelOrientation: defaultOrient,
+      precomputedSnapshot: this.initialSnapshot
+    });
+    if (!built.ok) {
+      new import_obsidian4.Notice(built.message);
+      return;
     }
+    const outcome = applyAtomicTextChangesWithOutcome(this.editor, built.changes, {
+      expectedCm: this.capturedRev.cm ?? void 0,
+      expectedDocumentId: this.capturedRev.documentId,
+      getDocumentId: this.capturedRev.getDocumentId,
+      expectedDocRef: this.capturedRev.docRef ?? void 0,
+      expectedDocText: this.capturedRev.docText,
+      requireNotComposing: true,
+      selectionAfterDispatch: built.selectionAfterDispatch
+    });
+    if (outcome.status === "INDETERMINATE") {
+      new import_obsidian4.Notice(`Insert outcome for arrow "${built.arrowId}" could not be verified; please review the note without retrying.`);
+      this.close();
+      return;
+    }
+    if (outcome.status !== "COMMITTED") {
+      new import_obsidian4.Notice(outcome.reason === "stale-revision" || outcome.reason === "authoritative-identity-changed" ? "Note changed since modal opened; cancelled without changes." : `Cannot insert arrow "${built.arrowId}": atomic editor transaction unavailable.`);
+      this.close();
+      return;
+    }
+    this.plugin.lastInsertedArrow = { id: built.arrowId, isBox: built.isBox };
+    new import_obsidian4.Notice(this.role === "start" ? `Inserted arrow start: ${built.arrowId}` : `Inserted arrow end: ${built.arrowId}`);
     this.close();
   }
 };
@@ -5622,33 +11416,20 @@ var ArrowPickerModal = class extends import_obsidian4.Modal {
     this.plugin = plugin;
     this.action = action;
     this.onSelect = onSelect;
+    this.capturedRev = captureAuthoritativeEditorRevision(editor);
+    const cm = this.capturedRev.cm;
+    const cached = cm?.state ? getCachedLivePreviewScan(cm.state)?.snapshot : void 0;
+    this.capturedSnapshot = cached && cm?.state?.doc === this.capturedRev.docRef ? cached : analyzeDocumentSnapshot(this.capturedRev.docText);
   }
   collectArrows() {
-    const tokens = scanDocumentArrowTokens(this.editor.getValue());
-    const map = /* @__PURE__ */ new Map();
-    for (const token of tokens) {
-      const id = token.data.identifier;
-      let entry = map.get(id);
-      if (!entry) {
-        entry = { startData: null, endCount: 0 };
-        map.set(id, entry);
-      }
-      if (token.data.isBoxClosing)
-        continue;
-      if (token.data.isStart) {
-        if (entry.startData && token.data.isBox) {
-          entry.endCount += 1;
-        } else if (!entry.startData) {
-          entry.startData = token.data;
-        } else {
-          entry.endCount += 1;
-        }
-      } else {
-        entry.endCount += 1;
-      }
-    }
+    const groups = this.capturedSnapshot.diagnosticsReport.groups;
     const entries = [];
-    for (const [id, info] of map.entries()) {
+    for (const group of groups) {
+      const id = group.arrowId;
+      const info = {
+        startData: group.start?.data ?? null,
+        endCount: group.ends.length
+      };
       const hasStart = Boolean(info.startData);
       if (this.action === "edit" && !hasStart) {
         continue;
@@ -5672,6 +11453,12 @@ var ArrowPickerModal = class extends import_obsidian4.Modal {
     return entries;
   }
   onOpen() {
+    const check = isCapturedRevisionCurrent(this.editor, this.capturedRev, false);
+    if (!check.ok) {
+      new import_obsidian4.Notice("Note changed before arrow picker opened; cancelled cleanly.");
+      this.close();
+      return;
+    }
     const entries = this.collectArrows();
     if (entries.length === 0) {
       new import_obsidian4.Notice(this.action === "edit" ? "No editable arrows found in this note." : "No arrows found in this note.");
@@ -5701,8 +11488,13 @@ var ArrowPickerModal = class extends import_obsidian4.Modal {
           btn.setWarning();
         }
         btn.onClick(() => {
+          const check2 = isCapturedRevisionCurrent(this.editor, this.capturedRev, false);
           this.close();
-          this.onSelect(item.id);
+          if (!check2.ok) {
+            new import_obsidian4.Notice(check2.reason === "ime-composing" ? "Finish IME composition before modifying arrow." : "Note changed since arrow picker opened; cancelled without changes.");
+            return;
+          }
+          this.onSelect(item.id, this.capturedRev);
         });
       });
       rowSetting.nameEl.empty();
@@ -5717,11 +11509,1083 @@ var ArrowPickerModal = class extends import_obsidian4.Modal {
     this.contentEl.empty();
   }
 };
+var ConnectionManagerModal = class extends import_obsidian4.Modal {
+  constructor(app, markdownView, plugin, initialTab = "connections") {
+    super(app);
+    this.filterQuery = "";
+    this.pendingRepair = null;
+    this.cachedManagerSnapshot = null;
+    this.markdownView = markdownView;
+    this.plugin = plugin;
+    this.activeTab = initialTab;
+  }
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.addClass("more-arrows-quick-modal");
+    contentEl.addClass("more-arrows-manager-modal");
+    contentEl.createEl("h3", { text: "MoreArrows \u2014 Connection & Diagnostics Manager" });
+    const tabsRow = contentEl.createDiv({ cls: "more-arrows-manager-tabs" });
+    this.tabConnBtn = tabsRow.createEl("button", {
+      text: "Connections",
+      cls: "more-arrows-manager-tab"
+    });
+    this.tabConnBtn.type = "button";
+    this.tabConnBtn.addEventListener("click", () => this.switchTab("connections"));
+    this.tabDiagBtn = tabsRow.createEl("button", {
+      text: "Diagnostics",
+      cls: "more-arrows-manager-tab"
+    });
+    this.tabDiagBtn.type = "button";
+    this.tabDiagBtn.addEventListener("click", () => this.switchTab("diagnostics"));
+    this.connPanelEl = contentEl.createDiv({ cls: "more-arrows-manager-panel" });
+    const filterSetting = new import_obsidian4.Setting(this.connPanelEl).setName("Filter connections").addText((text) => text.setPlaceholder("ID, label, or type\u2026").setValue(this.filterQuery).onChange((val) => {
+      this.filterQuery = val.trim().toLowerCase();
+      this.renderConnectionsList();
+    }));
+    filterSetting.controlEl.addClass("more-arrows-manager-filter");
+    this.connListEl = this.connPanelEl.createDiv({ cls: "more-arrows-manager-list" });
+    this.diagPanelEl = contentEl.createDiv({ cls: "more-arrows-manager-panel" });
+    this.confirmBannerEl = this.diagPanelEl.createDiv({
+      cls: "more-arrows-repair-confirm is-hidden"
+    });
+    this.diagListEl = this.diagPanelEl.createDiv({ cls: "more-arrows-manager-list" });
+    this.refreshData();
+    this.applyTabVisibility();
+  }
+  onClose() {
+    this.contentEl.empty();
+  }
+  switchTab(tab) {
+    this.activeTab = tab;
+    this.applyTabVisibility();
+  }
+  applyTabVisibility() {
+    const isConn = this.activeTab === "connections";
+    this.connPanelEl.classList.toggle("is-hidden", !isConn);
+    this.diagPanelEl.classList.toggle("is-hidden", isConn);
+    this.tabConnBtn.classList.toggle("is-active", isConn);
+    this.tabDiagBtn.classList.toggle("is-active", !isConn);
+  }
+  getDocSnapshot() {
+    const isSourceMode = this.markdownView.getMode() === "source";
+    const editor = this.markdownView.editor;
+    const capturedRev = captureAuthoritativeEditorRevision(editor, this.markdownView);
+    const docText = editor && isSourceMode ? capturedRev.docText : this.markdownView.getViewData();
+    const cm = editor?.cm;
+    const sel = cm?.state?.selection?.main;
+    const leafId = this.markdownView.leaf?.id ?? "leaf";
+    const documentId = this.markdownView.file?.path ?? `untitled:${leafId}`;
+    return {
+      docText,
+      documentId,
+      isSourceMode,
+      cursorFrom: sel ? sel.from : 0,
+      cursorTo: sel ? sel.to : 0,
+      hasFocus: Boolean(cm?.hasFocus),
+      capturedRev
+    };
+  }
+  assertModalRevisionCurrent(snap, actionLabel) {
+    const check = isCapturedRevisionCurrent(this.markdownView.editor, snap.capturedRev, false);
+    if (!check.ok) {
+      new import_obsidian4.Notice(check.reason === "ime-composing" ? `Finish IME composition before ${actionLabel}.` : `Note changed since manager loaded; ${actionLabel} cancelled cleanly.`);
+      this.close();
+      return false;
+    }
+    return true;
+  }
+  buildIdentityCheckFromRevision(rev) {
+    return {
+      expectedCm: rev.cm ?? void 0,
+      expectedDocumentId: rev.documentId,
+      getDocumentId: rev.getDocumentId,
+      expectedDocRef: rev.docRef ?? void 0,
+      expectedDocText: rev.docText,
+      requireNotComposing: true
+    };
+  }
+  jumpToOffset(offset) {
+    const editor = this.markdownView.editor;
+    const cm = editor?.cm;
+    if (this.markdownView.getMode() === "source" && cm) {
+      const clamped = Math.max(0, Math.min(offset, cm.state.doc.length));
+      cm.dispatch({
+        selection: { anchor: clamped, head: clamped },
+        effects: import_view3.EditorView.scrollIntoView(clamped, { y: "center" })
+      });
+      this.close();
+      return;
+    }
+    this.close();
+  }
+  resolveAnalysisForSnapshot(snap) {
+    if (this.cachedManagerSnapshot && this.cachedManagerSnapshot.documentId === snap.documentId && this.cachedManagerSnapshot.docRef === snap.capturedRev.docRef && this.cachedManagerSnapshot.docText === snap.docText) {
+      return this.cachedManagerSnapshot.analysisSnap;
+    }
+    const cm = this.markdownView.editor?.cm;
+    const lpCached = cm?.state ? getCachedLivePreviewScan(cm.state)?.snapshot : void 0;
+    const analysisSnap = lpCached && cm?.state?.doc === snap.capturedRev.docRef && cm?.state?.doc?.toString() === snap.docText ? lpCached : analyzeDocumentSnapshot(snap.docText);
+    this.cachedManagerSnapshot = {
+      documentId: snap.documentId,
+      docRef: snap.capturedRev.docRef,
+      docText: snap.docText,
+      analysisSnap
+    };
+    return analysisSnap;
+  }
+  refreshData() {
+    this.cachedManagerSnapshot = null;
+    this.pendingRepair = null;
+    const snap = this.getDocSnapshot();
+    const analysisSnap = this.resolveAnalysisForSnapshot(snap);
+    this.renderConnectionsList(snap, analysisSnap);
+    this.renderDiagnosticsList(snap, analysisSnap);
+  }
+  renderConnectionsList(providedSnap, providedAnalysis) {
+    this.connListEl.empty();
+    const snap = providedSnap ?? this.getDocSnapshot();
+    const analysisSnap = providedAnalysis ?? this.resolveAnalysisForSnapshot(snap);
+    const report = analysisSnap.diagnosticsReport;
+    const groups = report.groups.filter((g) => g.start !== null);
+    const filtered = groups.filter((g) => {
+      if (!this.filterQuery)
+        return true;
+      const label = g.start?.data.label?.toLowerCase() ?? "";
+      const typeStr = g.start?.data.type?.toLowerCase() ?? "";
+      return g.arrowId.toLowerCase().includes(this.filterQuery) || label.includes(this.filterQuery) || typeStr.includes(this.filterQuery);
+    });
+    this.tabConnBtn.textContent = `Connections (${groups.length})`;
+    if (filtered.length === 0) {
+      this.connListEl.createEl("p", {
+        text: groups.length === 0 ? "No resolved connections in this note." : "No matching connections.",
+        cls: "more-arrows-manager-empty"
+      });
+      return;
+    }
+    for (const group of filtered) {
+      this.renderGroupRow(group, snap, analysisSnap);
+    }
+  }
+  renderGroupRow(group, snap, analysisSnap) {
+    const data = group.start.data;
+    const baseType = data.type || "margin";
+    const arrowType = data.isBox ? baseType === "margin" ? "box" : `${baseType},box` : baseType;
+    const descParts = [arrowType];
+    if (data.lineStyle && data.lineStyle !== "solid")
+      descParts.push(data.lineStyle);
+    if (data.label)
+      descParts.push(`"${data.label}"`);
+    descParts.push(`${group.ends.length} target${group.ends.length === 1 ? "" : "s"}`);
+    if (group.hasErrors)
+      descParts.push("has diagnostics");
+    const row = new import_obsidian4.Setting(this.connListEl).setDesc(descParts.join(" \xB7 "));
+    row.nameEl.empty();
+    const titleRow = row.nameEl.createDiv({ cls: "more-arrows-preset-row" });
+    const dot = titleRow.createSpan({ cls: "more-arrows-preset-chip-dot" });
+    dot.style.backgroundColor = colorToEffectiveColor(data.color, this.plugin.settings);
+    titleRow.createSpan({ text: group.arrowId });
+    row.addButton((btn) => btn.setButtonText("Select").onClick(() => {
+      if (snap.isSourceMode && !this.assertModalRevisionCurrent(snap, "selecting connection")) {
+        return;
+      }
+      this.close();
+      this.plugin.connectionController.selectConnectionInView(this.markdownView, group.arrowId, null);
+    }));
+    row.addButton((btn) => btn.setButtonText("Jump").onClick(() => {
+      if (snap.isSourceMode && !this.assertModalRevisionCurrent(snap, "jumping to arrow")) {
+        return;
+      }
+      if (group.start) {
+        this.jumpToOffset(group.start.from);
+      }
+    }));
+    if (snap.isSourceMode) {
+      row.addButton((btn) => btn.setButtonText("Edit").onClick(() => {
+        if (!this.assertModalRevisionCurrent(snap, `editing "${group.arrowId}"`)) {
+          return;
+        }
+        this.close();
+        new QuickInsertArrowModal(this.app, this.markdownView.editor, this.plugin, "edit", group.arrowId, snap.capturedRev).open();
+      }));
+      row.addButton((btn) => btn.setButtonText("Reconnect\u2026").onClick((ev) => {
+        if (!this.assertModalRevisionCurrent(snap, `reconnecting "${group.arrowId}"`)) {
+          return;
+        }
+        const menu = new import_obsidian4.Menu();
+        menu.addItem((item) => item.setTitle(group.ends.length > 1 ? `Move Shared Source (all ${group.ends.length} targets)` : "Move Source").onClick(() => {
+          if (!this.assertModalRevisionCurrent(snap, `moving source of "${group.arrowId}"`)) {
+            return;
+          }
+          this.close();
+          if (this.plugin.connectionController.selectConnectionInView(this.markdownView, group.arrowId, null)) {
+            this.plugin.connectionController.handleMoveSourceSelected();
+          }
+        }));
+        const resolved = resolveGroupBranchRefs(snap.docText, group.arrowId, snap.documentId, 0, {
+          tokens: analysisSnap.tokens,
+          blockInfo: analysisSnap.blockInfo,
+          snapshot: analysisSnap
+        });
+        resolved.branches.forEach((b, idx) => {
+          const line = getLineNumberAtOffset(snap.docText, b.endOpen.from, analysisSnap.blockInfo);
+          menu.addItem((item) => item.setTitle(`Move Target ${idx + 1} (Line ${line})`).onClick(() => {
+            if (!this.assertModalRevisionCurrent(snap, `moving target of "${group.arrowId}"`)) {
+              return;
+            }
+            this.close();
+            if (this.plugin.connectionController.selectConnectionInView(this.markdownView, group.arrowId, idx)) {
+              this.plugin.connectionController.handleMoveTargetSelected();
+            }
+          }));
+        });
+        menu.showAtMouseEvent(ev);
+      }));
+      row.addButton((btn) => btn.setButtonText(group.ends.length > 1 ? "Delete\u2026" : "Delete").setWarning().onClick((ev) => {
+        if (!this.assertModalRevisionCurrent(snap, `deleting "${group.arrowId}"`)) {
+          return;
+        }
+        if (group.ends.length <= 1) {
+          const changes = buildDeleteArrowChanges(snap.docText, group.arrowId, {
+            precomputedSnapshot: analysisSnap
+          });
+          if (changes.length === 0) {
+            new import_obsidian4.Notice(`Cannot delete arrow "${group.arrowId}": unverified or missing tags.`);
+            return;
+          }
+          const outcome = applyAtomicTextChangesWithOutcome(this.markdownView.editor, changes, this.buildIdentityCheckFromRevision(snap.capturedRev));
+          if (outcome.status === "COMMITTED") {
+            this.plugin.connectionController.refreshActiveDiagnosticsNow();
+            new import_obsidian4.Notice(`Deleted arrow: ${group.arrowId}`);
+            this.refreshData();
+          } else if (outcome.status === "INDETERMINATE") {
+            this.plugin.connectionController.refreshActiveDiagnosticsNow();
+            new import_obsidian4.Notice(`Delete outcome for "${group.arrowId}" could not be verified; please review the note.`);
+            this.refreshData();
+          } else if (outcome.reason === "stale-revision" || outcome.reason === "authoritative-identity-changed" || outcome.reason === "ime-composing") {
+            new import_obsidian4.Notice(`Note changed since manager loaded; delete of "${group.arrowId}" cancelled cleanly.`);
+            this.close();
+          } else {
+            new import_obsidian4.Notice(`Cannot delete arrow "${group.arrowId}": atomic editor transaction unavailable.`);
+          }
+          return;
+        }
+        const resolved = resolveGroupBranchRefs(snap.docText, group.arrowId, snap.documentId, 0, {
+          tokens: analysisSnap.tokens,
+          blockInfo: analysisSnap.blockInfo,
+          snapshot: analysisSnap
+        });
+        const menu = new import_obsidian4.Menu();
+        resolved.branches.forEach((b, idx) => {
+          const line = getLineNumberAtOffset(snap.docText, b.endOpen.from, analysisSnap.blockInfo);
+          menu.addItem((item) => item.setTitle(`Delete Target ${idx + 1} (Line ${line})`).onClick(() => {
+            if (!this.assertModalRevisionCurrent(snap, `deleting branch of "${group.arrowId}"`)) {
+              return;
+            }
+            const built = buildDeleteBranchChanges(snap.docText, b, analysisSnap);
+            if (built.ok && built.changes) {
+              const outcome = applyAtomicTextChangesWithOutcome(this.markdownView.editor, built.changes, this.buildIdentityCheckFromRevision(snap.capturedRev));
+              if (outcome.status === "COMMITTED") {
+                this.plugin.connectionController.refreshActiveDiagnosticsNow();
+                new import_obsidian4.Notice(`Deleted Target ${idx + 1} of "${group.arrowId}"`);
+                this.refreshData();
+              } else if (outcome.status === "INDETERMINATE") {
+                this.plugin.connectionController.refreshActiveDiagnosticsNow();
+                new import_obsidian4.Notice(`Branch delete outcome for "${group.arrowId}" could not be verified; please review the note.`);
+                this.refreshData();
+              } else if (outcome.reason === "stale-revision" || outcome.reason === "authoritative-identity-changed" || outcome.reason === "ime-composing") {
+                new import_obsidian4.Notice(`Note changed since manager loaded; branch delete of "${group.arrowId}" cancelled cleanly.`);
+                this.close();
+              } else {
+                new import_obsidian4.Notice("Cannot delete branch: atomic editor transaction unavailable.");
+              }
+            } else {
+              new import_obsidian4.Notice(built.message ?? "Cannot delete branch.");
+            }
+          }));
+        });
+        menu.addSeparator();
+        menu.addItem((item) => item.setTitle(`Delete Entire Group (${group.arrowId})`).onClick(() => {
+          if (!this.assertModalRevisionCurrent(snap, `deleting group "${group.arrowId}"`)) {
+            return;
+          }
+          const changes = buildDeleteArrowChanges(snap.docText, group.arrowId, {
+            precomputedSnapshot: analysisSnap
+          });
+          if (changes.length === 0) {
+            new import_obsidian4.Notice(`Cannot delete arrow group "${group.arrowId}": unverified or missing tags.`);
+            return;
+          }
+          const outcome = applyAtomicTextChangesWithOutcome(this.markdownView.editor, changes, this.buildIdentityCheckFromRevision(snap.capturedRev));
+          if (outcome.status === "COMMITTED") {
+            this.plugin.connectionController.refreshActiveDiagnosticsNow();
+            new import_obsidian4.Notice(`Deleted arrow group: ${group.arrowId}`);
+            this.refreshData();
+          } else if (outcome.status === "INDETERMINATE") {
+            this.plugin.connectionController.refreshActiveDiagnosticsNow();
+            new import_obsidian4.Notice(`Delete outcome for "${group.arrowId}" could not be verified; please review the note.`);
+            this.refreshData();
+          } else if (outcome.reason === "stale-revision" || outcome.reason === "authoritative-identity-changed" || outcome.reason === "ime-composing") {
+            new import_obsidian4.Notice(`Note changed since manager loaded; delete of "${group.arrowId}" cancelled cleanly.`);
+            this.close();
+          } else {
+            new import_obsidian4.Notice(`Cannot delete arrow group "${group.arrowId}": atomic editor transaction unavailable.`);
+          }
+        }));
+        menu.showAtMouseEvent(ev);
+      }));
+    }
+  }
+  renderDiagnosticsList(providedSnap, providedAnalysis) {
+    this.diagListEl.empty();
+    this.renderPendingRepairConfirm();
+    const snap = providedSnap ?? this.getDocSnapshot();
+    const analysisSnap = providedAnalysis ?? this.resolveAnalysisForSnapshot(snap);
+    const report = analysisSnap.diagnosticsReport;
+    const visible = getVisibleDiagnostics(report, snap.cursorFrom, snap.cursorTo, snap.hasFocus);
+    this.tabDiagBtn.textContent = `Diagnostics (${visible.length})`;
+    if (visible.length === 0) {
+      this.diagListEl.createEl("p", {
+        text: "No structural arrow issues detected in this note.",
+        cls: "more-arrows-manager-empty"
+      });
+      return;
+    }
+    for (const diag of visible) {
+      this.renderDiagnosticCard(diag, snap, analysisSnap);
+    }
+  }
+  renderPendingRepairConfirm() {
+    this.confirmBannerEl.empty();
+    if (!this.pendingRepair) {
+      this.confirmBannerEl.classList.add("is-hidden");
+      return;
+    }
+    this.confirmBannerEl.classList.remove("is-hidden");
+    this.confirmBannerEl.createEl("div", {
+      text: this.pendingRepair.preview,
+      cls: "more-arrows-repair-confirm-text"
+    });
+    const btns = this.confirmBannerEl.createDiv({ cls: "more-arrows-repair-confirm-actions" });
+    const confirmBtn = btns.createEl("button", { text: "Confirm Repair", cls: "mod-cta" });
+    confirmBtn.type = "button";
+    confirmBtn.addEventListener("click", () => {
+      const pending = this.pendingRepair;
+      this.pendingRepair = null;
+      if (!pending)
+        return;
+      const revCheck = isCapturedRevisionCurrent(this.markdownView.editor, pending.capturedRev, false);
+      if (!revCheck.ok) {
+        new import_obsidian4.Notice(revCheck.reason === "ime-composing" ? "Finish IME composition before applying repair." : "Note changed before repair confirmation; cancelled cleanly.");
+        this.close();
+        return;
+      }
+      const res = this.plugin.connectionController.handleDiagnosticsRepairCommit(this.markdownView.editor, pending.action, pending.capturedRev, pending.analysisSnap);
+      new import_obsidian4.Notice(res.message);
+      if (!res.ok) {
+        this.close();
+        return;
+      }
+      this.refreshData();
+    });
+    const cancelBtn = btns.createEl("button", { text: "Cancel" });
+    cancelBtn.type = "button";
+    cancelBtn.addEventListener("click", () => {
+      this.pendingRepair = null;
+      this.renderPendingRepairConfirm();
+    });
+  }
+  runOrConfirmRepair(action, snap, analysisSnap) {
+    if (!this.assertModalRevisionCurrent(snap, "applying repair")) {
+      return;
+    }
+    const previewResult = buildGuidedRepairChanges(snap.docText, action, analysisSnap);
+    if (!previewResult.ok || !previewResult.changes) {
+      new import_obsidian4.Notice(previewResult.message ?? "Cannot repair this diagnostic automatically.");
+      return;
+    }
+    if (previewResult.requiresConfirmation) {
+      this.pendingRepair = {
+        action,
+        preview: previewResult.scopePreview ?? "Confirm repair?",
+        capturedRev: snap.capturedRev,
+        analysisSnap
+      };
+      this.renderPendingRepairConfirm();
+      return;
+    }
+    const res = this.plugin.connectionController.handleDiagnosticsRepairCommit(this.markdownView.editor, action, snap.capturedRev, analysisSnap);
+    new import_obsidian4.Notice(res.message);
+    if (!res.ok) {
+      this.close();
+      return;
+    }
+    this.refreshData();
+  }
+  renderDiagnosticCard(diag, snap, analysisSnap) {
+    const card = this.diagListEl.createDiv({ cls: "more-arrows-diag-card" });
+    const header = card.createDiv({ cls: "more-arrows-diag-header" });
+    header.createSpan({
+      text: diag.code,
+      cls: `more-arrows-diag-badge is-${diag.severity}`
+    });
+    header.createSpan({
+      text: `${diag.arrowId} \xB7 Line ${diag.line}`,
+      cls: "more-arrows-diag-title"
+    });
+    card.createDiv({ text: diag.message, cls: "more-arrows-diag-message" });
+    const actions = card.createDiv({ cls: "more-arrows-diag-actions" });
+    const addBtn = (label, onClick, cls = "") => {
+      const b = actions.createEl("button", { text: label, cls });
+      b.type = "button";
+      b.addEventListener("click", onClick);
+    };
+    addBtn("Jump", () => {
+      if (snap.isSourceMode && !this.assertModalRevisionCurrent(snap, "jumping to diagnostic")) {
+        return;
+      }
+      this.jumpToOffset(diag.from);
+    });
+    if (!snap.isSourceMode) {
+      actions.createSpan({
+        text: "Switch to Live Preview to repair.",
+        cls: "more-arrows-diag-ro-hint"
+      });
+      return;
+    }
+    switch (diag.code) {
+      case "unpaired-start": {
+        addBtn("Attach Destination\u2026", () => {
+          if (!this.assertModalRevisionCurrent(snap, "starting attach"))
+            return;
+          this.close();
+          this.plugin.connectionController.startAttachMissing(this.markdownView, {
+            arrowId: diag.arrowId,
+            role: "target",
+            mode: "attach-missing"
+          });
+        }, "mod-cta");
+        if (diag.tokens[0]) {
+          addBtn("Delete Source Tag", () => this.runOrConfirmRepair({
+            kind: "delete-unpaired-start",
+            arrowId: diag.arrowId,
+            token: diag.tokens[0]
+          }, snap, analysisSnap), "mod-warning");
+        }
+        break;
+      }
+      case "orphan-end": {
+        addBtn(diag.tokens.length > 1 ? `Attach Shared Source (${diag.tokens.length} targets)\u2026` : "Attach Source\u2026", () => {
+          if (!this.assertModalRevisionCurrent(snap, "starting attach"))
+            return;
+          this.close();
+          this.plugin.connectionController.startAttachMissing(this.markdownView, {
+            arrowId: diag.arrowId,
+            role: "source",
+            mode: "attach-missing"
+          });
+        }, "mod-cta");
+        if (diag.tokens.length === 1) {
+          addBtn("Remove Orphan Tag", () => this.runOrConfirmRepair({
+            kind: "remove-orphan-end",
+            arrowId: diag.arrowId,
+            token: diag.tokens[0]
+          }, snap, analysisSnap));
+        } else {
+          diag.tokens.forEach((tok, idx) => {
+            const ln = getLineNumberAtOffset(snap.docText, tok.from, analysisSnap.blockInfo);
+            addBtn(`Remove #${idx + 1} (L${ln})`, () => this.runOrConfirmRepair({
+              kind: "remove-orphan-end",
+              arrowId: diag.arrowId,
+              token: tok
+            }, snap, analysisSnap));
+          });
+          addBtn(`Remove All ${diag.tokens.length} Orphans`, () => this.runOrConfirmRepair({
+            kind: "remove-all-orphans",
+            arrowId: diag.arrowId
+          }, snap, analysisSnap), "mod-warning");
+        }
+        break;
+      }
+      case "duplicate-start": {
+        diag.tokens.forEach((tok, idx) => {
+          const ln = getLineNumberAtOffset(snap.docText, tok.from, analysisSnap.blockInfo);
+          const labelPrefix = `S${idx + 1} (L${ln})`;
+          addBtn(`Jump ${labelPrefix}`, () => {
+            if (!this.assertModalRevisionCurrent(snap, "jumping to duplicate start"))
+              return;
+            this.jumpToOffset(tok.from);
+          });
+          addBtn(`Convert ${labelPrefix} \u2192 End`, () => this.runOrConfirmRepair({
+            kind: "convert-duplicate-start-to-end",
+            arrowId: diag.arrowId,
+            token: tok
+          }, snap, analysisSnap));
+          addBtn(`Split ${labelPrefix} \u2192 New ID`, () => this.runOrConfirmRepair({
+            kind: "split-duplicate-start-to-new-id",
+            arrowId: diag.arrowId,
+            token: tok
+          }, snap, analysisSnap));
+        });
+        break;
+      }
+      case "unclosed-box": {
+        if (diag.tokens[0]) {
+          addBtn("Jump After Opening", () => {
+            if (!this.assertModalRevisionCurrent(snap, "jumping after unclosed box"))
+              return;
+            this.jumpToOffset(diag.tokens[0].to);
+          });
+          if (!diag.ambiguous) {
+            addBtn("Re-select Box Text\u2026", () => {
+              if (!this.assertModalRevisionCurrent(snap, "starting box re-select"))
+                return;
+              this.close();
+              this.plugin.connectionController.startAttachMissing(this.markdownView, {
+                arrowId: diag.arrowId,
+                role: "target",
+                mode: "reselect-unclosed-box",
+                unclosedToken: diag.tokens[0]
+              });
+            }, "mod-cta");
+            addBtn("Remove Broken Opening", () => this.runOrConfirmRepair({
+              kind: "remove-unclosed-box-open",
+              arrowId: diag.arrowId,
+              token: diag.tokens[0]
+            }, snap, analysisSnap), "mod-warning");
+          } else {
+            actions.createSpan({
+              text: "Ambiguous nested/interleaved same-ID box; edit manually.",
+              cls: "more-arrows-diag-ro-hint"
+            });
+          }
+        }
+        break;
+      }
+      case "stray-box-closing": {
+        if (diag.tokens[0]) {
+          addBtn("Remove Stray Closing Tag", () => this.runOrConfirmRepair({
+            kind: "remove-stray-closing",
+            arrowId: diag.arrowId,
+            token: diag.tokens[0]
+          }, snap, analysisSnap));
+        }
+        break;
+      }
+      case "empty-box": {
+        if (diag.emptyInnerRange) {
+          addBtn("Place Cursor Inside", () => {
+            if (!this.assertModalRevisionCurrent(snap, "moving cursor into empty box"))
+              return;
+            this.jumpToOffset(diag.emptyInnerRange.from);
+          });
+        }
+        addBtn("Delete Group", () => {
+          if (!this.assertModalRevisionCurrent(snap, `deleting empty box "${diag.arrowId}"`)) {
+            return;
+          }
+          const changes = buildDeleteArrowChanges(snap.docText, diag.arrowId, {
+            precomputedSnapshot: analysisSnap
+          });
+          if (changes.length === 0) {
+            new import_obsidian4.Notice(`Cannot delete arrow "${diag.arrowId}": unverified or missing tags.`);
+            return;
+          }
+          const outcome = applyAtomicTextChangesWithOutcome(this.markdownView.editor, changes, this.buildIdentityCheckFromRevision(snap.capturedRev));
+          if (outcome.status === "COMMITTED") {
+            this.plugin.connectionController.refreshActiveDiagnosticsNow();
+            this.refreshData();
+          } else if (outcome.status === "INDETERMINATE") {
+            this.plugin.connectionController.refreshActiveDiagnosticsNow();
+            new import_obsidian4.Notice(`Delete outcome for "${diag.arrowId}" could not be verified; please review the note.`);
+            this.refreshData();
+          } else if (outcome.reason === "stale-revision" || outcome.reason === "authoritative-identity-changed" || outcome.reason === "ime-composing") {
+            new import_obsidian4.Notice(`Note changed since manager loaded; delete of "${diag.arrowId}" cancelled cleanly.`);
+            this.close();
+          } else {
+            new import_obsidian4.Notice(`Cannot delete arrow "${diag.arrowId}": atomic editor transaction unavailable.`);
+          }
+        }, "mod-warning");
+        break;
+      }
+    }
+  }
+};
+function readLiveEditorDoc(editor) {
+  try {
+    const cm = editor?.cm;
+    if (cm?.state && typeof cm.state.doc?.toString === "function") {
+      return cm.state.doc.toString();
+    }
+    if (typeof editor?.getValue === "function") {
+      return editor.getValue();
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+function executeAmbiguousDollarQuickFix(editor, params) {
+  if (params.userConfirmed !== true) {
+    return { ok: false, applied: false, reason: "user-cancelled" };
+  }
+  const cm = editor?.cm;
+  if (params.isComposing || Boolean(cm?.composing)) {
+    return { ok: false, applied: false, reason: "ime-composing" };
+  }
+  if (params.expectedCm !== void 0 && params.expectedCm !== null && cm !== params.expectedCm) {
+    return { ok: false, applied: false, reason: "authoritative-identity-changed" };
+  }
+  if (params.expectedDocumentId !== void 0 && params.expectedDocumentId !== null && params.getDocumentId) {
+    try {
+      if (params.getDocumentId() !== params.expectedDocumentId) {
+        return { ok: false, applied: false, reason: "authoritative-identity-changed" };
+      }
+    } catch {
+      return { ok: false, applied: false, reason: "authoritative-identity-changed" };
+    }
+  }
+  if (params.expectedDocRef !== void 0 && params.expectedDocRef !== null && cm?.state?.doc !== params.expectedDocRef) {
+    return { ok: false, applied: false, reason: "stale-revision" };
+  }
+  const liveText = readLiveEditorDoc(editor);
+  if (liveText === null || liveText !== params.expectedDocText) {
+    return { ok: false, applied: false, reason: "stale-revision" };
+  }
+  const built = buildAmbiguousDollarQuickFixChanges(liveText, params.targetOffset, params.precomputedSnapshot);
+  if (!built.ok || !built.changes || built.changes.length === 0) {
+    return { ok: false, applied: false, reason: built.reason ?? "invalid-target" };
+  }
+  const outcome = applyAtomicTextChangesWithOutcome(editor, built.changes, {
+    expectedCm: params.expectedCm ?? (cm ?? void 0),
+    expectedDocumentId: params.expectedDocumentId,
+    getDocumentId: params.getDocumentId,
+    expectedDocRef: params.expectedDocRef,
+    expectedDocText: params.expectedDocText,
+    requireNotComposing: true
+  });
+  if (outcome.status !== "COMMITTED") {
+    return {
+      ok: false,
+      applied: false,
+      reason: outcome.reason ?? "commit-failed",
+      outcome
+    };
+  }
+  const afterText = readLiveEditorDoc(editor);
+  const postSnapshot = afterText !== null ? analyzeDocumentSnapshot(afterText) : void 0;
+  return {
+    ok: true,
+    applied: true,
+    outcome,
+    postSnapshot
+  };
+}
+var AmbiguousDollarQuickFixModal = class extends import_obsidian4.Modal {
+  constructor(app, editor, plugin) {
+    super(app);
+    this.editor = editor;
+    this.plugin = plugin;
+  }
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.empty();
+    const capturedRev = captureAuthoritativeEditorRevision(this.editor);
+    const docText = capturedRev.docText;
+    const cm = capturedRev.cm;
+    const lpCached = cm?.state ? getCachedLivePreviewScan(cm.state)?.snapshot : void 0;
+    const snapshot = lpCached && cm?.state?.doc === capturedRev.docRef ? lpCached : analyzeDocumentSnapshot(docText);
+    const targets = findAmbiguousDollarQuickFixTargets(docText, snapshot);
+    contentEl.createEl("h3", { text: "Resolve Ambiguous '$' Delimiter" });
+    if (targets.length === 0) {
+      contentEl.createEl("p", {
+        text: "No suitable ambiguous literal '$' delimiter conflicts found in this note."
+      });
+      const closeBtn = contentEl.createEl("button", { text: "Close" });
+      closeBtn.addEventListener("click", () => this.close());
+      return;
+    }
+    contentEl.createEl("p", {
+      text: "Confirm escaping a literal '$' with a backslash (\\$) to resolve math-vs-code delimiter ambiguity:"
+    });
+    for (const target of targets) {
+      const row = new import_obsidian4.Setting(contentEl).setName(`Line ${target.line} (offset ${target.offset})`).setDesc(target.snippet);
+      row.addButton((btn) => btn.setButtonText("Escape literal '$' (\\$)").setCta().onClick(() => {
+        const res = executeAmbiguousDollarQuickFix(this.editor, {
+          targetOffset: target.offset,
+          expectedDocText: capturedRev.docText,
+          userConfirmed: true,
+          expectedCm: capturedRev.cm ?? void 0,
+          expectedDocumentId: capturedRev.documentId,
+          getDocumentId: capturedRev.getDocumentId,
+          expectedDocRef: capturedRev.docRef ?? void 0,
+          precomputedSnapshot: snapshot
+        });
+        if (res.applied) {
+          new import_obsidian4.Notice(`Escaped literal '$' at Line ${target.line}.`);
+          this.plugin.connectionController.refreshActiveDiagnosticsNow();
+          this.close();
+        } else {
+          new import_obsidian4.Notice(`Quick Fix aborted safely (${res.reason ?? "unknown"}).`);
+          this.close();
+        }
+      }));
+    }
+    new import_obsidian4.Setting(contentEl).addButton((btn) => btn.setButtonText("Cancel").onClick(() => this.close()));
+  }
+  onClose() {
+    this.contentEl.empty();
+  }
+};
 
 // src/connectionController.ts
 var import_obsidian5 = require("obsidian");
-var import_state3 = require("@codemirror/state");
-var import_view3 = require("@codemirror/view");
+var import_state4 = require("@codemirror/state");
+var import_view4 = require("@codemirror/view");
+var moreArrowsOwnershipFacet = import_state4.Facet.define({
+  combine: (values) => values.length > 0 ? values[values.length - 1] : null
+});
+var moreArrowsMutationGuardActiveFacet = import_state4.Facet.define({
+  combine: (values) => values.some(Boolean)
+});
+function deriveEffectiveOwnership(mode, opStatus, ownsOperation) {
+  if (ownsOperation && (opStatus === "source_selected" || opStatus === "reconnecting")) {
+    return "anchor_select";
+  }
+  return mode === "connection" ? "connection_browse" : "normal";
+}
+function shouldAllowMutationTransaction(tr) {
+  if (!tr.docChanged) {
+    return true;
+  }
+  if (tr.annotation(MORE_ARROWS_TX_ANNOTATION)) {
+    return true;
+  }
+  if (tr.isUserEvent("undo") || tr.isUserEvent("redo")) {
+    return true;
+  }
+  if (tr.isUserEvent("input") || tr.isUserEvent("delete") || tr.isUserEvent("move")) {
+    return false;
+  }
+  return true;
+}
+function shouldBlockGuardedBeforeInput(inputType) {
+  if (!inputType)
+    return true;
+  return inputType !== "historyUndo" && inputType !== "historyRedo";
+}
+function shouldBlockGuardedKeydown(ev) {
+  if (ev.defaultPrevented)
+    return false;
+  const key = ev.key ?? "";
+  const hasMod = Boolean(ev.metaKey || ev.ctrlKey);
+  if (ev.isComposing || key === "Process") {
+    return true;
+  }
+  if (hasMod) {
+    const lower = key.toLowerCase();
+    return lower === "x" || lower === "v" || lower === "backspace" || lower === "delete";
+  }
+  if (key === "Backspace" || key === "Delete" || key === "Enter" || key === "Tab") {
+    return true;
+  }
+  if (key.length === 1 && !ev.altKey) {
+    return true;
+  }
+  return false;
+}
+function createMoreArrowsMutationGuardExtension(isGuarded) {
+  const checkGuarded = (view) => {
+    const facetActive = typeof view?.state?.facet === "function" ? Boolean(view.state.facet(moreArrowsMutationGuardActiveFacet)) : false;
+    if (!facetActive)
+      return false;
+    return isGuarded ? isGuarded(view) : true;
+  };
+  return [
+    moreArrowsMutationGuardActiveFacet.of(true),
+    import_state4.EditorState.transactionFilter.of((tr) => {
+      if (!tr.startState.facet(moreArrowsMutationGuardActiveFacet)) {
+        return tr;
+      }
+      return shouldAllowMutationTransaction(tr) ? tr : [];
+    }),
+    import_view4.EditorView.inputHandler.of((view) => checkGuarded(view) ? true : false),
+    import_view4.EditorView.domEventHandlers({
+      beforeinput: (event, view) => {
+        if (!checkGuarded(view))
+          return false;
+        const inputType = event?.inputType ?? "";
+        if (shouldBlockGuardedBeforeInput(inputType)) {
+          event.preventDefault();
+          return true;
+        }
+        return false;
+      },
+      paste: (event, view) => {
+        if (!checkGuarded(view))
+          return false;
+        event.preventDefault();
+        return true;
+      },
+      cut: (event, view) => {
+        if (!checkGuarded(view))
+          return false;
+        event.preventDefault();
+        return true;
+      },
+      drop: (event, view) => {
+        if (!checkGuarded(view))
+          return false;
+        event.preventDefault();
+        return true;
+      },
+      keydown: (event, view) => {
+        if (!checkGuarded(view))
+          return false;
+        if (shouldBlockGuardedKeydown(event)) {
+          event.preventDefault();
+          return true;
+        }
+        return false;
+      }
+    })
+  ];
+}
+var ALLOWED_DIAGNOSTIC_ERROR_CODES = /* @__PURE__ */ new Set([
+  "DISPATCH_EXCEPTION",
+  "AUTHORITATIVE_STATE_UNAVAILABLE",
+  "AUTHORITATIVE_IDENTITY_CHANGED",
+  "DOCUMENT_DIVERGED",
+  "DISPATCH_UNAVAILABLE",
+  "UNMODIFIED_AFTER_DISPATCH",
+  "PRE_DISPATCH_VALIDATION_EXCEPTION",
+  "EXTERNAL_LOOKUP_EXCEPTION",
+  "EXTERNAL_READ_EXCEPTION",
+  "EXTERNAL_READ_REJECTED",
+  "EXTERNAL_READ_INVALID_RESULT",
+  "EXTERNAL_VALIDATION_TIMEOUT",
+  "EXTERNAL_VALIDATION_WAIT_LIMIT",
+  "UNCLASSIFIED_HOST_EXCEPTION"
+]);
+var ALLOWED_DIAGNOSTIC_OPERATIONS = /* @__PURE__ */ new Set([
+  "connect",
+  "reconnect",
+  "delete",
+  "repair",
+  "external-validation",
+  "ownership"
+]);
+var ALLOWED_MUTATION_OUTCOMES = /* @__PURE__ */ new Set([
+  "COMMITTED",
+  "NOT_COMMITTED",
+  "INDETERMINATE"
+]);
+var ALLOWED_MUTATION_REASONS = /* @__PURE__ */ new Set([
+  "verified-doc-match",
+  "empty-changes",
+  "dispatch-unavailable",
+  "unmodified-after-dispatch",
+  "unmodified-after-throw",
+  "doc-diverged",
+  "doc-unreadable-after-dispatch",
+  "doc-unreadable-before-dispatch",
+  "authoritative-identity-changed"
+]);
+var ALLOWED_AUTHORITATIVE_SOURCES = /* @__PURE__ */ new Set([
+  "cm6",
+  "editor-wrapper",
+  "none"
+]);
+var ALLOWED_POINTER_TYPES = /* @__PURE__ */ new Set([
+  "mouse",
+  "touch",
+  "pen",
+  "unknown"
+]);
+var ALLOWED_CONNECTION_STATUSES = /* @__PURE__ */ new Set([
+  "idle",
+  "selected",
+  "source_selected",
+  "reconnecting"
+]);
+var ALLOWED_VALIDATION_REASONS = /* @__PURE__ */ new Set([
+  "invalid-range",
+  "empty-selection",
+  "multiline-box",
+  "contains-reserved-braces",
+  "excluded-context",
+  "overlaps-existing-token",
+  "source-target-overlap",
+  "invalid-id",
+  "duplicate-id"
+]);
+var ALLOWED_DIAGNOSTIC_EVENT_REGEX = /^[a-zA-Z0-9:_-]{1,64}$/;
+var ISO_TIMESTAMP_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/;
+function safeReadOwnOrProtoProp(obj, key) {
+  try {
+    return obj[key];
+  } catch {
+    return void 0;
+  }
+}
+function sanitizePointerType(raw) {
+  if (raw === null || raw === void 0 || raw === "") {
+    return null;
+  }
+  if (typeof raw === "string" && ALLOWED_POINTER_TYPES.has(raw)) {
+    return raw;
+  }
+  return "unknown";
+}
+function readOptionalPointerTypeUpdate(event) {
+  if (!event || typeof event !== "object") {
+    return { hasUpdate: false, value: null };
+  }
+  try {
+    if (!("pointerType" in event)) {
+      return { hasUpdate: false, value: null };
+    }
+    const raw = event.pointerType;
+    if (raw === void 0 || raw === null) {
+      return { hasUpdate: false, value: null };
+    }
+    return { hasUpdate: true, value: sanitizePointerType(raw) };
+  } catch {
+    return { hasUpdate: true, value: "unknown" };
+  }
+}
+function readInitialPointerType(event) {
+  if (!event || typeof event !== "object") {
+    return null;
+  }
+  try {
+    return sanitizePointerType(event.pointerType);
+  } catch {
+    return "unknown";
+  }
+}
+function sanitizeDiagnosticNumber(raw, opts = {}) {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+    return null;
+  }
+  if (opts.integer && !Number.isInteger(raw)) {
+    return null;
+  }
+  if (opts.nonNegative && raw < 0) {
+    return null;
+  }
+  return raw;
+}
+function sanitizeDiagnosticRequiredCount(raw) {
+  return sanitizeDiagnosticNumber(raw, { nonNegative: true, integer: true }) ?? 0;
+}
+function sanitizeDiagnosticBoolean(raw) {
+  return typeof raw === "boolean" ? raw : null;
+}
+function sanitizeDiagnosticRequiredBoolean(raw) {
+  return typeof raw === "boolean" ? raw : false;
+}
+function sanitizeDiagnosticEventName(raw) {
+  return typeof raw === "string" && ALLOWED_DIAGNOSTIC_EVENT_REGEX.test(raw) ? raw : "unknown:event";
+}
+function sanitizeDiagnosticOptionalEventName(raw) {
+  if (raw === null || raw === void 0) {
+    return null;
+  }
+  return sanitizeDiagnosticEventName(raw);
+}
+function sanitizeDiagnosticValidationReason(raw) {
+  return typeof raw === "string" && ALLOWED_VALIDATION_REASONS.has(raw) ? raw : null;
+}
+function sanitizeDiagnosticSessionStatus(raw) {
+  return typeof raw === "string" && ALLOWED_CONNECTION_STATUSES.has(raw) ? raw : "idle";
+}
+function sanitizeDiagnosticTimestamp(raw) {
+  return typeof raw === "string" && ISO_TIMESTAMP_REGEX.test(raw) ? raw : new Date().toISOString();
+}
+function sanitizeDiagnosticEventMetadata(meta) {
+  if (!meta || typeof meta !== "object") {
+    return {};
+  }
+  const src = meta;
+  const clean = {};
+  const operation = safeReadOwnOrProtoProp(src, "operation");
+  if (typeof operation === "string" && ALLOWED_DIAGNOSTIC_OPERATIONS.has(operation)) {
+    clean.operation = operation;
+  }
+  const sessionId = safeReadOwnOrProtoProp(src, "sessionId");
+  if (typeof sessionId === "number" && Number.isInteger(sessionId) && sessionId >= 0) {
+    clean.sessionId = sessionId;
+  }
+  const mutationOutcome = safeReadOwnOrProtoProp(src, "mutationOutcome");
+  if (typeof mutationOutcome === "string" && ALLOWED_MUTATION_OUTCOMES.has(mutationOutcome)) {
+    clean.mutationOutcome = mutationOutcome;
+  }
+  const mutationReason = safeReadOwnOrProtoProp(src, "mutationReason");
+  if (typeof mutationReason === "string" && ALLOWED_MUTATION_REASONS.has(mutationReason)) {
+    clean.mutationReason = mutationReason;
+  }
+  const authoritativeSource = safeReadOwnOrProtoProp(src, "authoritativeSource");
+  if (typeof authoritativeSource === "string" && ALLOWED_AUTHORITATIVE_SOURCES.has(authoritativeSource)) {
+    clean.authoritativeSource = authoritativeSource;
+  }
+  const authoritativeAvailable = safeReadOwnOrProtoProp(src, "authoritativeAvailable");
+  if (typeof authoritativeAvailable === "boolean") {
+    clean.authoritativeAvailable = authoritativeAvailable;
+  }
+  const exceptionOccurred = safeReadOwnOrProtoProp(src, "exceptionOccurred");
+  if (typeof exceptionOccurred === "boolean") {
+    clean.exceptionOccurred = exceptionOccurred;
+  }
+  const errorCode = safeReadOwnOrProtoProp(src, "errorCode");
+  if (typeof errorCode === "string") {
+    clean.errorCode = ALLOWED_DIAGNOSTIC_ERROR_CODES.has(errorCode) ? errorCode : "UNCLASSIFIED_HOST_EXCEPTION";
+  } else if (errorCode !== void 0) {
+    clean.errorCode = "UNCLASSIFIED_HOST_EXCEPTION";
+  }
+  return clean;
+}
+function sanitizeDiagnosticEventEntry(raw) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const cleanMeta = sanitizeDiagnosticEventMetadata(src);
+  return {
+    timestamp: sanitizeDiagnosticTimestamp(safeReadOwnOrProtoProp(src, "timestamp")),
+    event: sanitizeDiagnosticEventName(safeReadOwnOrProtoProp(src, "event")),
+    pointerType: sanitizePointerType(safeReadOwnOrProtoProp(src, "pointerType")),
+    domRangeCount: sanitizeDiagnosticRequiredCount(safeReadOwnOrProtoProp(src, "domRangeCount")),
+    domCollapsed: sanitizeDiagnosticRequiredBoolean(safeReadOwnOrProtoProp(src, "domCollapsed")),
+    domTextLength: sanitizeDiagnosticRequiredCount(safeReadOwnOrProtoProp(src, "domTextLength")),
+    domInActiveEditor: sanitizeDiagnosticBoolean(safeReadOwnOrProtoProp(src, "domInActiveEditor")),
+    cmFrom: sanitizeDiagnosticNumber(safeReadOwnOrProtoProp(src, "cmFrom"), {
+      nonNegative: true,
+      integer: true
+    }),
+    cmTo: sanitizeDiagnosticNumber(safeReadOwnOrProtoProp(src, "cmTo"), {
+      nonNegative: true,
+      integer: true
+    }),
+    cmTextLength: sanitizeDiagnosticNumber(safeReadOwnOrProtoProp(src, "cmTextLength"), {
+      nonNegative: true,
+      integer: true
+    }),
+    hasFocus: sanitizeDiagnosticRequiredBoolean(safeReadOwnOrProtoProp(src, "hasFocus")),
+    isDragging: sanitizeDiagnosticRequiredBoolean(safeReadOwnOrProtoProp(src, "isDragging")),
+    idleEligible: sanitizeDiagnosticRequiredBoolean(safeReadOwnOrProtoProp(src, "idleEligible")),
+    pillHidden: sanitizeDiagnosticBoolean(safeReadOwnOrProtoProp(src, "pillHidden")),
+    dockHidden: sanitizeDiagnosticBoolean(safeReadOwnOrProtoProp(src, "dockHidden")),
+    pillInVisualViewport: sanitizeDiagnosticBoolean(safeReadOwnOrProtoProp(src, "pillInVisualViewport")),
+    validationReason: sanitizeDiagnosticValidationReason(safeReadOwnOrProtoProp(src, "validationReason")),
+    sessionStatus: sanitizeDiagnosticSessionStatus(safeReadOwnOrProtoProp(src, "sessionStatus")),
+    ...cleanMeta.mutationOutcome !== void 0 ? { mutationOutcome: cleanMeta.mutationOutcome } : {},
+    ...cleanMeta.mutationReason !== void 0 ? { mutationReason: cleanMeta.mutationReason } : {},
+    ...cleanMeta.authoritativeSource !== void 0 ? { authoritativeSource: cleanMeta.authoritativeSource } : {},
+    ...cleanMeta.authoritativeAvailable !== void 0 ? { authoritativeAvailable: cleanMeta.authoritativeAvailable } : {},
+    ...cleanMeta.exceptionOccurred !== void 0 ? { exceptionOccurred: cleanMeta.exceptionOccurred } : {},
+    ...cleanMeta.errorCode !== void 0 ? { errorCode: cleanMeta.errorCode } : {},
+    ...cleanMeta.operation !== void 0 ? { operation: cleanMeta.operation } : {},
+    ...cleanMeta.sessionId !== void 0 ? { sessionId: cleanMeta.sessionId } : {}
+  };
+}
 var MAX_DIAGNOSTIC_EVENTS = 12;
 function formatConnectDiagnostics(snapshot) {
   const formatPoint = (point, prefix = "") => {
@@ -5739,12 +12603,24 @@ function formatConnectDiagnostics(snapshot) {
       `${prefix}[Stage 3: Toolbar Eligibility & Viewport]`,
       `platformIsMobile=${s3.platformIsMobile}, doc=${String(s3.documentId)}, mode=${String(s3.viewMode)}, livePreview=${s3.isLivePreview}`,
       `activeLeaf=${s3.isActiveLeaf}, hasFocus=${s3.hasFocus}, isDragging=${s3.isDragging}, idleEligible=${s3.idleEligible}`,
-      `validationOk=${String(s3.validationOk)}, reason=${String(s3.validationReason)}, pillHidden=${String(s3.pillHidden)}, dockHidden=${String(s3.dockHidden)}`,
+      `validationOk=${String(s3.validationOk)}, reason=${String(s3.validationReason === null ? null : sanitizeDiagnosticValidationReason(s3.validationReason) ?? "unknown")}, pillHidden=${String(s3.pillHidden)}, dockHidden=${String(s3.dockHidden)}`,
       `pillRect=${s3.pillRect ? `${Math.round(s3.pillRect.left)},${Math.round(s3.pillRect.top)} ${Math.round(s3.pillRect.width)}x${Math.round(s3.pillRect.height)}` : "null"}, visualViewport=${s3.visualViewport ? `${Math.round(s3.visualViewport.width)}x${Math.round(s3.visualViewport.height)}@${Math.round(s3.visualViewport.offsetTop)}` : "null"}, inViewport=${String(s3.pillInVisualViewport)}`,
       "",
       `${prefix}[Stage 4: Interaction Counters & Session]`,
-      `status=${s4.sessionStatus}, activeDoc=${String(s4.activeSessionDocId)}, lastPointerType=${String(s4.lastPointerType)}, lastEvent=${String(s4.lastEvent)}`,
-      `pointerDown=${s4.pointerDownCount}, pointerUp=${s4.pointerUpCount}, pointerCancel=${s4.pointerCancelCount}, selectionUpdate=${s4.selectionUpdateCount}, focus=${s4.focusCount}, blur=${s4.blurCount}, toolbarTap=${s4.toolbarTapCount}, command=${s4.commandCount}`
+      `status=${sanitizeDiagnosticSessionStatus(s4.sessionStatus)}, activeDoc=${String(s4.activeSessionDocId)}, lastPointerType=${String(sanitizePointerType(s4.lastPointerType))}, lastEvent=${String(sanitizeDiagnosticOptionalEventName(s4.lastEvent))}`,
+      `pointerDown=${s4.pointerDownCount}, pointerUp=${s4.pointerUpCount}, pointerCancel=${s4.pointerCancelCount}, selectionUpdate=${s4.selectionUpdateCount}, focus=${s4.focusCount}, blur=${s4.blurCount}, toolbarTap=${s4.toolbarTapCount}, command=${s4.commandCount}`,
+      "",
+      `${prefix}[Interaction State]`,
+      `mode=${point.interactionState.interactionMode}, ownership=${point.interactionState.effectiveOwnership}, editable=${String(point.interactionState.effectiveEditable)}, beforeEditable=${String(point.interactionState.beforeEditable)}, afterEditable=${String(point.interactionState.afterEditable)}, compartment=${String(point.interactionState.compartmentPresent)}, guard=${String(point.interactionState.guardInstalled)}, releasePending=${point.interactionState.releasePending}, pendingReleaseCount=${point.interactionState.pendingReleaseCount}, disconnectedUnverifiedCount=${point.interactionState.disconnectedUnverifiedCount}, lastTransitionOk=${String(point.interactionState.lastTransitionOk)}, lastFailureReason=${String(point.interactionState.lastFailureReason)}`,
+      "",
+      `${prefix}[Mobile Layout]`,
+      ...point.mobileLayout ? [
+        `host=${point.mobileLayout.hostClass} rect=${point.mobileLayout.hostRect ? `${Math.round(point.mobileLayout.hostRect.left)},${Math.round(point.mobileLayout.hostRect.top)}..${Math.round(point.mobileLayout.hostRect.bottom)} (${Math.round(point.mobileLayout.hostRect.width)}x${Math.round(point.mobileLayout.hostRect.height)})` : "null"}`,
+        `containingBlock=${String(point.mobileLayout.containingBlockClass)} rect=${point.mobileLayout.containingBlockRect ? `${Math.round(point.mobileLayout.containingBlockRect.left)},${Math.round(point.mobileLayout.containingBlockRect.top)}..${Math.round(point.mobileLayout.containingBlockRect.bottom)} (${Math.round(point.mobileLayout.containingBlockRect.width)}x${Math.round(point.mobileLayout.containingBlockRect.height)})` : "null"}`,
+        `windowInnerH=${String(point.mobileLayout.windowInnerHeight)} fallback=${String(point.mobileLayout.fallbackSource)} appliedBottom=${String(point.mobileLayout.appliedDockBottom)}`,
+        `cssInsets safeBottom=${String(point.mobileLayout.cssInsets.safeAreaBottom)} mobileNavbarH=${String(point.mobileLayout.cssInsets.mobileNavbarHeight)} navbarH=${String(point.mobileLayout.cssInsets.navbarHeight)}`,
+        `obstructions(${point.mobileLayout.detectedObstructions.length})=${point.mobileLayout.detectedObstructions.length === 0 ? "none" : point.mobileLayout.detectedObstructions.map((o) => `[${o.source}:${o.className}@${o.top}..${o.bottom}]`).join(" ")}`
+      ] : ["desktop / unavailable"]
     ];
   };
   const lines = [
@@ -5765,7 +12641,26 @@ function formatConnectDiagnostics(snapshot) {
     lines.push("no events recorded");
   } else {
     for (const ev of snapshot.recentEvents) {
-      lines.push(`${ev.timestamp} ${ev.event} ptr=${String(ev.pointerType)} domLen=${ev.domTextLength} cm=${String(ev.cmFrom)}:${String(ev.cmTo)}(${String(ev.cmTextLength)}) focus=${ev.hasFocus} drag=${ev.isDragging} elig=${ev.idleEligible} pillHidden=${String(ev.pillHidden)} dockHidden=${String(ev.dockHidden)} inVP=${String(ev.pillInVisualViewport)} reason=${String(ev.validationReason)} status=${ev.sessionStatus}`);
+      const cleanEv = sanitizeDiagnosticEventEntry(ev);
+      const metaParts = [];
+      if (cleanEv.operation !== void 0)
+        metaParts.push(`op=${cleanEv.operation}`);
+      if (cleanEv.sessionId !== void 0)
+        metaParts.push(`session=${cleanEv.sessionId}`);
+      if (cleanEv.mutationOutcome !== void 0)
+        metaParts.push(`outcome=${cleanEv.mutationOutcome}`);
+      if (cleanEv.mutationReason !== void 0)
+        metaParts.push(`mutReason=${cleanEv.mutationReason}`);
+      if (cleanEv.authoritativeAvailable !== void 0) {
+        metaParts.push(`authAvail=${String(cleanEv.authoritativeAvailable)}(${String(cleanEv.authoritativeSource ?? "none")})`);
+      }
+      if (cleanEv.exceptionOccurred !== void 0) {
+        metaParts.push(`exc=${String(cleanEv.exceptionOccurred)}`);
+      }
+      if (cleanEv.errorCode !== void 0)
+        metaParts.push(`errCode=${cleanEv.errorCode}`);
+      const metaSuffix = metaParts.length > 0 ? ` ${metaParts.join(" ")}` : "";
+      lines.push(`${cleanEv.timestamp} ${cleanEv.event} ptr=${String(cleanEv.pointerType)} domLen=${cleanEv.domTextLength} cm=${String(cleanEv.cmFrom)}:${String(cleanEv.cmTo)}(${String(cleanEv.cmTextLength)}) focus=${cleanEv.hasFocus} drag=${cleanEv.isDragging} elig=${cleanEv.idleEligible} pillHidden=${String(cleanEv.pillHidden)} dockHidden=${String(cleanEv.dockHidden)} inVP=${String(cleanEv.pillInVisualViewport)} reason=${String(cleanEv.validationReason)} status=${cleanEv.sessionStatus}${metaSuffix}`);
     }
   }
   return lines.join("\n");
@@ -5835,15 +12730,52 @@ function evaluateMarginBoxRecommendation(docText, source, target, style, presets
   };
 }
 function computeMobileDockBottomOffset(params) {
-  const baseGap = params.baseGap ?? 12;
-  const hostHeight = Math.max(0, params.hostBottom - params.hostTop);
   const visibleBottom = params.visualViewportOffsetTop + params.visualViewportHeight;
   const occludedBottom = Math.max(0, params.hostBottom - visibleBottom);
-  const keyboardOccluded = occludedBottom > 20;
-  const rawBottom = keyboardOccluded ? occludedBottom + baseGap : baseGap;
-  const maxBottom = Math.max(baseGap, hostHeight - 48);
-  const bottomPx = Math.round(Math.max(baseGap, Math.min(rawBottom, maxBottom)));
-  return { bottomPx, keyboardOccluded };
+  const keyboardOccluded = occludedBottom > 20 || typeof params.windowInnerHeight === "number" && params.windowInnerHeight - visibleBottom > 120;
+  const validObstructions = (params.obstructionTops ?? []).filter((top) => Number.isFinite(top) && top > params.hostTop && top < params.hostBottom);
+  if (keyboardOccluded) {
+    const keyboardGap = params.baseGap ?? 8;
+    let usableBottom = Math.min(params.hostBottom, visibleBottom);
+    for (const top of validObstructions) {
+      usableBottom = Math.min(usableBottom, top);
+    }
+    const bottomPx = Math.ceil(Math.max(keyboardGap, params.hostBottom - usableBottom + keyboardGap));
+    return {
+      bottomPx,
+      cssBottom: `${bottomPx}px`,
+      keyboardOccluded: true,
+      fallbackSource: "keyboard_viewport"
+    };
+  }
+  const closedGap = params.closedBaseGap ?? 10;
+  if (validObstructions.length > 0) {
+    let usableBottom = Math.min(params.hostBottom, visibleBottom);
+    for (const top of validObstructions) {
+      usableBottom = Math.min(usableBottom, top);
+    }
+    const bottomPx = Math.ceil(Math.max(closedGap, params.hostBottom - usableBottom + closedGap));
+    return {
+      bottomPx,
+      cssBottom: `${bottomPx}px`,
+      keyboardOccluded: false,
+      fallbackSource: "measured_chrome"
+    };
+  }
+  if (visibleBottom - params.hostBottom >= 24) {
+    return {
+      bottomPx: closedGap,
+      cssBottom: `${closedGap}px`,
+      keyboardOccluded: false,
+      fallbackSource: "host_above_chrome"
+    };
+  }
+  return {
+    bottomPx: null,
+    cssBottom: "calc(10px + var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)) + var(--mobile-navbar-height, var(--navbar-height, 56px)))",
+    keyboardOccluded: false,
+    fallbackSource: "css_fallback"
+  };
 }
 function presetToConnectStyle(preset) {
   return {
@@ -5915,6 +12847,7 @@ var ConnectionStateMachine = class {
     const session = {
       status: "source_selected",
       sessionId: this.nextSessionId++,
+      originMode: params.originMode ?? "normal",
       documentId: params.documentId,
       docRevision: 0,
       sourceFrom: params.from,
@@ -5941,13 +12874,13 @@ var ConnectionStateMachine = class {
       };
     }
     const nextIsBox = isBoxStyle(style);
-    const excludedRanges = getExcludedMarkdownRanges(docText);
-    const tokens = scanDocumentArrowTokens(docText);
+    const snapshot = analyzeDocumentSnapshot(docText);
     const sourceCheck = validateConnectRange(docText, { from: this.state.sourceFrom, to: this.state.sourceTo }, {
       isBox: nextIsBox,
       extraExcluded: isRangeExcluded?.(this.state.sourceFrom, this.state.sourceTo),
-      tokens,
-      excludedRanges
+      tokens: snapshot.tokens,
+      excludedRanges: snapshot.excludedRanges,
+      snapshot
     });
     if (!sourceCheck.ok) {
       return {
@@ -5983,6 +12916,177 @@ var ConnectionStateMachine = class {
     return this.selectStyle(nextStyle, docText, isRangeExcluded);
   }
   handleDocumentChange(changeDesc, nextDocText, isRangeExcluded) {
+    if (this.state.status === "reconnecting") {
+      const remapSingleSnapshot = (snap) => {
+        let touched = false;
+        changeDesc.iterChangedRanges((fromA, toA) => {
+          if (fromA < snap.to && toA > snap.from) {
+            touched = true;
+          }
+        });
+        if (touched)
+          return null;
+        const nextFrom2 = changeDesc.mapPos(snap.from, 1);
+        const nextTo2 = changeDesc.mapPos(snap.to, -1);
+        if (nextFrom2 < 0 || nextTo2 > nextDocText.length || nextFrom2 >= nextTo2 || nextDocText.slice(nextFrom2, nextTo2) !== snap.raw || isRangeInUnsafeMarkdown(nextDocText, nextFrom2, nextTo2) || isRangeExcluded?.(nextFrom2, nextTo2)) {
+          return null;
+        }
+        return { from: nextFrom2, to: nextTo2, raw: snap.raw };
+      };
+      const remapSnapshots = (snaps) => {
+        const remapped = [];
+        for (const snap of snaps) {
+          const nextSnap = remapSingleSnapshot(snap);
+          if (!nextSnap)
+            return null;
+          remapped.push(nextSnap);
+        }
+        return remapped;
+      };
+      const mappedRelocated = remapSnapshots(this.state.relocatedTokens);
+      const mappedStationary = remapSnapshots(this.state.stationaryTokens);
+      if (!mappedRelocated || !mappedStationary) {
+        this.cancel("source-modified");
+        return {
+          ok: false,
+          cancelled: true,
+          reason: "source-modified",
+          message: "Reconnect cancelled because an endpoint of this arrow was modified."
+        };
+      }
+      let mappedBranchRef = null;
+      if (this.state.branchRef) {
+        const bRef = this.state.branchRef;
+        const startOpen = remapSingleSnapshot(bRef.startOpen);
+        const endOpen = remapSingleSnapshot(bRef.endOpen);
+        const startClose = bRef.startClose ? remapSingleSnapshot(bRef.startClose) : null;
+        const endClose = bRef.endClose ? remapSingleSnapshot(bRef.endClose) : null;
+        if (!startOpen || !endOpen || bRef.startClose !== null && !startClose || bRef.endClose !== null && !endClose) {
+          this.cancel("source-modified");
+          return {
+            ok: false,
+            cancelled: true,
+            reason: "source-modified",
+            message: "Reconnect cancelled because the selected branch was modified."
+          };
+        }
+        mappedBranchRef = {
+          ...bRef,
+          docRevision: this.state.docRevision + 1,
+          startOpen,
+          startClose,
+          endOpen,
+          endClose
+        };
+        const branchValidation = validateBranchRefAgainstDoc(nextDocText, mappedBranchRef);
+        if (!branchValidation.valid) {
+          this.cancel("source-invalidated");
+          return {
+            ok: false,
+            cancelled: true,
+            reason: "source-invalidated",
+            message: "Reconnect cancelled because the selected branch is no longer structurally valid."
+          };
+        }
+      }
+      this.state.docRevision += 1;
+      this.state.branchRef = mappedBranchRef;
+      this.state.relocatedTokens = mappedRelocated;
+      this.state.stationaryTokens = mappedStationary;
+      this.state.relocatedOpen = this.state.relocatedOpen && mappedRelocated[0] ? mappedRelocated[0] : null;
+      this.state.relocatedClose = this.state.relocatedClose && mappedRelocated[1] ? mappedRelocated[1] : null;
+      this.state.targetFrom = null;
+      this.state.targetTo = null;
+      this.state.targetPreview = null;
+      this.state.targetValid = false;
+      this.state.targetReason = "empty-destination";
+      this.state.targetMessage = this.state.role === "source" ? "Select new source text, then choose Confirm Reconnect." : "Select new destination text, then choose Confirm Reconnect.";
+      return { ok: true, changed: true, session: this.state };
+    }
+    if (this.state.status === "selected") {
+      const remapSelectedAnchor = (snap) => {
+        let touched = false;
+        changeDesc.iterChangedRanges((fromA, toA) => {
+          if (fromA < snap.to && toA > snap.from) {
+            touched = true;
+          }
+        });
+        if (touched)
+          return null;
+        const nextFrom2 = changeDesc.mapPos(snap.from, 1);
+        const nextTo2 = changeDesc.mapPos(snap.to, -1);
+        if (nextFrom2 < 0 || nextTo2 > nextDocText.length || nextFrom2 >= nextTo2 || nextDocText.slice(nextFrom2, nextTo2) !== snap.raw) {
+          return null;
+        }
+        return { from: nextFrom2, to: nextTo2, raw: snap.raw };
+      };
+      const resolved = resolveGroupBranchRefs(nextDocText, this.state.arrowId, this.state.documentId, 0);
+      if (!resolved.group || !resolved.group.start || resolved.group.ends.length === 0) {
+        this.state = { status: "idle" };
+        return { ok: true, changed: true, session: this.state };
+      }
+      const mappedSource = remapSelectedAnchor(this.state.sourceToken);
+      const mappedSourceClose = this.state.sourceCloseToken ? remapSelectedAnchor(this.state.sourceCloseToken) : null;
+      const sourceMatches = mappedSource !== null && resolved.group.start.from === mappedSource.from && resolved.group.start.to === mappedSource.to && resolved.group.start.raw === mappedSource.raw && (this.state.sourceCloseToken === null ? resolved.group.startClose === null : mappedSourceClose !== null && resolved.group.startClose !== null && resolved.group.startClose.from === mappedSourceClose.from && resolved.group.startClose.to === mappedSourceClose.to && resolved.group.startClose.raw === mappedSourceClose.raw);
+      if (!sourceMatches) {
+        this.state = { status: "idle" };
+        return { ok: true, changed: true, session: this.state };
+      }
+      let nextBranchOrdinal = null;
+      let nextBranchRef = null;
+      if (this.state.branchRef !== null || this.state.branchOrdinal !== null) {
+        const prevBranchRef = this.state.branchRef;
+        if (!prevBranchRef) {
+          this.state = { status: "idle" };
+          return { ok: true, changed: true, session: this.state };
+        }
+        const mappedEndOpen = remapSelectedAnchor(prevBranchRef.endOpen);
+        const mappedEndClose = prevBranchRef.endClose ? remapSelectedAnchor(prevBranchRef.endClose) : null;
+        const matchedBranch = mappedEndOpen !== null && (prevBranchRef.endClose === null || mappedEndClose !== null) ? resolved.branches.find((b) => b.endOpen.from === mappedEndOpen.from && b.endOpen.to === mappedEndOpen.to && b.endOpen.raw === mappedEndOpen.raw && (prevBranchRef.endClose === null ? b.endClose === null : mappedEndClose !== null && b.endClose !== null && b.endClose.from === mappedEndClose.from && b.endClose.to === mappedEndClose.to && b.endClose.raw === mappedEndClose.raw)) : void 0;
+        if (!matchedBranch || !resolved.valid) {
+          this.state = { status: "idle" };
+          return { ok: true, changed: true, session: this.state };
+        }
+        nextBranchOrdinal = matchedBranch.branchOrdinal;
+        nextBranchRef = matchedBranch;
+      } else {
+        if (resolved.group.ends.length !== this.state.targetTokens.length) {
+          this.state = { status: "idle" };
+          return { ok: true, changed: true, session: this.state };
+        }
+        for (let ti = 0; ti < this.state.targetTokens.length; ti++) {
+          const capturedTarget = this.state.targetTokens[ti];
+          const liveTarget = resolved.group.ends[ti];
+          const mappedOpen = remapSelectedAnchor(capturedTarget.open);
+          const mappedClose = capturedTarget.close ? remapSelectedAnchor(capturedTarget.close) : null;
+          const openMatches = mappedOpen !== null && liveTarget.open.from === mappedOpen.from && liveTarget.open.to === mappedOpen.to && liveTarget.open.raw === mappedOpen.raw;
+          const closeMatches = capturedTarget.close === null ? liveTarget.close === null : mappedClose !== null && liveTarget.close !== null && liveTarget.close.from === mappedClose.from && liveTarget.close.to === mappedClose.to && liveTarget.close.raw === mappedClose.raw;
+          if (!openMatches || !closeMatches) {
+            this.state = { status: "idle" };
+            return { ok: true, changed: true, session: this.state };
+          }
+        }
+      }
+      this.state = {
+        status: "selected",
+        documentId: this.state.documentId,
+        arrowId: this.state.arrowId,
+        branchOrdinal: nextBranchOrdinal,
+        branchRef: nextBranchRef,
+        groupEndCount: resolved.group.ends.length,
+        sourceOffset: resolved.group.start.from,
+        sourceToken: toTokenAnchorSnapshot(resolved.group.start),
+        sourceCloseToken: resolved.group.startClose ? toTokenAnchorSnapshot(resolved.group.startClose) : null,
+        targetOffsets: resolved.group.ends.map((e) => e.open.from),
+        targetTokens: resolved.group.ends.map((e) => ({
+          open: toTokenAnchorSnapshot(e.open),
+          close: e.close ? toTokenAnchorSnapshot(e.close) : null
+        })),
+        jumpCursor: 0,
+        isReadingView: this.state.isReadingView
+      };
+      return { ok: true, changed: true, session: this.state };
+    }
     if (this.state.status !== "source_selected") {
       return { ok: true, changed: false, session: this.state };
     }
@@ -6153,8 +13257,9 @@ var ConnectionStateMachine = class {
         message: "Select destination text before choosing Connect Here."
       };
     }
-    const sourceExcluded = Boolean(params.sourceExcluded) || isRangeInExcludedMarkdown(params.docText, sourceFrom, sourceTo);
-    const targetExcluded = Boolean(params.targetExcluded) || isRangeInExcludedMarkdown(params.docText, targetFrom, targetTo);
+    const preSnapshot = analyzeDocumentSnapshot(params.docText);
+    const sourceExcluded = Boolean(params.sourceExcluded) || isRangeInUnsafeMarkdown(params.docText, sourceFrom, sourceTo, preSnapshot);
+    const targetExcluded = Boolean(params.targetExcluded) || isRangeInUnsafeMarkdown(params.docText, targetFrom, targetTo, preSnapshot);
     if (sourceExcluded) {
       this.cancel("source-invalidated");
       return {
@@ -6197,6 +13302,535 @@ var ConnectionStateMachine = class {
   completeCommit() {
     this.state = { status: "idle" };
   }
+  selectConnection(params) {
+    if (!params.documentId) {
+      return { ok: false, message: "No active document." };
+    }
+    const resolved = resolveGroupBranchRefs(params.docText, params.arrowId, params.documentId, params.docRevision ?? 0);
+    if (!resolved.group || !resolved.group.start) {
+      return {
+        ok: false,
+        message: `Connection "${params.arrowId}" has no resolved source in this note.`
+      };
+    }
+    const endCount = resolved.group.ends.length;
+    const validOrdinal = params.branchOrdinal !== null && params.branchOrdinal >= 0 && params.branchOrdinal < resolved.branches.length ? params.branchOrdinal : endCount === 1 && resolved.branches.length === 1 ? 0 : null;
+    const branchRef = validOrdinal !== null && resolved.valid ? resolved.branches[validOrdinal] : null;
+    const session = {
+      status: "selected",
+      documentId: params.documentId,
+      arrowId: params.arrowId,
+      branchOrdinal: validOrdinal,
+      branchRef,
+      groupEndCount: endCount,
+      sourceOffset: resolved.group.start.from,
+      sourceToken: toTokenAnchorSnapshot(resolved.group.start),
+      sourceCloseToken: resolved.group.startClose ? toTokenAnchorSnapshot(resolved.group.startClose) : null,
+      targetOffsets: resolved.group.ends.map((e) => e.open.from),
+      targetTokens: resolved.group.ends.map((e) => ({
+        open: toTokenAnchorSnapshot(e.open),
+        close: e.close ? toTokenAnchorSnapshot(e.close) : null
+      })),
+      jumpCursor: validOrdinal !== null ? validOrdinal + 1 : 1,
+      isReadingView: params.isReadingView
+    };
+    this.state = session;
+    return { ok: true, session };
+  }
+  nextJumpOffset() {
+    if (this.state.status !== "selected")
+      return null;
+    const stops = [this.state.sourceOffset, ...this.state.targetOffsets];
+    if (stops.length === 0)
+      return null;
+    const idx = this.state.jumpCursor % stops.length;
+    this.state.jumpCursor = (idx + 1) % stops.length;
+    return stops[idx];
+  }
+  startReconnect(params) {
+    if (!params.isLivePreview) {
+      return {
+        ok: false,
+        reason: "not-live-preview",
+        message: "Switch to Live Preview mode to reconnect endpoints."
+      };
+    }
+    if (!params.documentId) {
+      return {
+        ok: false,
+        reason: "no-document",
+        message: "Open a note in Live Preview before reconnecting."
+      };
+    }
+    const mode = params.mode ?? "reconnect-endpoint";
+    const originMode = params.originMode ?? "normal";
+    const snapshot = analyzeDocumentSnapshot(params.docText);
+    const { tokens, blockInfo, diagnosticsReport: report } = snapshot;
+    const group = report.groups.find((g) => g.arrowId === params.arrowId);
+    if (mode === "reselect-unclosed-box") {
+      const snap = params.unclosedToken;
+      if (!snap || params.docText.slice(snap.from, snap.to) !== snap.raw) {
+        return {
+          ok: false,
+          reason: "stale-diagnostic",
+          message: "Unclosed box tag changed; refresh diagnostics."
+        };
+      }
+      const session2 = {
+        status: "reconnecting",
+        sessionId: this.nextSessionId++,
+        originMode,
+        mode,
+        role: params.role,
+        documentId: params.documentId,
+        docRevision: params.docRevision ?? 0,
+        arrowId: params.arrowId,
+        branchOrdinal: null,
+        branchRef: null,
+        isBox: true,
+        groupEndCount: group?.ends.length ?? 0,
+        relocatedOpen: snap,
+        relocatedClose: null,
+        relocatedTokens: [snap],
+        stationaryTokens: [],
+        sourcePreview: snap.raw,
+        targetFrom: null,
+        targetTo: null,
+        targetPreview: null,
+        targetValid: false,
+        targetReason: "empty-destination",
+        targetMessage: `Select text to re-wrap with ${snap.raw}...{/${params.arrowId}}.`
+      };
+      this.state = session2;
+      return { ok: true, session: session2 };
+    }
+    if (mode === "attach-missing") {
+      if (params.role === "target") {
+        if (!group || !group.start) {
+          return {
+            ok: false,
+            reason: "invalid-anchor-snapshot",
+            message: `Cannot find source for "${params.arrowId}".`
+          };
+        }
+        const isBox2 = Boolean(group.start.data.isBox);
+        const stationary = [toTokenAnchorSnapshot(group.start)];
+        if (group.startClose)
+          stationary.push(toTokenAnchorSnapshot(group.startClose));
+        const session2 = {
+          status: "reconnecting",
+          sessionId: this.nextSessionId++,
+          originMode,
+          mode,
+          role: "target",
+          documentId: params.documentId,
+          docRevision: params.docRevision ?? 0,
+          arrowId: params.arrowId,
+          branchOrdinal: null,
+          branchRef: null,
+          isBox: isBox2,
+          groupEndCount: 0,
+          relocatedOpen: null,
+          relocatedClose: null,
+          relocatedTokens: [],
+          stationaryTokens: stationary,
+          sourcePreview: group.start.raw,
+          targetFrom: null,
+          targetTo: null,
+          targetPreview: null,
+          targetValid: false,
+          targetReason: "empty-destination",
+          targetMessage: `Select destination text to attach to "${params.arrowId}".`
+        };
+        this.state = session2;
+        return { ok: true, session: session2 };
+      } else {
+        if (!group || group.start !== null || group.ends.length === 0) {
+          return {
+            ok: false,
+            reason: "invalid-anchor-snapshot",
+            message: `No orphan destinations found for "${params.arrowId}".`
+          };
+        }
+        const isBox2 = Boolean(group.ends[0]?.open.data.isBox);
+        const stationary = [];
+        for (const e of group.ends) {
+          stationary.push(toTokenAnchorSnapshot(e.open));
+          if (e.close)
+            stationary.push(toTokenAnchorSnapshot(e.close));
+        }
+        const session2 = {
+          status: "reconnecting",
+          sessionId: this.nextSessionId++,
+          originMode,
+          mode,
+          role: "source",
+          documentId: params.documentId,
+          docRevision: params.docRevision ?? 0,
+          arrowId: params.arrowId,
+          branchOrdinal: null,
+          branchRef: null,
+          isBox: isBox2,
+          groupEndCount: group.ends.length,
+          relocatedOpen: null,
+          relocatedClose: null,
+          relocatedTokens: [],
+          stationaryTokens: stationary,
+          sourcePreview: `${params.arrowId} (${group.ends.length} destination${group.ends.length === 1 ? "" : "s"})`,
+          targetFrom: null,
+          targetTo: null,
+          targetPreview: null,
+          targetValid: false,
+          targetReason: "empty-destination",
+          targetMessage: group.ends.length > 1 ? `Select new shared source for all ${group.ends.length} destinations of "${params.arrowId}".` : `Select new source text for "${params.arrowId}".`
+        };
+        this.state = session2;
+        return { ok: true, session: session2 };
+      }
+    }
+    if (!group || !group.start || group.duplicateStarts.length > 0 || group.ends.length === 0) {
+      return {
+        ok: false,
+        reason: "invalid-anchor-snapshot",
+        message: `Connection "${params.arrowId}" cannot be reconnected until structural errors are fixed.`
+      };
+    }
+    const resolved = resolveGroupBranchRefs(params.docText, params.arrowId, params.documentId, params.docRevision ?? 0, { tokens, blockInfo, snapshot });
+    if (!resolved.valid) {
+      return {
+        ok: false,
+        reason: "unclosed-box",
+        message: `Connection "${params.arrowId}" has unclosed box tags; repair them first.`
+      };
+    }
+    if (params.role === "source") {
+      const startOpen = toTokenAnchorSnapshot(group.start);
+      const startClose = group.startClose ? toTokenAnchorSnapshot(group.startClose) : null;
+      const isBox2 = Boolean(group.start.data.isBox);
+      const relocatedTokens2 = startClose ? [startOpen, startClose] : [startOpen];
+      const stationaryTokens2 = [];
+      for (const e of group.ends) {
+        stationaryTokens2.push(toTokenAnchorSnapshot(e.open));
+        if (e.close)
+          stationaryTokens2.push(toTokenAnchorSnapshot(e.close));
+      }
+      const preview2 = isBox2 && startClose ? summarizeSelectionPreview(params.docText.slice(startOpen.to, startClose.from)) : params.arrowId;
+      const session2 = {
+        status: "reconnecting",
+        sessionId: this.nextSessionId++,
+        originMode,
+        mode,
+        role: "source",
+        documentId: params.documentId,
+        docRevision: params.docRevision ?? 0,
+        arrowId: params.arrowId,
+        branchOrdinal: null,
+        branchRef: null,
+        isBox: isBox2,
+        groupEndCount: group.ends.length,
+        relocatedOpen: startOpen,
+        relocatedClose: startClose,
+        relocatedTokens: relocatedTokens2,
+        stationaryTokens: stationaryTokens2,
+        sourcePreview: preview2,
+        targetFrom: null,
+        targetTo: null,
+        targetPreview: null,
+        targetValid: false,
+        targetReason: "empty-destination",
+        targetMessage: group.ends.length > 1 ? `Moving shared source for all ${group.ends.length} targets \u2014 select new source.` : `Select new source text, then choose Confirm Reconnect.`
+      };
+      this.state = session2;
+      return { ok: true, session: session2 };
+    }
+    const requestedOrdinal = params.branchOrdinal !== void 0 && params.branchOrdinal !== null ? params.branchOrdinal : group.ends.length === 1 ? 0 : null;
+    if (requestedOrdinal === null || requestedOrdinal < 0 || requestedOrdinal >= resolved.branches.length) {
+      return {
+        ok: false,
+        reason: "stale-branch-ordinal",
+        message: "Choose a specific target branch before reconnecting."
+      };
+    }
+    const branchRef = resolved.branches[requestedOrdinal];
+    const liveCheck = validateBranchRefAgainstDoc(params.docText, branchRef, { tokens, blockInfo, snapshot });
+    if (!liveCheck.valid) {
+      return {
+        ok: false,
+        reason: liveCheck.reason ?? "invalid-anchor-snapshot",
+        message: "Selected target snapshot is stale; re-select the connection."
+      };
+    }
+    const entry = group.ends[requestedOrdinal];
+    const isBox = Boolean(entry.open.data.isBox);
+    const endOpen = toTokenAnchorSnapshot(entry.open);
+    const endClose = entry.close ? toTokenAnchorSnapshot(entry.close) : null;
+    const relocatedTokens = endClose ? [endOpen, endClose] : [endOpen];
+    const stationaryTokens = [toTokenAnchorSnapshot(group.start)];
+    if (group.startClose)
+      stationaryTokens.push(toTokenAnchorSnapshot(group.startClose));
+    for (let i = 0; i < group.ends.length; i++) {
+      if (i === requestedOrdinal)
+        continue;
+      stationaryTokens.push(toTokenAnchorSnapshot(group.ends[i].open));
+      const c = group.ends[i].close;
+      if (c)
+        stationaryTokens.push(toTokenAnchorSnapshot(c));
+    }
+    const preview = isBox && endClose ? summarizeSelectionPreview(params.docText.slice(endOpen.to, endClose.from)) : `${params.arrowId} \xB7 Target ${requestedOrdinal + 1}`;
+    const session = {
+      status: "reconnecting",
+      sessionId: this.nextSessionId++,
+      originMode,
+      mode,
+      role: "target",
+      documentId: params.documentId,
+      docRevision: params.docRevision ?? 0,
+      arrowId: params.arrowId,
+      branchOrdinal: requestedOrdinal,
+      branchRef,
+      isBox,
+      groupEndCount: group.ends.length,
+      relocatedOpen: endOpen,
+      relocatedClose: endClose,
+      relocatedTokens,
+      stationaryTokens,
+      sourcePreview: preview,
+      targetFrom: null,
+      targetTo: null,
+      targetPreview: null,
+      targetValid: false,
+      targetReason: "empty-destination",
+      targetMessage: "Select new destination text, then choose Confirm Reconnect."
+    };
+    this.state = session;
+    return { ok: true, session };
+  }
+  updateReconnectTargetSelection(params) {
+    if (this.state.status !== "reconnecting") {
+      return { ok: true, session: this.state };
+    }
+    if (!params.isLivePreview) {
+      this.cancel("left-live-preview");
+      return {
+        ok: false,
+        cancelled: true,
+        reason: "left-live-preview",
+        message: "Reconnect cancelled after leaving Live Preview."
+      };
+    }
+    if (params.documentId !== this.state.documentId) {
+      this.cancel("document-switch");
+      return {
+        ok: false,
+        cancelled: true,
+        reason: "document-switch",
+        message: "Reconnect cancelled after switching notes."
+      };
+    }
+    if (params.from === params.to) {
+      this.state.targetFrom = null;
+      this.state.targetTo = null;
+      this.state.targetPreview = null;
+      this.state.targetValid = false;
+      this.state.targetReason = "empty-destination";
+      this.state.targetMessage = this.state.role === "source" ? "Select new source text, then choose Confirm Reconnect." : "Select new destination text, then choose Confirm Reconnect.";
+      return { ok: true, session: this.state };
+    }
+    const check = validateReconnectRange(params.docText, params.from, params.to, this.state.relocatedTokens, this.state.stationaryTokens, this.state.isBox, { extraExcluded: params.targetExcluded });
+    if (!check.ok || check.from === void 0 || check.to === void 0) {
+      this.state.targetFrom = params.from;
+      this.state.targetTo = params.to;
+      this.state.targetPreview = summarizeSelectionPreview(params.docText.slice(params.from, params.to));
+      this.state.targetValid = false;
+      this.state.targetReason = check.reason ?? "invalid-range";
+      this.state.targetMessage = check.message ?? "Invalid destination selection.";
+      return { ok: true, session: this.state };
+    }
+    this.state.targetFrom = params.from;
+    this.state.targetTo = params.to;
+    this.state.targetPreview = summarizeSelectionPreview(params.docText.slice(check.from, check.to));
+    this.state.targetValid = true;
+    this.state.targetReason = null;
+    this.state.targetMessage = `Ready \u2192 "${this.state.targetPreview}"`;
+    return { ok: true, session: this.state };
+  }
+  prepareReconnectCommit(params) {
+    if (this.state.status !== "reconnecting") {
+      return {
+        ok: false,
+        cancelled: false,
+        reason: "not-active",
+        message: "Reconnect Mode is not active."
+      };
+    }
+    if (!params.isLivePreview) {
+      this.cancel("left-live-preview");
+      return {
+        ok: false,
+        cancelled: true,
+        reason: "left-live-preview",
+        message: "Reconnect cancelled because the editor is not in Live Preview."
+      };
+    }
+    if (params.documentId !== this.state.documentId) {
+      this.cancel("document-switch");
+      return {
+        ok: false,
+        cancelled: true,
+        reason: "document-switch",
+        message: "Reconnect cancelled because the active note changed."
+      };
+    }
+    if (params.expectedRevision !== void 0 && params.expectedRevision !== this.state.docRevision) {
+      return {
+        ok: false,
+        cancelled: false,
+        reason: "revision-mismatch",
+        message: "Document changed before Reconnect completed; re-select destination."
+      };
+    }
+    const targetFrom = params.targetFrom ?? this.state.targetFrom;
+    const targetTo = params.targetTo ?? this.state.targetTo;
+    if (targetFrom === null || targetTo === null || targetFrom === targetTo) {
+      return {
+        ok: false,
+        cancelled: false,
+        reason: "empty-destination",
+        message: "Select non-empty text before confirming reconnect."
+      };
+    }
+    if (this.state.mode === "attach-missing") {
+      if (this.state.role === "target") {
+        const built2 = buildGuidedRepairChanges(params.docText, {
+          kind: "attach-missing-target",
+          arrowId: this.state.arrowId,
+          targetFrom,
+          targetTo,
+          extraExcluded: params.targetExcluded
+        });
+        if (!built2.ok || !built2.changes) {
+          return {
+            ok: false,
+            cancelled: false,
+            reason: built2.reason ?? "invalid-range",
+            message: built2.message ?? "Cannot attach missing target."
+          };
+        }
+        return {
+          ok: true,
+          changes: built2.changes,
+          arrowId: this.state.arrowId,
+          role: "target",
+          mode: "attach-missing"
+        };
+      } else {
+        const built2 = buildGuidedRepairChanges(params.docText, {
+          kind: "attach-missing-source",
+          arrowId: this.state.arrowId,
+          targetFrom,
+          targetTo,
+          style: params.styleFallback ?? {
+            arrowType: this.state.isBox ? "margin,box" : "margin",
+            color: "#1e90ff"
+          },
+          extraExcluded: params.targetExcluded
+        });
+        if (!built2.ok || !built2.changes) {
+          return {
+            ok: false,
+            cancelled: false,
+            reason: built2.reason ?? "invalid-range",
+            message: built2.message ?? "Cannot attach missing source."
+          };
+        }
+        return {
+          ok: true,
+          changes: built2.changes,
+          arrowId: this.state.arrowId,
+          role: "source",
+          mode: "attach-missing"
+        };
+      }
+    }
+    if (this.state.mode === "reselect-unclosed-box") {
+      if (!this.state.relocatedOpen) {
+        return {
+          ok: false,
+          cancelled: false,
+          reason: "stale-diagnostic",
+          message: "Broken box token snapshot missing."
+        };
+      }
+      const built2 = buildGuidedRepairChanges(params.docText, {
+        kind: "reselect-unclosed-box",
+        arrowId: this.state.arrowId,
+        token: this.state.relocatedOpen,
+        targetFrom,
+        targetTo,
+        extraExcluded: params.targetExcluded
+      });
+      if (!built2.ok || !built2.changes) {
+        return {
+          ok: false,
+          cancelled: false,
+          reason: built2.reason ?? "invalid-range",
+          message: built2.message ?? "Cannot re-wrap box text."
+        };
+      }
+      return {
+        ok: true,
+        changes: built2.changes,
+        arrowId: this.state.arrowId,
+        role: this.state.role,
+        mode: "reselect-unclosed-box"
+      };
+    }
+    if (this.state.role === "target" && this.state.branchRef) {
+      const check = validateBranchRefAgainstDoc(params.docText, this.state.branchRef);
+      if (!check.valid) {
+        this.cancel("source-stale");
+        return {
+          ok: false,
+          cancelled: true,
+          reason: check.reason ?? "invalid-anchor-snapshot",
+          message: "Reconnect cancelled because the selected branch changed."
+        };
+      }
+    }
+    if (!this.state.relocatedOpen) {
+      return {
+        ok: false,
+        cancelled: false,
+        reason: "invalid-anchor-snapshot",
+        message: "Relocated anchor snapshot is missing."
+      };
+    }
+    const built = buildReconnectArrowChanges(params.docText, {
+      arrowId: this.state.arrowId,
+      role: this.state.role,
+      relocatedOpen: this.state.relocatedOpen,
+      relocatedClose: this.state.relocatedClose,
+      newFrom: targetFrom,
+      newTo: targetTo,
+      extraExcluded: params.targetExcluded
+    });
+    if (!built.ok || !built.changes) {
+      return {
+        ok: false,
+        cancelled: false,
+        reason: built.reason ?? "post-validation-failed",
+        message: built.message ?? "Cannot reconnect to this destination."
+      };
+    }
+    return {
+      ok: true,
+      changes: built.changes,
+      relocatedExpectedOffset: built.relocatedExpectedOffset,
+      arrowId: this.state.arrowId,
+      role: this.state.role,
+      mode: "reconnect-endpoint"
+    };
+  }
   cancel(_reason = "user-cancel") {
     if (this.state.status === "idle") {
       return false;
@@ -6205,25 +13839,127 @@ var ConnectionStateMachine = class {
     return true;
   }
 };
+function executeReconnectCommit(machine, editor, params) {
+  const prepared = machine.prepareReconnectCommit(params);
+  if (!prepared.ok) {
+    return prepared;
+  }
+  const identityCheck = params.identity ?? {
+    expectedDocumentId: params.documentId,
+    expectedDocText: params.docText,
+    requireNotComposing: true
+  };
+  const outcome = applyAtomicTextChangesWithOutcome(editor, prepared.changes, identityCheck);
+  if (outcome.status === "INDETERMINATE") {
+    machine.cancel("mutation-indeterminate");
+    return {
+      ok: false,
+      cancelled: true,
+      reason: "mutation-indeterminate",
+      message: "Reconnect outcome could not be verified; operation stopped without retrying. Please review the note.",
+      mutationOutcome: outcome
+    };
+  }
+  if (outcome.status !== "COMMITTED") {
+    if (outcome.reason === "ime-composing") {
+      return {
+        ok: false,
+        cancelled: false,
+        reason: "ime-composing",
+        message: "Finish IME composition before reconnecting endpoint.",
+        mutationOutcome: outcome
+      };
+    }
+    if (outcome.reason === "stale-revision" || outcome.reason === "authoritative-identity-changed") {
+      machine.cancel("source-modified");
+      return {
+        ok: false,
+        cancelled: true,
+        reason: outcome.reason,
+        message: "Note changed before reconnect commit; cancelled cleanly.",
+        mutationOutcome: outcome
+      };
+    }
+    return {
+      ok: false,
+      cancelled: false,
+      reason: "atomic-unavailable",
+      message: "Cannot reconnect endpoint: atomic editor transaction is unavailable.",
+      mutationOutcome: outcome
+    };
+  }
+  const updatedDocText = editor.getValue();
+  let resolvedBranchOrdinal = null;
+  if (prepared.mode === "reconnect-endpoint" && prepared.role === "target" && prepared.relocatedExpectedOffset !== void 0) {
+    const postRefs = resolveGroupBranchRefs(updatedDocText, prepared.arrowId, params.documentId ?? "", 0);
+    const matched = postRefs.branches.find((b) => b.endOpen.from === prepared.relocatedExpectedOffset);
+    resolvedBranchOrdinal = matched ? matched.branchOrdinal : null;
+  }
+  machine.completeCommit();
+  return {
+    ok: true,
+    arrowId: prepared.arrowId,
+    role: prepared.role,
+    mode: prepared.mode,
+    resolvedBranchOrdinal,
+    mutationOutcome: outcome
+  };
+}
 function executeConnectCommit(machine, editor, params) {
   const prepared = machine.prepareCommit(params);
   if (!prepared.ok) {
     return prepared;
   }
-  const applied = applyAtomicTextChanges(editor, prepared.changes);
-  if (!applied) {
+  const identityCheck = params.identity ?? {
+    expectedDocumentId: params.documentId,
+    expectedDocText: params.docText,
+    requireNotComposing: true
+  };
+  const outcome = applyAtomicTextChangesWithOutcome(editor, prepared.changes, identityCheck);
+  if (outcome.status === "INDETERMINATE") {
+    machine.cancel("mutation-indeterminate");
+    return {
+      ok: false,
+      cancelled: true,
+      reason: "mutation-indeterminate",
+      message: "Arrow creation outcome could not be verified; operation stopped without retrying. Please review the note.",
+      mutationOutcome: outcome
+    };
+  }
+  if (outcome.status !== "COMMITTED") {
+    if (outcome.reason === "ime-composing") {
+      return {
+        ok: false,
+        cancelled: false,
+        reason: "ime-composing",
+        message: "Finish IME composition before connecting arrows.",
+        mutationOutcome: outcome
+      };
+    }
+    if (outcome.reason === "stale-revision" || outcome.reason === "authoritative-identity-changed") {
+      machine.cancel("source-modified");
+      return {
+        ok: false,
+        cancelled: true,
+        reason: outcome.reason,
+        message: "Note changed before commit; Connect Mode cancelled cleanly.",
+        mutationOutcome: outcome
+      };
+    }
     return {
       ok: false,
       cancelled: false,
       reason: "atomic-unavailable",
-      message: "Cannot create arrow: atomic editor transaction is unavailable."
+      message: "Cannot create arrow: atomic editor transaction is unavailable.",
+      mutationOutcome: outcome
     };
   }
   machine.completeCommit();
   return {
     ok: true,
     arrowId: prepared.arrowId,
-    isBox: prepared.isBox
+    isBox: prepared.isBox,
+    mutationOutcome: outcome
   };
 }
 function commitWithLiveSelection(machine, editor, params) {
@@ -6262,13 +13998,14 @@ function commitWithLiveSelection(machine, editor, params) {
     expectedRevision,
     sourceExcluded: params.sourceExcluded,
     targetExcluded: params.targetExcluded,
-    defaultLabelOrientation: params.defaultLabelOrientation
+    defaultLabelOrientation: params.defaultLabelOrientation,
+    identity: params.identity
   });
 }
-var setConnectHighlightEffect = import_state3.StateEffect.define();
-var connectHighlightField = import_state3.StateField.define({
+var setConnectHighlightEffect = import_state4.StateEffect.define();
+var connectHighlightField = import_state4.StateField.define({
   create() {
-    return import_view3.Decoration.none;
+    return import_view4.Decoration.none;
   },
   update(decos, tr) {
     let next = decos.map(tr.changes);
@@ -6276,32 +14013,126 @@ var connectHighlightField = import_state3.StateField.define({
       if (effect.is(setConnectHighlightEffect)) {
         const val = effect.value;
         if (val && val.from >= 0 && val.to > val.from && val.to <= tr.state.doc.length) {
-          next = import_view3.Decoration.set([
-            import_view3.Decoration.mark({
+          next = import_view4.Decoration.set([
+            import_view4.Decoration.mark({
               class: "more-arrows-connect-source"
             }).range(val.from, val.to)
           ]);
         } else {
-          next = import_view3.Decoration.none;
+          next = import_view4.Decoration.none;
         }
       }
     }
     return next;
   },
-  provide: (field) => import_view3.EditorView.decorations.from(field)
+  provide: (field) => import_view4.EditorView.decorations.from(field)
 });
+var MOBILE_CHROME_SELECTOR = ".mobile-toolbar, .mobile-navbar, .mobile-navbar-action, .workspace-tab-header-container-bottom, [class*='mobile-navbar'], [class*='mobile-toolbar'], [class*='tab-bar']";
+var MOBILE_EXCLUDED_CLASSES = [
+  "more-arrows-connect-pill",
+  "more-arrows-connect-dock",
+  "more-arrows-svg",
+  "menu",
+  "modal-container",
+  "modal",
+  "popover",
+  "notice-container",
+  "suggestion-container",
+  "tooltip"
+];
+function toMobileLayoutRectSnapshot(rect) {
+  if (!rect || !Number.isFinite(rect.left) || !Number.isFinite(rect.top)) {
+    return null;
+  }
+  const width = Number.isFinite(rect.width) ? rect.width : 0;
+  const height = Number.isFinite(rect.height) ? rect.height : 0;
+  const right = typeof rect.right === "number" && Number.isFinite(rect.right) ? rect.right : rect.left + width;
+  const bottom = typeof rect.bottom === "number" && Number.isFinite(rect.bottom) ? rect.bottom : rect.top + height;
+  return {
+    left: Math.round(rect.left),
+    top: Math.round(rect.top),
+    right: Math.round(right),
+    bottom: Math.round(bottom),
+    width: Math.round(width),
+    height: Math.round(height)
+  };
+}
+function summarizeDomClassName(el) {
+  if (!el)
+    return "";
+  const raw = typeof el.className === "string" ? el.className : "";
+  return raw.trim().replace(/\s+/g, " ").slice(0, 80);
+}
+function readMobileCssInsets(fallbackEl) {
+  if (typeof window === "undefined" || typeof window.getComputedStyle !== "function" || typeof document === "undefined") {
+    return { safeAreaBottom: null, mobileNavbarHeight: null, navbarHeight: null };
+  }
+  const target = document.documentElement ?? document.body ?? fallbackEl;
+  if (!target) {
+    return { safeAreaBottom: null, mobileNavbarHeight: null, navbarHeight: null };
+  }
+  try {
+    const style = window.getComputedStyle(target);
+    const readVar = (name) => {
+      if (!style || typeof style.getPropertyValue !== "function")
+        return null;
+      const val = style.getPropertyValue(name)?.trim() ?? "";
+      return val.length > 0 ? val.slice(0, 48) : null;
+    };
+    return {
+      safeAreaBottom: readVar("--safe-area-inset-bottom"),
+      mobileNavbarHeight: readVar("--mobile-navbar-height"),
+      navbarHeight: readVar("--navbar-height")
+    };
+  } catch {
+    return { safeAreaBottom: null, mobileNavbarHeight: null, navbarHeight: null };
+  }
+}
+function isAncestorOrSameElement(candidate, target) {
+  let cur = target;
+  let steps = 0;
+  while (cur && steps < 64) {
+    if (cur === candidate)
+      return true;
+    cur = cur.parentElement;
+    steps += 1;
+  }
+  return false;
+}
+function elementHasExcludedOverlayClass(el) {
+  let cur = el;
+  let steps = 0;
+  while (cur && steps < 64) {
+    const rawClass = typeof cur.className === "string" ? cur.className : "";
+    const tokens = rawClass ? rawClass.split(/\s+/) : [];
+    for (const cls of MOBILE_EXCLUDED_CLASSES) {
+      if (cur.classList?.contains?.(cls) || tokens.includes(cls)) {
+        return true;
+      }
+    }
+    cur = cur.parentElement;
+    steps += 1;
+  }
+  return false;
+}
 var FloatingConnectToolbar = class {
   constructor(hostEl, view, callbacks) {
     this.presetButtons = /* @__PURE__ */ new Map();
     this.latestPresetsById = /* @__PURE__ */ new Map();
     this.lastPresetsSignature = "";
     this.attachedVisualViewport = null;
+    this.chromeResizeObserver = null;
+    this.observedChrome = /* @__PURE__ */ new Set();
+    this.isDestroyed = false;
+    this.settledTimers = /* @__PURE__ */ new Set();
+    this.settledRafId = null;
+    this.lastMobileLayoutSnapshot = null;
     this.preventFocusLoss = (ev) => {
       ev.preventDefault();
       this.callbacks.onToolbarPointerDown?.();
     };
     this.handleViewportChange = () => {
-      this.updateMobileDockPosition();
+      this.scheduleSettledMobileDockUpdate();
     };
     this.hostEl = hostEl;
     this.currentView = view;
@@ -6319,7 +14150,9 @@ var FloatingConnectToolbar = class {
     this.pillBtn.addEventListener("click", (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
-      this.callbacks.onStartConnect(this.currentView);
+      if (this.currentView) {
+        this.callbacks.onStartConnect(this.currentView);
+      }
     });
     this.pillEl.appendChild(this.pillBtn);
     this.dockEl = document.createElement("div");
@@ -6386,11 +14219,42 @@ var FloatingConnectToolbar = class {
     });
     this.actionsEl.appendChild(this.commitBtn);
     this.actionsEl.appendChild(this.cancelBtn);
+    const makeActionButton = (text, cls, onClick) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = cls;
+      btn.textContent = text;
+      btn.addEventListener("pointerdown", this.preventFocusLoss);
+      btn.addEventListener("mousedown", this.preventFocusLoss);
+      btn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        onClick();
+      });
+      return btn;
+    };
+    this.selectedActionsEl = document.createElement("div");
+    this.selectedActionsEl.className = "more-arrows-selected-actions is-hidden";
+    this.jumpBtn = makeActionButton("Jump \u2194", "more-arrows-selected-btn mod-cta", () => this.callbacks.onJumpSelected());
+    this.moveSourceBtn = makeActionButton("Move Source", "more-arrows-selected-btn", () => this.callbacks.onMoveSourceSelected());
+    this.moveTargetBtn = makeActionButton("Move Target", "more-arrows-selected-btn", () => this.callbacks.onMoveTargetSelected());
+    this.editBtn = makeActionButton("Edit", "more-arrows-selected-btn", () => this.callbacks.onEditSelected());
+    this.deleteBtn = makeActionButton("Delete\u2026", "more-arrows-selected-btn mod-warning", () => this.callbacks.onDeleteSelected());
+    this.manageBtn = makeActionButton("Manage", "more-arrows-selected-btn", () => this.callbacks.onOpenManagerSelected());
+    this.closeSelectedBtn = makeActionButton("\xD7", "more-arrows-selected-btn more-arrows-selected-close", () => this.callbacks.onCancelConnect());
+    this.selectedActionsEl.appendChild(this.jumpBtn);
+    this.selectedActionsEl.appendChild(this.moveSourceBtn);
+    this.selectedActionsEl.appendChild(this.moveTargetBtn);
+    this.selectedActionsEl.appendChild(this.editBtn);
+    this.selectedActionsEl.appendChild(this.deleteBtn);
+    this.selectedActionsEl.appendChild(this.manageBtn);
+    this.selectedActionsEl.appendChild(this.closeSelectedBtn);
     this.dockEl.appendChild(this.statusEl);
     this.dockEl.appendChild(this.presetsRowEl);
     this.dockEl.appendChild(this.fallbackBadgeEl);
     this.dockEl.appendChild(this.routeHintEl);
     this.dockEl.appendChild(this.actionsEl);
+    this.dockEl.appendChild(this.selectedActionsEl);
     this.hostEl.appendChild(this.pillEl);
     this.hostEl.appendChild(this.dockEl);
     const vv = typeof window !== "undefined" ? window.visualViewport : void 0;
@@ -6398,6 +14262,14 @@ var FloatingConnectToolbar = class {
       this.attachedVisualViewport = vv;
       vv.addEventListener("resize", this.handleViewportChange);
       vv.addEventListener("scroll", this.handleViewportChange);
+    }
+    if (import_obsidian5.Platform.isMobile && typeof window !== "undefined") {
+      window.addEventListener("resize", this.handleViewportChange);
+      window.addEventListener("orientationchange", this.handleViewportChange);
+      if (typeof ResizeObserver !== "undefined") {
+        this.chromeResizeObserver = new ResizeObserver(this.handleViewportChange);
+        this.chromeResizeObserver.observe(this.hostEl);
+      }
     }
   }
   setView(view) {
@@ -6422,37 +14294,183 @@ var FloatingConnectToolbar = class {
     };
     return isInside(this.pillEl) || isInside(this.dockEl);
   }
+  cancelSettledUpdates() {
+    for (const timerId of this.settledTimers) {
+      if (typeof window !== "undefined" && typeof window.clearTimeout === "function") {
+        window.clearTimeout(timerId);
+      }
+    }
+    this.settledTimers.clear();
+    if (this.settledRafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(this.settledRafId);
+    }
+    this.settledRafId = null;
+  }
+  scheduleSettledMobileDockUpdate() {
+    if (this.isDestroyed || !import_obsidian5.Platform.isMobile)
+      return;
+    this.updateMobileDockPosition();
+    if (this.pillEl.classList.contains("is-hidden") && this.dockEl.classList.contains("is-hidden")) {
+      return;
+    }
+    this.cancelSettledUpdates();
+    if (typeof requestAnimationFrame === "function") {
+      this.settledRafId = requestAnimationFrame(() => {
+        this.settledRafId = null;
+        if (!this.isDestroyed)
+          this.updateMobileDockPosition();
+      });
+    }
+    if (typeof window !== "undefined" && typeof window.setTimeout === "function") {
+      for (const delay of [180, 340]) {
+        const id = window.setTimeout(() => {
+          this.settledTimers.delete(id);
+          if (!this.isDestroyed)
+            this.updateMobileDockPosition();
+        }, delay);
+        this.settledTimers.add(id);
+      }
+    }
+  }
   hideAll() {
+    this.cancelSettledUpdates();
     this.pillEl.classList.add("is-hidden");
     this.dockEl.classList.add("is-hidden");
     this.routeHintEl.classList.add("is-hidden");
     this.pillEl.style.bottom = "";
     this.dockEl.style.bottom = "";
   }
+  getMobileLayoutSnapshot() {
+    return this.lastMobileLayoutSnapshot;
+  }
   updateMobileDockPosition() {
-    if (!import_obsidian5.Platform.isMobile) {
+    if (this.isDestroyed || !import_obsidian5.Platform.isMobile) {
       this.pillEl.style.bottom = "";
       this.dockEl.style.bottom = "";
       return;
     }
-    const vv = typeof window !== "undefined" ? window.visualViewport : void 0;
-    if (!vv || typeof vv.height !== "number" || typeof this.hostEl.getBoundingClientRect !== "function") {
+    const pillHidden = this.pillEl.classList.contains("is-hidden");
+    const dockHidden = this.dockEl.classList.contains("is-hidden");
+    if (pillHidden && dockHidden)
       return;
-    }
+    if (typeof window === "undefined" || typeof this.hostEl.getBoundingClientRect !== "function")
+      return;
     const hostRect = this.hostEl.getBoundingClientRect();
-    if (hostRect.height <= 0) {
+    const activeEl = !dockHidden ? this.dockEl : this.pillEl;
+    const offsetParentCandidate = activeEl.offsetParent;
+    const containingEl = offsetParentCandidate && typeof offsetParentCandidate.getBoundingClientRect === "function" ? offsetParentCandidate : this.hostEl;
+    const containingRect = containingEl.getBoundingClientRect();
+    if (containingRect.height <= 0 || containingRect.width <= 0)
       return;
+    const vv = window.visualViewport;
+    const viewportTop = vv?.offsetTop ?? 0;
+    const viewportHeight = vv?.height ?? (window.innerHeight || containingRect.bottom);
+    const viewportBottom = viewportTop + viewportHeight;
+    const windowInnerHeight = typeof window.innerHeight === "number" ? window.innerHeight : null;
+    const selectorChrome = typeof document !== "undefined" && typeof document.querySelectorAll === "function" ? Array.from(document.querySelectorAll(MOBILE_CHROME_SELECTOR)) : [];
+    if (this.chromeResizeObserver) {
+      for (const el of this.observedChrome) {
+        if (!selectorChrome.includes(el)) {
+          this.chromeResizeObserver.unobserve(el);
+          this.observedChrome.delete(el);
+        }
+      }
+      for (const el of selectorChrome) {
+        if (!isAncestorOrSameElement(el, this.hostEl) && !isAncestorOrSameElement(el, containingEl) && !isAncestorOrSameElement(this.hostEl, el) && !elementHasExcludedOverlayClass(el) && !this.observedChrome.has(el)) {
+          this.chromeResizeObserver.observe(el);
+          this.observedChrome.add(el);
+        }
+      }
     }
-    const { bottomPx, keyboardOccluded } = computeMobileDockBottomOffset({
-      hostTop: hostRect.top,
-      hostBottom: hostRect.bottom,
-      visualViewportHeight: vv.height,
-      visualViewportOffsetTop: vv.offsetTop ?? 0,
-      baseGap: 12
+    const candidates = [];
+    const seenEls = /* @__PURE__ */ new Set();
+    for (const el of selectorChrome) {
+      if (!seenEls.has(el)) {
+        seenEls.add(el);
+        candidates.push({ el, source: "selector" });
+      }
+    }
+    if (typeof document !== "undefined" && typeof document.elementsFromPoint === "function") {
+      const xFractions = [0.25, 0.5, 0.75];
+      const yOffsets = [12, 32, 52, 72];
+      for (const frac of xFractions) {
+        const px = containingRect.left + containingRect.width * frac;
+        for (const off of yOffsets) {
+          const py = viewportBottom - off;
+          if (py < containingRect.top || py >= viewportBottom)
+            continue;
+          try {
+            const stack = document.elementsFromPoint(px, py) ?? [];
+            for (const el of stack) {
+              if (!seenEls.has(el)) {
+                seenEls.add(el);
+                candidates.push({ el, source: "elementsFromPoint" });
+              }
+            }
+          } catch {
+          }
+        }
+      }
+    }
+    const obstructionTops = [];
+    const detectedObstructions = [];
+    for (const { el, source } of candidates) {
+      if (isAncestorOrSameElement(el, this.hostEl) || isAncestorOrSameElement(el, containingEl) || isAncestorOrSameElement(this.hostEl, el) || elementHasExcludedOverlayClass(el)) {
+        continue;
+      }
+      const style = typeof window.getComputedStyle === "function" ? window.getComputedStyle(el) : null;
+      if (style?.display === "none" || style?.visibility === "hidden" || style?.opacity === "0" || typeof style?.opacity === "string" && parseFloat(style.opacity) === 0) {
+        continue;
+      }
+      if (typeof el.getBoundingClientRect !== "function")
+        continue;
+      const r = el.getBoundingClientRect();
+      const rectBottom = typeof r.bottom === "number" ? r.bottom : r.top + r.height;
+      const rectRight = typeof r.right === "number" ? r.right : r.left + r.width;
+      if (r.width <= 0 || r.height <= 0 || r.height > viewportHeight * 0.45 || rectRight <= containingRect.left || r.left >= containingRect.right || rectBottom <= Math.max(containingRect.top, viewportTop) || r.top >= viewportBottom || r.top >= containingRect.bottom || rectBottom < viewportBottom - 120) {
+        continue;
+      }
+      obstructionTops.push(r.top);
+      if (detectedObstructions.length < 8) {
+        detectedObstructions.push({
+          source,
+          className: summarizeDomClassName(el),
+          top: Math.round(r.top),
+          bottom: Math.round(rectBottom),
+          height: Math.round(r.height)
+        });
+      }
+    }
+    const offsetResult = computeMobileDockBottomOffset({
+      hostTop: containingRect.top,
+      hostBottom: containingRect.bottom,
+      visualViewportHeight: viewportHeight,
+      visualViewportOffsetTop: viewportTop,
+      windowInnerHeight: windowInnerHeight ?? void 0,
+      obstructionTops,
+      baseGap: 8,
+      closedBaseGap: 10
     });
-    const nextBottom = keyboardOccluded ? `${bottomPx}px` : "";
-    this.pillEl.style.bottom = !this.pillEl.classList.contains("is-hidden") ? nextBottom : "";
-    this.dockEl.style.bottom = !this.dockEl.classList.contains("is-hidden") ? nextBottom : "";
+    const nextBottom = offsetResult.cssBottom;
+    this.pillEl.style.bottom = !pillHidden ? nextBottom : "";
+    this.dockEl.style.bottom = !dockHidden ? nextBottom : "";
+    this.lastMobileLayoutSnapshot = {
+      hostClass: summarizeDomClassName(this.hostEl),
+      hostRect: toMobileLayoutRectSnapshot(hostRect),
+      containingBlockClass: summarizeDomClassName(containingEl) || null,
+      containingBlockRect: toMobileLayoutRectSnapshot(containingRect),
+      visualViewport: vv && typeof vv.width === "number" && typeof vv.height === "number" ? {
+        width: Math.round(vv.width),
+        height: Math.round(vv.height),
+        offsetTop: Math.round(vv.offsetTop ?? 0),
+        offsetLeft: Math.round(vv.offsetLeft ?? 0)
+      } : null,
+      windowInnerHeight,
+      detectedObstructions,
+      cssInsets: readMobileCssInsets(this.hostEl),
+      fallbackSource: offsetResult.fallbackSource,
+      appliedDockBottom: nextBottom
+    };
   }
   getVisibilitySnapshot() {
     const pillHidden = this.pillEl.classList.contains("is-hidden");
@@ -6480,7 +14498,7 @@ var FloatingConnectToolbar = class {
       this.pillEl.style.left = "";
       this.pillEl.style.top = "";
       this.pillEl.classList.remove("is-hidden");
-      this.updateMobileDockPosition();
+      this.scheduleSettledMobileDockUpdate();
       return;
     }
     this.pillEl.classList.remove("is-mobile-dock");
@@ -6517,9 +14535,12 @@ var FloatingConnectToolbar = class {
     this.pillEl.style.bottom = "";
     this.dockEl.classList.remove("is-hidden");
     this.dockEl.classList.toggle("is-mobile-dock", Boolean(import_obsidian5.Platform.isMobile));
+    this.actionsEl.classList.remove("is-hidden");
+    this.selectedActionsEl.classList.add("is-hidden");
     this.sourceEl.textContent = `From: "${session.sourcePreview}"`;
     this.hintEl.textContent = session.targetMessage ?? "Select destination text";
     this.hintEl.classList.toggle("is-ready", session.targetValid);
+    this.commitBtn.textContent = "Connect Here";
     this.commitBtn.disabled = !session.targetValid;
     if (recommendation?.recommended) {
       this.routeHintEl.classList.remove("is-hidden");
@@ -6529,7 +14550,52 @@ var FloatingConnectToolbar = class {
       this.routeHintEl.classList.add("is-hidden");
     }
     this.syncPresets(presets, session.style.presetId);
-    this.updateMobileDockPosition();
+    this.scheduleSettledMobileDockUpdate();
+  }
+  showSelectedDock(session) {
+    this.pillEl.classList.add("is-hidden");
+    this.pillEl.style.bottom = "";
+    this.dockEl.classList.remove("is-hidden");
+    this.dockEl.classList.toggle("is-mobile-dock", Boolean(import_obsidian5.Platform.isMobile));
+    this.presetsRowEl.classList.add("is-hidden");
+    this.fallbackBadgeEl.classList.add("is-hidden");
+    this.routeHintEl.classList.add("is-hidden");
+    this.actionsEl.classList.add("is-hidden");
+    this.selectedActionsEl.classList.remove("is-hidden");
+    const branchText = session.groupEndCount > 1 && session.branchOrdinal !== null ? ` \xB7 Branch ${session.branchOrdinal + 1}/${session.groupEndCount}` : session.groupEndCount > 1 ? ` \xB7 ${session.groupEndCount} targets` : "";
+    this.sourceEl.textContent = `Selected: ${session.arrowId}${branchText}`;
+    this.hintEl.textContent = session.isReadingView ? "Reading View \u2014 Jump between endpoints or open Manager" : "Choose an action or Escape to clear";
+    this.hintEl.classList.remove("is-ready");
+    const readOnly = session.isReadingView;
+    this.manageBtn.textContent = "Manage";
+    this.closeSelectedBtn.textContent = "\xD7";
+    this.closeSelectedBtn.setAttribute("aria-label", "Clear connection selection");
+    this.moveSourceBtn.classList.toggle("is-hidden", readOnly);
+    this.moveTargetBtn.classList.toggle("is-hidden", readOnly);
+    this.editBtn.classList.toggle("is-hidden", readOnly);
+    this.deleteBtn.classList.toggle("is-hidden", readOnly);
+    this.manageBtn.classList.toggle("is-hidden", !readOnly);
+    this.deleteBtn.textContent = session.groupEndCount > 1 ? "Delete\u2026" : "Delete";
+    this.scheduleSettledMobileDockUpdate();
+  }
+  showReconnectDock(session) {
+    this.pillEl.classList.add("is-hidden");
+    this.pillEl.style.bottom = "";
+    this.dockEl.classList.remove("is-hidden");
+    this.dockEl.classList.toggle("is-mobile-dock", Boolean(import_obsidian5.Platform.isMobile));
+    this.presetsRowEl.classList.add("is-hidden");
+    this.fallbackBadgeEl.classList.add("is-hidden");
+    this.routeHintEl.classList.add("is-hidden");
+    this.selectedActionsEl.classList.add("is-hidden");
+    this.actionsEl.classList.remove("is-hidden");
+    const roleLabel = session.role === "source" ? "Source" : "Target";
+    const scopeLabel = session.mode === "attach-missing" ? `Attach ${roleLabel}: ${session.arrowId}` : session.mode === "reselect-unclosed-box" ? `Re-wrap Box: ${session.arrowId}` : session.role === "source" && session.groupEndCount > 1 ? `Moving Shared Source (${session.groupEndCount} targets): ${session.arrowId}` : `Moving ${roleLabel}: ${session.arrowId}`;
+    this.sourceEl.textContent = scopeLabel;
+    this.hintEl.textContent = session.targetMessage ?? "Select destination text";
+    this.hintEl.classList.toggle("is-ready", session.targetValid);
+    this.commitBtn.textContent = "Confirm Reconnect";
+    this.commitBtn.disabled = !session.targetValid;
+    this.scheduleSettledMobileDockUpdate();
   }
   clearPresetButtons() {
     for (const chip of this.presetButtons.values()) {
@@ -6592,6 +14658,15 @@ var FloatingConnectToolbar = class {
     }
   }
   destroy() {
+    this.isDestroyed = true;
+    this.cancelSettledUpdates();
+    if (typeof window !== "undefined") {
+      window.removeEventListener("resize", this.handleViewportChange);
+      window.removeEventListener("orientationchange", this.handleViewportChange);
+    }
+    this.chromeResizeObserver?.disconnect();
+    this.chromeResizeObserver = null;
+    this.observedChrome.clear();
     if (this.attachedVisualViewport && typeof this.attachedVisualViewport.removeEventListener === "function") {
       this.attachedVisualViewport.removeEventListener("resize", this.handleViewportChange);
       this.attachedVisualViewport.removeEventListener("scroll", this.handleViewportChange);
@@ -6605,27 +14680,78 @@ var FloatingConnectToolbar = class {
     this.commitBtn.removeEventListener("mousedown", this.preventFocusLoss);
     this.cancelBtn.removeEventListener("pointerdown", this.preventFocusLoss);
     this.cancelBtn.removeEventListener("mousedown", this.preventFocusLoss);
+    for (const btn of [
+      this.jumpBtn,
+      this.moveSourceBtn,
+      this.moveTargetBtn,
+      this.editBtn,
+      this.deleteBtn,
+      this.manageBtn,
+      this.closeSelectedBtn
+    ]) {
+      btn.removeEventListener("pointerdown", this.preventFocusLoss);
+      btn.removeEventListener("mousedown", this.preventFocusLoss);
+    }
     this.clearPresetButtons();
     this.latestPresetsById.clear();
     this.pillEl.remove();
     this.dockEl.remove();
   }
 };
+var EXTERNAL_VALIDATION_WAIT_TIMEOUT_MS = 1500;
+var MAX_EXTERNAL_VALIDATION_WAIT_WAVES = 8;
+var MAX_OWNERSHIP_RELEASE_RETRIES = 3;
 var ConnectionController = class {
-  constructor(app, getSettings, onArrowInserted) {
+  constructor(app, getSettings, onArrowInserted, callbacks = {}) {
     this.machine = new ConnectionStateMachine();
+    this.ownershipCompartment = new import_state4.Compartment();
+    this.ownershipByView = /* @__PURE__ */ new WeakMap();
+    this.restrictedViews = /* @__PURE__ */ new Set();
+    this.pendingReleaseViews = /* @__PURE__ */ new Map();
+    this.disconnectedUnverifiedViews = /* @__PURE__ */ new WeakSet();
+    this.disconnectedUnverifiedCount = 0;
+    this.leafModes = /* @__PURE__ */ new Map();
+    this.activeOperationMarkdownView = null;
+    this.mutationGuardExtension = createMoreArrowsMutationGuardExtension((view) => typeof view?.state?.facet === "function" ? Boolean(view.state.facet(moreArrowsMutationGuardActiveFacet)) : false);
+    this.normalOwnershipExt = [];
+    this.anchorSelectOwnershipExt = [
+      moreArrowsOwnershipFacet.of("anchor_select"),
+      this.mutationGuardExtension
+    ];
+    this.connectionBrowseOwnershipExt = [
+      import_state4.Prec.highest(import_view4.EditorView.editable.of(false)),
+      moreArrowsOwnershipFacet.of("connection_browse"),
+      this.mutationGuardExtension
+    ];
     this.activeView = null;
+    this.activeSelectedMarkdownView = null;
     this.toolbarsByHost = /* @__PURE__ */ new Map();
     this.draggingViews = /* @__PURE__ */ new WeakSet();
     this.activeDragViews = /* @__PURE__ */ new Set();
     this.debounceTimers = /* @__PURE__ */ new Map();
+    this.diagnosticsTimers = /* @__PURE__ */ new Map();
     this.blurTimers = /* @__PURE__ */ new Map();
+    this.externalValidationBySession = /* @__PURE__ */ new Map();
+    this.committingSessions = /* @__PURE__ */ new Set();
     this.lastToolbarPointerDownAt = 0;
     this.isDestroyed = false;
     this.windowListenersAttached = false;
     this.documentListenersAttached = false;
     this.diagnosticEvents = [];
     this.lastActiveSelection = null;
+    this.structuralCacheByDoc = /* @__PURE__ */ new Map();
+    this.activeDocumentDiagnosticsKey = null;
+    this.currentVisibleDiagnostics = [];
+    this.currentStructuralReport = null;
+    this.passiveTelemetry = {
+      lastScanMs: 0,
+      lastDiagnosticsMs: 0,
+      lastFilterMs: 0,
+      scanReuseHits: 0,
+      scanFullRuns: 0,
+      structuralDiagnosticCount: 0,
+      visibleDiagnosticCount: 0
+    };
     this.diagCounters = {
       pointerDownCount: 0,
       pointerUpCount: 0,
@@ -6638,11 +14764,54 @@ var ConnectionController = class {
       commandCount: 0,
       lastEvent: null
     };
+    this.handleOverlaySelectEvent = (rawEvent) => {
+      if (this.isDestroyed)
+        return;
+      const ev = rawEvent;
+      const mdView = this.findMarkdownViewForEventTarget(ev.target);
+      if (!mdView)
+        return;
+      const matches = ev.detail?.matches ?? [];
+      if (matches.length === 0)
+        return;
+      ev.preventDefault();
+      this.handleOverlaySelection(matches, ev.detail?.clientX ?? 0, ev.detail?.clientY ?? 0, mdView);
+    };
+    this.handleOverlayClearEvent = (rawEvent) => {
+      if (this.isDestroyed)
+        return;
+      const mdView = this.findMarkdownViewForEventTarget(rawEvent.target);
+      if (!mdView)
+        return;
+      if (this.machine.getState().status === "selected") {
+        rawEvent.preventDefault();
+        this.clearSelectionState();
+      }
+    };
+    this.handleDotSelectEvent = (rawEvent) => {
+      if (this.isDestroyed)
+        return;
+      const ev = rawEvent;
+      const mdView = this.findMarkdownViewForEventTarget(ev.target);
+      if (!mdView || !ev.detail?.arrowId)
+        return;
+      ev.preventDefault();
+      this.handleDotSelect({
+        arrowId: ev.detail.arrowId,
+        role: ev.detail.role === "start" ? "start" : "end",
+        branchOrdinal: ev.detail.branchOrdinal !== void 0 ? ev.detail.branchOrdinal : null,
+        clientX: ev.detail.clientX ?? 0,
+        clientY: ev.detail.clientY ?? 0
+      }, mdView);
+    };
     this.handleWindowPointerEnd = (event) => {
       if (this.isDestroyed || this.activeDragViews.size === 0)
         return;
       const eventName = event.type === "pointercancel" ? "window:pointercancel" : "window:pointerup";
-      this.diagCounters.lastPointerType = event?.pointerType ?? this.diagCounters.lastPointerType;
+      const ptrUpdate = readOptionalPointerTypeUpdate(event);
+      if (ptrUpdate.hasUpdate) {
+        this.diagCounters.lastPointerType = ptrUpdate.value;
+      }
       this.diagCounters.lastEvent = eventName;
       const views = Array.from(this.activeDragViews);
       for (const v of views) {
@@ -6681,6 +14850,7 @@ var ConnectionController = class {
     this.app = app;
     this.getSettings = getSettings;
     this.onArrowInserted = onArrowInserted;
+    this.controllerCallbacks = callbacks;
     if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
       this.windowListenersAttached = true;
       window.addEventListener("pointerup", this.handleWindowPointerEnd, true);
@@ -6689,21 +14859,25 @@ var ConnectionController = class {
     if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
       this.documentListenersAttached = true;
       document.addEventListener("selectionchange", this.handleDocumentSelectionChange);
+      document.addEventListener("more-arrows-overlay-select", this.handleOverlaySelectEvent);
+      document.addEventListener("more-arrows-overlay-clear", this.handleOverlayClearEvent);
+      document.addEventListener("more-arrows-dot-select", this.handleDotSelectEvent);
     }
   }
   getEditorExtensions() {
     return [
       connectHighlightField,
-      import_view3.keymap.of([
+      this.ownershipCompartment.of(this.normalOwnershipExt),
+      import_view4.keymap.of([
         {
           key: "Escape",
           run: () => this.handleEscapeKey()
         }
       ]),
-      import_view3.EditorView.domEventHandlers({
+      import_view4.EditorView.domEventHandlers({
         pointerdown: (event, view) => {
           this.diagCounters.pointerDownCount += 1;
-          this.diagCounters.lastPointerType = event?.pointerType ?? null;
+          this.diagCounters.lastPointerType = readInitialPointerType(event);
           this.diagCounters.lastEvent = "pointerdown";
           this.clearBlurTimerForView(view);
           this.draggingViews.add(view);
@@ -6719,7 +14893,10 @@ var ConnectionController = class {
         },
         pointerup: (event, view) => {
           this.diagCounters.pointerUpCount += 1;
-          this.diagCounters.lastPointerType = event?.pointerType ?? this.diagCounters.lastPointerType;
+          const ptrUpdate = readOptionalPointerTypeUpdate(event);
+          if (ptrUpdate.hasUpdate) {
+            this.diagCounters.lastPointerType = ptrUpdate.value;
+          }
           this.diagCounters.lastEvent = "pointerup";
           this.draggingViews.delete(view);
           this.activeDragViews.delete(view);
@@ -6731,7 +14908,10 @@ var ConnectionController = class {
         },
         pointercancel: (event, view) => {
           this.diagCounters.pointerCancelCount += 1;
-          this.diagCounters.lastPointerType = event?.pointerType ?? this.diagCounters.lastPointerType;
+          const ptrUpdate = readOptionalPointerTypeUpdate(event);
+          if (ptrUpdate.hasUpdate) {
+            this.diagCounters.lastPointerType = ptrUpdate.value;
+          }
           this.diagCounters.lastEvent = "pointercancel";
           this.draggingViews.delete(view);
           this.activeDragViews.delete(view);
@@ -6745,9 +14925,13 @@ var ConnectionController = class {
           this.diagCounters.focusCount += 1;
           this.diagCounters.lastEvent = "focus";
           this.clearBlurTimerForView(view);
+          if (this.pendingReleaseViews.size > 0) {
+            this.retryPendingReleases("focus");
+          }
           if (this.machine.getState().status === "idle" && !view.state.selection.main.empty) {
             this.scheduleSyncForView(view, 40);
           }
+          this.refreshVisibleDiagnosticsForView(view, true);
           this.recordDiagnosticEvent("focus", view);
           return false;
         },
@@ -6777,20 +14961,22 @@ var ConnectionController = class {
               toolbar?.hideAll();
             }
           }
+          this.refreshVisibleDiagnosticsForView(view, false);
           this.recordDiagnosticEvent("blur", view);
           return false;
         }
       }),
-      import_view3.EditorView.updateListener.of((update) => {
+      import_view4.EditorView.updateListener.of((update) => {
         this.handleEditorUpdate(update);
       })
     ];
   }
   handleEscapeKey() {
-    if (this.machine.getState().status !== "source_selected") {
+    const status = this.machine.getState().status;
+    if (status === "idle") {
       return false;
     }
-    this.cancel("escape-key", true);
+    this.cancel("escape-key", status !== "selected");
     return true;
   }
   handleConnectCommand(editor) {
@@ -6812,7 +14998,10 @@ var ConnectionController = class {
     const state = this.machine.getState();
     const sel = cm.state.selection.main;
     const docText = cm.state.doc.toString();
-    if (state.status === "idle") {
+    if (state.status === "idle" || state.status === "selected") {
+      if (state.status === "selected") {
+        this.clearSelectionState();
+      }
       this.startFromView(cm, info.documentId, docText, sel.from, sel.to, true);
       return;
     }
@@ -6820,13 +15009,745 @@ var ConnectionController = class {
       this.cancel("document-switch", true);
       return;
     }
+    if (state.status === "reconnecting") {
+      this.commitReconnectOnActiveView(true);
+      return;
+    }
     this.commitOnActiveView(true);
+  }
+  getInteractionMode(mdView) {
+    const target = mdView ?? this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    if (!target)
+      return "normal";
+    return this.leafModes.get(target)?.mode ?? "normal";
+  }
+  readCompartmentConfig(state) {
+    if (!state)
+      return void 0;
+    try {
+      return this.ownershipCompartment.get(state);
+    } catch {
+      return void 0;
+    }
+  }
+  inspectEditorOwnership(view, expected) {
+    if (!view || !view.state) {
+      return {
+        compartmentPresent: false,
+        installedExtensionMatches: expected === "normal",
+        installedOwnership: "normal",
+        guardInstalled: false,
+        effectiveEditable: null,
+        connected: false
+      };
+    }
+    const connected = view.dom?.isConnected !== false;
+    const compVal = this.readCompartmentConfig(view.state);
+    const compartmentPresent = compVal !== void 0;
+    const hasFacet = typeof view.state.facet === "function";
+    const facetOwn = hasFacet ? view.state.facet(moreArrowsOwnershipFacet) : null;
+    const guardInstalled = hasFacet ? Boolean(view.state.facet(moreArrowsMutationGuardActiveFacet)) : false;
+    const effectiveEditable = hasFacet ? Boolean(view.state.facet(import_view4.EditorView.editable)) : null;
+    let installedOwnership = "normal";
+    if (compartmentPresent) {
+      if (compVal === this.connectionBrowseOwnershipExt && facetOwn === "connection_browse" && guardInstalled && effectiveEditable === false) {
+        installedOwnership = "connection_browse";
+      } else if (compVal === this.anchorSelectOwnershipExt && facetOwn === "anchor_select" && guardInstalled) {
+        installedOwnership = "anchor_select";
+      } else if (compVal === this.normalOwnershipExt && facetOwn === null && !guardInstalled) {
+        installedOwnership = "normal";
+      } else if (facetOwn === "connection_browse" || guardInstalled && effectiveEditable === false && facetOwn !== "anchor_select") {
+        installedOwnership = "connection_browse";
+      } else if (facetOwn === "anchor_select" || guardInstalled) {
+        installedOwnership = "anchor_select";
+      }
+    } else if (facetOwn !== null || guardInstalled) {
+      installedOwnership = facetOwn ?? (effectiveEditable === false ? "connection_browse" : "anchor_select");
+    }
+    let installedExtensionMatches = false;
+    if (expected === "normal") {
+      installedExtensionMatches = compartmentPresent && compVal === this.normalOwnershipExt && facetOwn === null && !guardInstalled;
+    } else if (expected === "anchor_select") {
+      installedExtensionMatches = compartmentPresent && compVal === this.anchorSelectOwnershipExt && facetOwn === "anchor_select" && guardInstalled;
+    } else if (expected === "connection_browse") {
+      installedExtensionMatches = compartmentPresent && compVal === this.connectionBrowseOwnershipExt && facetOwn === "connection_browse" && guardInstalled && effectiveEditable === false;
+    } else {
+      installedExtensionMatches = compartmentPresent;
+    }
+    return {
+      compartmentPresent,
+      installedExtensionMatches,
+      installedOwnership,
+      guardInstalled,
+      effectiveEditable,
+      connected
+    };
+  }
+  getEffectiveOwnership(mdView) {
+    const target = mdView ?? this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    if (!target)
+      return "normal";
+    const entry = this.leafModes.get(target);
+    const cm = target.editor?.cm ?? null;
+    const isRv = typeof target.getMode === "function" && target.getMode() === "preview";
+    const isLp = !isRv && cm ? this.resolveViewInfo(cm).isLivePreview : false;
+    if (isLp && cm) {
+      return this.inspectEditorOwnership(cm).installedOwnership;
+    }
+    if (entry) {
+      return entry.ownership;
+    }
+    const state = this.machine.getState();
+    const ownsOperation = (state.status === "source_selected" || state.status === "reconnecting") && (this.activeOperationMarkdownView === target || cm !== null && this.activeView === cm);
+    return deriveEffectiveOwnership("normal", state.status, ownsOperation);
+  }
+  getHeaderModeToggleState(mdView) {
+    const target = mdView ?? this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    if (!target) {
+      return {
+        mode: "normal",
+        requestedMode: "normal",
+        effectiveOwnership: "normal",
+        releasePending: false,
+        isActive: false,
+        isReleasePending: false,
+        ariaPressed: "false",
+        label: "MoreArrows: Enter Connection Mode"
+      };
+    }
+    const entry = this.leafModes.get(target);
+    const mode = entry?.mode ?? "normal";
+    const requestedMode = entry?.requestedMode ?? mode;
+    const effectiveOwnership = this.getEffectiveOwnership(target);
+    const isReleasePending = Boolean(entry?.releasePending || entry?.editorView && this.pendingReleaseViews.has(entry.editorView));
+    const isActive = mode === "connection" || effectiveOwnership !== "normal" || isReleasePending;
+    const ariaPressed = isReleasePending ? "mixed" : mode === "connection" ? "true" : effectiveOwnership !== "normal" ? "mixed" : "false";
+    let label;
+    if (isReleasePending) {
+      label = requestedMode === "connection" ? "MoreArrows: Mode recovery pending (tap to retry Connection Mode)" : "MoreArrows: Normal Mode recovery pending (tap to retry release)";
+    } else if (mode === "connection") {
+      label = "MoreArrows: Connection Mode ON (tap to exit)";
+    } else if (effectiveOwnership === "anchor_select") {
+      label = "MoreArrows: Anchor Selection Active (tap to exit)";
+    } else {
+      label = "MoreArrows: Enter Connection Mode";
+    }
+    return {
+      mode,
+      requestedMode,
+      effectiveOwnership,
+      releasePending: isReleasePending,
+      isActive,
+      isReleasePending,
+      ariaPressed,
+      label
+    };
+  }
+  getOwnershipRecoveryState() {
+    return {
+      restrictedCount: this.restrictedViews.size,
+      pendingReleaseCount: this.pendingReleaseViews.size,
+      disconnectedUnverifiedCount: this.disconnectedUnverifiedCount,
+      pendingViews: Array.from(this.pendingReleaseViews.values()).map((r) => ({ ...r }))
+    };
+  }
+  setConnectionMode(mdView, enabled) {
+    if (this.isDestroyed || !mdView)
+      return "normal";
+    const docId = this.getMarkdownDocId(mdView);
+    const cm = mdView.editor?.cm ?? null;
+    const isRv = typeof mdView.getMode === "function" && mdView.getMode() === "preview";
+    const isLp = !isRv && cm ? this.resolveViewInfo(cm).isLivePreview : false;
+    if (enabled && !isRv && !isLp) {
+      new import_obsidian5.Notice("Connection Mode is available in Live Preview or Reading View.");
+      return this.getInteractionMode(mdView);
+    }
+    let entry = this.leafModes.get(mdView);
+    if (!entry) {
+      entry = {
+        mode: "normal",
+        requestedMode: "normal",
+        documentId: docId,
+        editorView: cm,
+        ownership: "normal",
+        beforeEditable: null,
+        afterEditable: null,
+        compartmentPresent: null,
+        guardInstalled: null,
+        releasePending: false,
+        lastTransitionOk: null,
+        lastFailureReason: null
+      };
+      this.leafModes.set(mdView, entry);
+    }
+    const nextMode = enabled ? "connection" : "normal";
+    entry.requestedMode = nextMode;
+    entry.documentId = docId;
+    if (!enabled) {
+      const st = this.machine.getState();
+      const ownsOp = (st.status === "source_selected" || st.status === "reconnecting") && (this.activeOperationMarkdownView === mdView || cm !== null && this.activeView === cm);
+      if (ownsOp) {
+        this.cancel("mode-exit", false);
+      } else if (st.status === "selected" && this.activeSelectedMarkdownView === mdView) {
+        this.clearSelectionState();
+      }
+    }
+    const transition = this.syncLeafOwnership(mdView, { desiredMode: nextMode });
+    if (enabled && transition.ok && this.machine.getState().status === "idle") {
+      this.hideAllToolbars();
+    } else if (!transition.ok) {
+      if (enabled) {
+        new import_obsidian5.Notice("Could not enter Connection Mode: editor ownership could not be verified.");
+      } else if (transition.connected) {
+        new import_obsidian5.Notice("Could not exit Connection Mode cleanly; editor protection remains tracked for recovery.");
+      }
+    }
+    this.controllerCallbacks.onInteractionModeChanged?.();
+    return this.getInteractionMode(mdView);
+  }
+  toggleConnectionMode(mdView) {
+    const target = mdView ?? this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    if (!target) {
+      new import_obsidian5.Notice("Open a Markdown note first.");
+      return "normal";
+    }
+    const headerState = this.getHeaderModeToggleState(target);
+    if (headerState.isReleasePending) {
+      this.retryPendingReleases("explicit");
+      const postRetryState = this.getHeaderModeToggleState(target);
+      const expectedOwnership = postRetryState.requestedMode === "connection" ? "connection_browse" : "normal";
+      if (!postRetryState.isReleasePending && postRetryState.effectiveOwnership === expectedOwnership) {
+        this.controllerCallbacks.onInteractionModeChanged?.();
+        return this.getInteractionMode(target);
+      }
+      return this.setConnectionMode(target, postRetryState.requestedMode === "connection");
+    }
+    const current = this.getInteractionMode(target);
+    return this.setConnectionMode(target, current !== "connection");
+  }
+  applyOwnershipToEditorView(view, requested) {
+    const prevTracked = view ? this.ownershipByView.get(view) ?? "normal" : "normal";
+    if (!view) {
+      return {
+        ok: false,
+        requested,
+        verifiedOwnership: "normal",
+        previousOwnership: "normal",
+        compartmentPresent: false,
+        extensionInstalled: false,
+        guardInstalled: false,
+        beforeEditable: null,
+        afterEditable: null,
+        connected: false,
+        failureReason: "missing-view"
+      };
+    }
+    const connected = view.dom?.isConnected !== false;
+    const wasTrackedRestricted = prevTracked !== "normal" || this.restrictedViews.has(view) || this.pendingReleaseViews.has(view);
+    if (!view.state) {
+      if (wasTrackedRestricted) {
+        this.ownershipByView.set(view, prevTracked);
+        this.restrictedViews.add(view);
+        if (requested === "normal" || requested === "connection_browse" && prevTracked === "anchor_select") {
+          const existing = this.pendingReleaseViews.get(view);
+          const rec = {
+            attempts: (existing?.attempts ?? 0) + 1,
+            lastFailureReason: "missing-state",
+            lastVerifiedOwnership: prevTracked,
+            targetOwnership: requested
+          };
+          if (connected) {
+            this.pendingReleaseViews.set(view, rec);
+          } else {
+            this.pendingReleaseViews.delete(view);
+            if (!this.disconnectedUnverifiedViews.has(view)) {
+              this.disconnectedUnverifiedViews.add(view);
+              this.disconnectedUnverifiedCount += 1;
+            }
+          }
+        }
+      }
+      try {
+        this.recordDiagnosticEvent(`ownership:fail:${requested}:missing-state`, view);
+      } catch {
+      }
+      return {
+        ok: false,
+        requested,
+        verifiedOwnership: prevTracked,
+        previousOwnership: prevTracked,
+        compartmentPresent: false,
+        extensionInstalled: false,
+        guardInstalled: wasTrackedRestricted,
+        beforeEditable: null,
+        afterEditable: null,
+        connected,
+        failureReason: "missing-state"
+      };
+    }
+    const before = this.inspectEditorOwnership(view, requested);
+    const previousOwnership = before.installedOwnership;
+    const recordFailure = (after2, failureReason2) => {
+      const stillRestricted = after2.installedOwnership !== "normal" || after2.guardInstalled;
+      if (stillRestricted) {
+        this.ownershipByView.set(view, after2.installedOwnership);
+        this.restrictedViews.add(view);
+      } else {
+        this.ownershipByView.delete(view);
+        this.restrictedViews.delete(view);
+      }
+      if (stillRestricted && (requested === "normal" || requested === "connection_browse" && previousOwnership === "anchor_select")) {
+        const existing = this.pendingReleaseViews.get(view);
+        const rec = {
+          attempts: (existing?.attempts ?? 0) + 1,
+          lastFailureReason: failureReason2,
+          lastVerifiedOwnership: after2.installedOwnership,
+          targetOwnership: requested
+        };
+        if (after2.connected) {
+          this.pendingReleaseViews.set(view, rec);
+        } else {
+          this.pendingReleaseViews.delete(view);
+          if (!this.disconnectedUnverifiedViews.has(view)) {
+            this.disconnectedUnverifiedViews.add(view);
+            this.disconnectedUnverifiedCount += 1;
+          }
+        }
+      }
+      try {
+        this.recordDiagnosticEvent(`ownership:fail:${requested}:${failureReason2}`, view, {
+          operation: "ownership",
+          exceptionOccurred: failureReason2 === "dispatch-threw",
+          ...failureReason2 === "dispatch-threw" ? { errorCode: "DISPATCH_EXCEPTION" } : {}
+        });
+      } catch {
+      }
+      return {
+        ok: false,
+        requested,
+        verifiedOwnership: after2.installedOwnership,
+        previousOwnership,
+        compartmentPresent: after2.compartmentPresent,
+        extensionInstalled: after2.installedExtensionMatches,
+        guardInstalled: after2.guardInstalled,
+        beforeEditable: before.effectiveEditable,
+        afterEditable: after2.effectiveEditable,
+        connected: after2.connected,
+        failureReason: failureReason2
+      };
+    };
+    if (requested === "normal" && !before.guardInstalled && before.installedOwnership === "normal" && (before.compartmentPresent ? before.installedExtensionMatches : !this.restrictedViews.has(view) && !this.pendingReleaseViews.has(view))) {
+      this.ownershipByView.delete(view);
+      this.restrictedViews.delete(view);
+      this.pendingReleaseViews.delete(view);
+      return {
+        ok: true,
+        requested,
+        verifiedOwnership: "normal",
+        previousOwnership,
+        compartmentPresent: before.compartmentPresent,
+        extensionInstalled: before.compartmentPresent ? before.installedExtensionMatches : false,
+        guardInstalled: false,
+        beforeEditable: before.effectiveEditable,
+        afterEditable: before.effectiveEditable,
+        connected: before.connected,
+        failureReason: null
+      };
+    }
+    if (requested === "anchor_select" && before.compartmentPresent && before.installedExtensionMatches && before.guardInstalled && before.installedOwnership === "anchor_select") {
+      this.ownershipByView.set(view, "anchor_select");
+      this.restrictedViews.add(view);
+      this.pendingReleaseViews.delete(view);
+      return {
+        ok: true,
+        requested,
+        verifiedOwnership: "anchor_select",
+        previousOwnership,
+        compartmentPresent: true,
+        extensionInstalled: true,
+        guardInstalled: true,
+        beforeEditable: before.effectiveEditable,
+        afterEditable: before.effectiveEditable,
+        connected: before.connected,
+        failureReason: null
+      };
+    }
+    if (requested === "connection_browse" && before.compartmentPresent && before.installedExtensionMatches && before.guardInstalled && before.effectiveEditable === false && before.installedOwnership === "connection_browse") {
+      this.ownershipByView.set(view, "connection_browse");
+      this.restrictedViews.add(view);
+      this.pendingReleaseViews.delete(view);
+      return {
+        ok: true,
+        requested,
+        verifiedOwnership: "connection_browse",
+        previousOwnership,
+        compartmentPresent: true,
+        extensionInstalled: true,
+        guardInstalled: true,
+        beforeEditable: before.effectiveEditable,
+        afterEditable: before.effectiveEditable,
+        connected: before.connected,
+        failureReason: null
+      };
+    }
+    if (requested === "normal" && !before.compartmentPresent && !before.guardInstalled && before.installedOwnership === "normal") {
+      this.ownershipByView.delete(view);
+      this.restrictedViews.delete(view);
+      this.pendingReleaseViews.delete(view);
+      try {
+        this.recordDiagnosticEvent("ownership:normal:no-compartment-clean", view);
+      } catch {
+      }
+      return {
+        ok: true,
+        requested,
+        verifiedOwnership: "normal",
+        previousOwnership,
+        compartmentPresent: false,
+        extensionInstalled: false,
+        guardInstalled: false,
+        beforeEditable: before.effectiveEditable,
+        afterEditable: before.effectiveEditable,
+        connected: before.connected,
+        failureReason: null
+      };
+    }
+    if (!before.compartmentPresent) {
+      return recordFailure(before, "missing-compartment");
+    }
+    if (typeof view.dispatch !== "function") {
+      return recordFailure(before, "missing-dispatch");
+    }
+    const expectedExt = requested === "connection_browse" ? this.connectionBrowseOwnershipExt : requested === "anchor_select" ? this.anchorSelectOwnershipExt : this.normalOwnershipExt;
+    let threw = false;
+    try {
+      view.dispatch({
+        effects: this.ownershipCompartment.reconfigure(expectedExt)
+      });
+    } catch {
+      threw = true;
+    }
+    const after = this.inspectEditorOwnership(view, requested);
+    const expectedGuard = requested !== "normal";
+    let failureReason = null;
+    if (!after.compartmentPresent) {
+      failureReason = threw ? "dispatch-threw" : "missing-compartment";
+    } else if (!after.installedExtensionMatches || after.installedOwnership !== requested) {
+      failureReason = threw ? "dispatch-threw" : "reconfigure-not-applied";
+    } else if (after.guardInstalled !== expectedGuard) {
+      failureReason = "guard-mismatch";
+    } else if (requested === "connection_browse" && after.effectiveEditable !== false) {
+      failureReason = "editable-mismatch";
+    } else if (threw) {
+      failureReason = "dispatch-threw";
+    }
+    if (failureReason) {
+      return recordFailure(after, failureReason);
+    }
+    if (requested === "normal") {
+      this.ownershipByView.delete(view);
+      this.restrictedViews.delete(view);
+      this.pendingReleaseViews.delete(view);
+      this.disconnectedUnverifiedViews.delete(view);
+    } else {
+      this.ownershipByView.set(view, requested);
+      this.restrictedViews.add(view);
+      this.pendingReleaseViews.delete(view);
+      this.disconnectedUnverifiedViews.delete(view);
+    }
+    try {
+      this.recordDiagnosticEvent(`ownership:${requested}`, view);
+    } catch {
+    }
+    return {
+      ok: true,
+      requested,
+      verifiedOwnership: requested,
+      previousOwnership,
+      compartmentPresent: after.compartmentPresent,
+      extensionInstalled: after.installedExtensionMatches,
+      guardInstalled: after.guardInstalled,
+      beforeEditable: before.effectiveEditable,
+      afterEditable: after.effectiveEditable,
+      connected: after.connected,
+      failureReason: null
+    };
+  }
+  applyLeafDomModeClasses(mdView, cm, ownership) {
+    const isConnBrowse = ownership === "connection_browse";
+    const isAnchorSelect = ownership === "anchor_select";
+    const targets = /* @__PURE__ */ new Set();
+    const container = mdView.containerEl;
+    if (container && typeof container.querySelectorAll === "function") {
+      const src = container.querySelector(".markdown-source-view");
+      if (src)
+        targets.add(src);
+      const rv = container.querySelector(".markdown-reading-view");
+      if (rv)
+        targets.add(rv);
+    }
+    if (cm) {
+      const host = this.findHostForView(cm);
+      if (host)
+        targets.add(host);
+    }
+    for (const el of targets) {
+      el.classList?.toggle("more-arrows-connection-mode", isConnBrowse);
+      el.classList?.toggle("more-arrows-anchor-select", isAnchorSelect);
+    }
+  }
+  syncLeafOwnership(mdView, options) {
+    const docId = this.getMarkdownDocId(mdView);
+    const cm = mdView.editor?.cm ?? null;
+    const viewMode = typeof mdView.getMode === "function" ? mdView.getMode() : "source";
+    const isRv = viewMode === "preview";
+    const isLp = !isRv && cm ? this.resolveViewInfo(cm).isLivePreview : false;
+    const isSupportedView = isRv || isLp;
+    let entry = this.leafModes.get(mdView);
+    if (!entry) {
+      entry = {
+        mode: "normal",
+        requestedMode: "normal",
+        documentId: docId,
+        editorView: cm,
+        ownership: "normal",
+        beforeEditable: null,
+        afterEditable: null,
+        compartmentPresent: null,
+        guardInstalled: null,
+        releasePending: false,
+        lastTransitionOk: null,
+        lastFailureReason: null
+      };
+      this.leafModes.set(mdView, entry);
+    }
+    let effectiveDesiredMode = options?.desiredMode ?? entry.requestedMode ?? entry.mode;
+    if (entry.documentId !== null && entry.documentId !== docId) {
+      effectiveDesiredMode = "normal";
+    }
+    entry.documentId = docId;
+    if (!isSupportedView) {
+      effectiveDesiredMode = "normal";
+    }
+    entry.requestedMode = effectiveDesiredMode;
+    if (entry.editorView && entry.editorView !== cm) {
+      const oldView = entry.editorView;
+      const oldRelease = this.applyOwnershipToEditorView(oldView, "normal");
+      if (!oldRelease.ok) {
+        this.applyLeafDomModeClasses(mdView, oldView, oldRelease.verifiedOwnership);
+      }
+      if (this.activeView === oldView) {
+        this.cancel("left-live-preview", false);
+      }
+    }
+    entry.editorView = cm;
+    const state = this.machine.getState();
+    const ownsOp = (state.status === "source_selected" || state.status === "reconnecting") && (this.activeOperationMarkdownView === mdView || cm !== null && this.activeView === cm);
+    const desiredOwnership = deriveEffectiveOwnership(effectiveDesiredMode, state.status, ownsOp);
+    if (isLp && cm) {
+      let res = this.applyOwnershipToEditorView(cm, desiredOwnership);
+      let finalOwnership = res.verifiedOwnership;
+      let rollbackPendingRelease = false;
+      let finalGuardInstalled = res.guardInstalled;
+      let finalAfterEditable = res.afterEditable;
+      if (!res.ok && desiredOwnership === "connection_browse" && res.previousOwnership !== "anchor_select" && res.guardInstalled) {
+        const rb = this.applyOwnershipToEditorView(cm, "normal");
+        finalOwnership = rb.verifiedOwnership;
+        finalGuardInstalled = rb.guardInstalled;
+        finalAfterEditable = rb.afterEditable;
+        if (!rb.ok && (rb.guardInstalled || rb.verifiedOwnership !== "normal")) {
+          rollbackPendingRelease = true;
+        }
+        entry.requestedMode = "normal";
+      }
+      entry.ownership = finalOwnership;
+      entry.beforeEditable = res.beforeEditable;
+      entry.afterEditable = finalAfterEditable;
+      entry.compartmentPresent = res.compartmentPresent;
+      entry.guardInstalled = finalGuardInstalled;
+      entry.lastTransitionOk = res.ok;
+      entry.lastFailureReason = res.failureReason;
+      if (res.ok) {
+        entry.mode = effectiveDesiredMode;
+        entry.releasePending = false;
+      } else if (desiredOwnership === "normal" || rollbackPendingRelease) {
+        if (finalGuardInstalled || finalOwnership !== "normal") {
+          entry.releasePending = true;
+          entry.mode = finalOwnership === "connection_browse" ? "connection" : entry.mode;
+        } else {
+          entry.releasePending = false;
+          entry.mode = "normal";
+        }
+      } else if (desiredOwnership === "connection_browse" && res.previousOwnership === "anchor_select") {
+        entry.requestedMode = "connection";
+        entry.releasePending = finalGuardInstalled || finalOwnership !== "connection_browse";
+        entry.mode = finalOwnership === "connection_browse" ? "connection" : entry.mode;
+      } else {
+        entry.releasePending = false;
+        entry.mode = finalOwnership === "connection_browse" ? "connection" : "normal";
+      }
+      this.applyLeafDomModeClasses(mdView, cm, finalOwnership);
+      return res;
+    }
+    if (cm) {
+      const cmInspection = this.inspectEditorOwnership(cm);
+      if (cmInspection.guardInstalled || cmInspection.installedOwnership !== "normal" || this.restrictedViews.has(cm) || this.pendingReleaseViews.has(cm)) {
+        const releaseRes = this.applyOwnershipToEditorView(cm, "normal");
+        entry.beforeEditable = releaseRes.beforeEditable;
+        entry.afterEditable = releaseRes.afterEditable;
+        entry.compartmentPresent = releaseRes.compartmentPresent;
+        entry.guardInstalled = releaseRes.guardInstalled;
+        entry.lastTransitionOk = releaseRes.ok;
+        entry.lastFailureReason = releaseRes.failureReason;
+        if (!releaseRes.ok) {
+          entry.releasePending = true;
+          entry.ownership = releaseRes.verifiedOwnership;
+          this.applyLeafDomModeClasses(mdView, cm, releaseRes.verifiedOwnership);
+          return releaseRes;
+        }
+      } else {
+        entry.beforeEditable = cmInspection.effectiveEditable;
+        entry.afterEditable = cmInspection.effectiveEditable;
+        entry.compartmentPresent = cmInspection.compartmentPresent;
+        entry.guardInstalled = cmInspection.guardInstalled;
+      }
+    } else {
+      entry.beforeEditable = null;
+      entry.afterEditable = null;
+      entry.compartmentPresent = null;
+      entry.guardInstalled = null;
+    }
+    entry.mode = effectiveDesiredMode;
+    entry.ownership = desiredOwnership;
+    entry.releasePending = false;
+    entry.lastTransitionOk = true;
+    entry.lastFailureReason = null;
+    this.applyLeafDomModeClasses(mdView, cm, entry.ownership);
+    return {
+      ok: true,
+      requested: desiredOwnership,
+      verifiedOwnership: entry.ownership,
+      previousOwnership: entry.ownership,
+      compartmentPresent: entry.compartmentPresent ?? false,
+      extensionInstalled: Boolean(entry.compartmentPresent),
+      guardInstalled: false,
+      beforeEditable: entry.beforeEditable,
+      afterEditable: entry.afterEditable,
+      connected: true,
+      failureReason: null
+    };
+  }
+  retryPendingReleases(trigger, skipView) {
+    if (this.pendingReleaseViews.size === 0)
+      return;
+    let anyRecovered = false;
+    for (const [view, rec] of Array.from(this.pendingReleaseViews.entries())) {
+      if (skipView && view === skipView) {
+        continue;
+      }
+      const targetOwnership = trigger === "destroy" || !view.dom?.isConnected ? "normal" : rec.targetOwnership;
+      const targetMode = targetOwnership === "connection_browse" ? "connection" : "normal";
+      const applyRecoveryToLeafEntries = (res2) => {
+        for (const [mdView, entry] of this.leafModes.entries()) {
+          if (entry.editorView === view) {
+            entry.mode = targetMode;
+            entry.requestedMode = targetMode;
+            entry.ownership = res2.verifiedOwnership;
+            entry.releasePending = false;
+            entry.guardInstalled = res2.guardInstalled;
+            entry.afterEditable = res2.afterEditable;
+            entry.lastTransitionOk = true;
+            entry.lastFailureReason = null;
+            this.applyLeafDomModeClasses(mdView, view, res2.verifiedOwnership);
+          }
+        }
+      };
+      if (!view.dom?.isConnected) {
+        const res2 = this.applyOwnershipToEditorView(view, targetOwnership);
+        if (res2.ok) {
+          anyRecovered = true;
+          applyRecoveryToLeafEntries(res2);
+        }
+        continue;
+      }
+      if (trigger !== "explicit" && trigger !== "destroy" && rec.attempts >= MAX_OWNERSHIP_RELEASE_RETRIES) {
+        continue;
+      }
+      const res = this.applyOwnershipToEditorView(view, targetOwnership);
+      if (res.ok) {
+        anyRecovered = true;
+        applyRecoveryToLeafEntries(res);
+      }
+    }
+    if (anyRecovered) {
+      this.controllerCallbacks.onInteractionModeChanged?.();
+    }
+  }
+  pruneAndSyncLeafModes(reason) {
+    const openViews = /* @__PURE__ */ new Set();
+    this.app.workspace.iterateAllLeaves((leaf) => {
+      if (leaf?.view instanceof import_obsidian5.MarkdownView) {
+        openViews.add(leaf.view);
+      }
+    });
+    for (const [view, entry] of Array.from(this.leafModes.entries())) {
+      if (!openViews.has(view)) {
+        let releaseOk = true;
+        if (entry.editorView) {
+          releaseOk = this.applyOwnershipToEditorView(entry.editorView, "normal").ok;
+        }
+        this.applyLeafDomModeClasses(view, entry.editorView, releaseOk ? "normal" : entry.ownership);
+        this.leafModes.delete(view);
+        if (this.activeOperationMarkdownView === view || this.activeSelectedMarkdownView === view) {
+          this.cancel("document-switch", false);
+        }
+      }
+    }
+    const activeMd = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    let handledActiveCm = null;
+    if (activeMd && openViews.has(activeMd)) {
+      const prevEntry = this.leafModes.get(activeMd);
+      const nextDocId = this.getMarkdownDocId(activeMd);
+      const docChanged = prevEntry && prevEntry.documentId !== null && prevEntry.documentId !== nextDocId;
+      const activeCm = activeMd.editor?.cm ?? null;
+      const wasPending = Boolean(prevEntry?.releasePending || activeCm && this.pendingReleaseViews.has(activeCm));
+      const existingRec = activeCm ? this.pendingReleaseViews.get(activeCm) : void 0;
+      const withinRetryBudget = !existingRec || existingRec.attempts < MAX_OWNERSHIP_RELEASE_RETRIES || docChanged;
+      if (!wasPending || withinRetryBudget) {
+        this.syncLeafOwnership(activeMd);
+        if (wasPending)
+          handledActiveCm = activeCm;
+      }
+      if (docChanged && reason === "file-open") {
+        this.controllerCallbacks.onInteractionModeChanged?.();
+      }
+    }
+    this.retryPendingReleases("workspace", handledActiveCm);
+    for (const restricted of Array.from(this.restrictedViews)) {
+      if (!restricted.dom?.isConnected && restricted !== this.activeView && !this.disconnectedUnverifiedViews.has(restricted)) {
+        this.applyOwnershipToEditorView(restricted, "normal");
+      }
+    }
   }
   handleWorkspaceChange(reason) {
     if (this.isDestroyed)
       return;
+    this.pruneAndSyncLeafModes(reason);
     const state = this.machine.getState();
-    if (state.status !== "source_selected") {
+    if (reason === "file-open" || reason === "active-leaf-change" || reason === "layout-change") {
+      this.refreshActiveDiagnosticsNow();
+    }
+    if (state.status === "selected") {
+      const targetMdView = this.activeSelectedMarkdownView ?? this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+      const activeMdView = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+      const currentDocId = targetMdView ? this.getMarkdownDocId(targetMdView) : null;
+      const modeIsRv = targetMdView?.getMode() === "preview";
+      if (!targetMdView || currentDocId !== state.documentId || reason === "active-leaf-change" && activeMdView !== targetMdView || modeIsRv !== state.isReadingView) {
+        this.clearSelectionState();
+      }
+      return;
+    }
+    if (state.status !== "source_selected" && state.status !== "reconnecting") {
       if (reason !== "layout-change") {
         this.clearAllDebounceTimers();
         this.hideAllToolbars();
@@ -6845,6 +15766,332 @@ var ConnectionController = class {
     }
     this.syncToolbarForView(this.activeView);
   }
+  revalidateActiveSessionAgainstText(filePath, docText, requireLiveMatch) {
+    if (this.isDestroyed)
+      return;
+    const state = this.machine.getState();
+    if (state.status === "selected" && state.documentId === filePath) {
+      const resolved = resolveGroupBranchRefs(docText, state.arrowId, filePath, 0);
+      const anchorsMatch = (a, b) => a === null ? b === null : b !== null && a.from === b.from && a.to === b.to && a.raw === b.raw;
+      const startCloseSnap = resolved.group?.startClose ? toTokenAnchorSnapshot(resolved.group.startClose) : null;
+      const sourceOk = Boolean(resolved.group?.start) && resolved.group.start.from === state.sourceToken.from && resolved.group.start.to === state.sourceToken.to && resolved.group.start.raw === state.sourceToken.raw && anchorsMatch(state.sourceCloseToken, startCloseSnap);
+      const targetsOk = sourceOk && (state.branchRef !== null ? resolved.valid && resolved.branches.some((b) => anchorsMatch(b.endOpen, state.branchRef.endOpen) && anchorsMatch(b.endClose, state.branchRef.endClose)) : resolved.group.ends.length === state.targetTokens.length && state.targetTokens.every((t, idx) => {
+        const live = resolved.group.ends[idx];
+        const liveClose = live.close ? toTokenAnchorSnapshot(live.close) : null;
+        return anchorsMatch(t.open, toTokenAnchorSnapshot(live.open)) && anchorsMatch(t.close, liveClose);
+      }));
+      if (!resolved.group || !resolved.group.start || resolved.group.ends.length === 0 || !targetsOk) {
+        this.clearSelectionState();
+      }
+      return;
+    }
+    if (state.status !== "source_selected" && state.status !== "reconnecting") {
+      return;
+    }
+    if (state.documentId !== filePath) {
+      return;
+    }
+    const liveDocText = this.activeView?.state?.doc?.toString() ?? null;
+    if (requireLiveMatch && liveDocText !== null && docText !== liveDocText) {
+      this.cancel("source-modified", true);
+      return;
+    }
+    if (state.status === "source_selected") {
+      const validSlice = state.sourceFrom >= 0 && state.sourceTo <= docText.length && state.sourceFrom < state.sourceTo && docText.slice(state.sourceFrom, state.sourceTo) === state.sourceText;
+      if (!validSlice) {
+        this.cancel("source-modified", true);
+        return;
+      }
+      const excluded = this.activeView && docText === liveDocText ? rangeWithinExcludedContext(state.sourceFrom, state.sourceTo, this.activeView.state) : isRangeInUnsafeMarkdown(docText, state.sourceFrom, state.sourceTo);
+      const check = validateConnectRange(docText, { from: state.sourceFrom, to: state.sourceTo }, { isBox: isBoxStyle(state.style), extraExcluded: excluded });
+      if (!check.ok) {
+        this.cancel("source-invalidated", true);
+      }
+      return;
+    }
+    const cachedSnap = this.activeView?.state && this.activeView.state.doc.toString() === docText ? getCachedLivePreviewScan(this.activeView.state)?.snapshot : void 0;
+    const liveSnapshot = cachedSnap ?? analyzeDocumentSnapshot(docText);
+    const snaps = [...state.relocatedTokens, ...state.stationaryTokens];
+    for (const snap of snaps) {
+      if (snap.from < 0 || snap.to > docText.length || snap.from >= snap.to || docText.slice(snap.from, snap.to) !== snap.raw || isRangeInUnsafeMarkdown(docText, snap.from, snap.to, liveSnapshot)) {
+        this.cancel("source-modified", true);
+        return;
+      }
+    }
+    if (state.branchRef && !validateBranchRefAgainstDoc(docText, state.branchRef, {
+      tokens: liveSnapshot.tokens,
+      blockInfo: liveSnapshot.blockInfo,
+      snapshot: liveSnapshot
+    }).valid) {
+      this.cancel("source-invalidated", true);
+    }
+  }
+  handleExternalFileModify(filePath, externalDocText) {
+    if (this.isDestroyed)
+      return;
+    this.structuralCacheByDoc.delete(filePath);
+    const activeMd = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    if (activeMd && (activeMd.file?.path ?? null) === filePath) {
+      this.refreshActiveDiagnosticsNow();
+    }
+    const state = this.machine.getState();
+    if (externalDocText !== void 0) {
+      this.revalidateActiveSessionAgainstText(filePath, externalDocText, true);
+      return;
+    }
+    if ((state.status === "source_selected" || state.status === "reconnecting") && state.documentId === filePath) {
+      const liveText = this.activeView?.state?.doc?.toString() ?? null;
+      if (liveText !== null) {
+        this.revalidateActiveSessionAgainstText(filePath, liveText, false);
+      }
+      const afterSync = this.machine.getState();
+      const sessionId = afterSync.status === "source_selected" || afterSync.status === "reconnecting" ? afterSync.sessionId : null;
+      const vault = this.app.vault;
+      if (sessionId !== null && typeof vault?.getAbstractFileByPath === "function" && typeof vault?.cachedRead === "function") {
+        const tracker = this.getOrCreateExternalValidationTracker(sessionId, filePath);
+        const token = Symbol("externalRead");
+        tracker.activeReadTokens.add(token);
+        let abstractFile = null;
+        try {
+          abstractFile = vault.getAbstractFileByPath(filePath);
+        } catch {
+          tracker.activeReadTokens.delete(token);
+          tracker.validationFailed = true;
+          tracker.conflictReason = "source-modified";
+          this.recordDiagnosticEvent("external-validation:sync-error", this.activeView ?? void 0, {
+            operation: "external-validation",
+            sessionId,
+            exceptionOccurred: true,
+            errorCode: "EXTERNAL_LOOKUP_EXCEPTION"
+          });
+          this.cancel("source-modified", true);
+          return;
+        }
+        if (!abstractFile) {
+          tracker.activeReadTokens.delete(token);
+          if (tracker.activeReadTokens.size === 0 && !tracker.conflictDetected && !tracker.validationFailed && !tracker.waitingCommit) {
+            this.externalValidationBySession.delete(sessionId);
+          }
+          return;
+        }
+        let invokedRead;
+        try {
+          invokedRead = Promise.resolve(vault.cachedRead(abstractFile));
+        } catch {
+          tracker.activeReadTokens.delete(token);
+          tracker.validationFailed = true;
+          tracker.conflictReason = "source-modified";
+          this.recordDiagnosticEvent("external-validation:read-sync-threw", this.activeView ?? void 0, {
+            operation: "external-validation",
+            sessionId,
+            exceptionOccurred: true,
+            errorCode: "EXTERNAL_READ_EXCEPTION"
+          });
+          this.cancel("source-modified", true);
+          return;
+        }
+        let settled = false;
+        void invokedRead.then((diskText) => {
+          settled = true;
+          tracker.activeReadTokens.delete(token);
+          if (this.isDestroyed || tracker.expired)
+            return;
+          const current = this.machine.getState();
+          if (current.status !== "source_selected" && current.status !== "reconnecting" || current.sessionId !== sessionId) {
+            return;
+          }
+          if (tracker.conflictDetected || tracker.validationFailed) {
+            this.cancel(tracker.conflictReason ?? "source-modified", true);
+            return;
+          }
+          if (typeof diskText !== "string") {
+            tracker.validationFailed = true;
+            tracker.conflictReason = "source-modified";
+            this.recordDiagnosticEvent("external-validation:invalid-read-result", this.activeView ?? void 0, {
+              operation: "external-validation",
+              sessionId,
+              exceptionOccurred: false,
+              errorCode: "EXTERNAL_READ_INVALID_RESULT"
+            });
+            this.cancel("source-modified", true);
+            return;
+          }
+          this.revalidateActiveSessionAgainstText(filePath, diskText, true);
+          const afterReval = this.machine.getState();
+          if (afterReval.status !== "source_selected" && afterReval.status !== "reconnecting" || afterReval.sessionId !== sessionId) {
+            tracker.conflictDetected = true;
+            tracker.conflictReason = "source-modified";
+          }
+        }).catch(() => {
+          settled = true;
+          tracker.activeReadTokens.delete(token);
+          if (this.isDestroyed || tracker.expired)
+            return;
+          const current = this.machine.getState();
+          if (current.status !== "source_selected" && current.status !== "reconnecting" || current.sessionId !== sessionId) {
+            return;
+          }
+          tracker.validationFailed = true;
+          tracker.conflictReason = "source-modified";
+          this.recordDiagnosticEvent("external-validation:read-rejected", this.activeView ?? void 0, {
+            operation: "external-validation",
+            sessionId,
+            exceptionOccurred: true,
+            errorCode: "EXTERNAL_READ_REJECTED"
+          });
+          this.cancel("source-modified", true);
+        }).finally(() => {
+          if (!settled) {
+            tracker.activeReadTokens.delete(token);
+          }
+          this.drainWaitingCommitIfReady(sessionId);
+        });
+      }
+    } else if (state.status === "selected" && state.documentId === filePath && activeMd) {
+      this.revalidateActiveSessionAgainstText(filePath, this.getMarkdownViewText(activeMd), false);
+    }
+  }
+  nowMs() {
+    return this.controllerCallbacks.externalValidationNowMs ? this.controllerCallbacks.externalValidationNowMs() : Date.now();
+  }
+  getExternalValidationWaitTimeoutMs() {
+    const configured = this.controllerCallbacks.externalValidationWaitTimeoutMs;
+    return typeof configured === "number" && Number.isFinite(configured) && configured > 0 ? configured : EXTERNAL_VALIDATION_WAIT_TIMEOUT_MS;
+  }
+  getOrCreateExternalValidationTracker(sessionId, filePath) {
+    let tracker = this.externalValidationBySession.get(sessionId);
+    if (!tracker) {
+      tracker = {
+        filePath,
+        activeReadTokens: /* @__PURE__ */ new Set(),
+        conflictDetected: false,
+        conflictReason: null,
+        validationFailed: false,
+        expired: false,
+        waitingCommit: null
+      };
+      this.externalValidationBySession.set(sessionId, tracker);
+    }
+    return tracker;
+  }
+  clearExternalValidationTracker(sessionId) {
+    const tracker = this.externalValidationBySession.get(sessionId);
+    if (tracker) {
+      tracker.expired = true;
+      if (tracker.waitingCommit?.timerId !== null && tracker.waitingCommit?.timerId !== void 0) {
+        if (typeof window !== "undefined" && typeof window.clearTimeout === "function") {
+          window.clearTimeout(tracker.waitingCommit.timerId);
+        }
+      }
+      tracker.waitingCommit = null;
+      tracker.activeReadTokens.clear();
+    }
+    this.externalValidationBySession.delete(sessionId);
+    this.committingSessions.delete(sessionId);
+  }
+  clearAllExternalValidationTrackers() {
+    for (const sessionId of Array.from(this.externalValidationBySession.keys())) {
+      this.clearExternalValidationTracker(sessionId);
+    }
+    this.externalValidationBySession.clear();
+    this.committingSessions.clear();
+  }
+  handleExternalValidationTimeout(sessionId) {
+    if (this.isDestroyed)
+      return;
+    const tracker = this.externalValidationBySession.get(sessionId);
+    if (!tracker || tracker.expired || !tracker.waitingCommit)
+      return;
+    const waitingView = tracker.waitingCommit.view;
+    tracker.waitingCommit.timerId = null;
+    tracker.validationFailed = true;
+    tracker.conflictReason = "source-modified";
+    this.clearExternalValidationTracker(sessionId);
+    const current = this.machine.getState();
+    if ((current.status === "source_selected" || current.status === "reconnecting") && current.sessionId === sessionId) {
+      this.recordDiagnosticEvent("external-validation:timeout", waitingView, {
+        operation: "external-validation",
+        sessionId,
+        exceptionOccurred: false,
+        errorCode: "EXTERNAL_VALIDATION_TIMEOUT"
+      });
+      this.cancel("source-modified", true);
+    }
+  }
+  drainWaitingCommitIfReady(sessionId) {
+    if (this.isDestroyed)
+      return;
+    const tracker = this.externalValidationBySession.get(sessionId);
+    if (!tracker || tracker.expired)
+      return;
+    const current = this.machine.getState();
+    if (current.status !== "source_selected" && current.status !== "reconnecting" || current.sessionId !== sessionId) {
+      this.clearExternalValidationTracker(sessionId);
+      return;
+    }
+    const waiting = tracker.waitingCommit;
+    if (!waiting) {
+      if (tracker.activeReadTokens.size === 0 && !tracker.conflictDetected && !tracker.validationFailed) {
+        this.externalValidationBySession.delete(sessionId);
+      }
+      return;
+    }
+    if (tracker.conflictDetected || tracker.validationFailed) {
+      const reason = tracker.conflictReason ?? "source-modified";
+      this.clearExternalValidationTracker(sessionId);
+      this.cancel(reason, true);
+      return;
+    }
+    if (this.nowMs() >= waiting.deadlineAt) {
+      const waitingView = waiting.view;
+      this.clearExternalValidationTracker(sessionId);
+      this.recordDiagnosticEvent("external-validation:timeout", waitingView, {
+        operation: "external-validation",
+        sessionId,
+        exceptionOccurred: false,
+        errorCode: "EXTERNAL_VALIDATION_TIMEOUT"
+      });
+      this.cancel("source-modified", true);
+      return;
+    }
+    if (this.activeView !== waiting.view) {
+      this.clearExternalValidationTracker(sessionId);
+      this.cancel("document-switch", true);
+      return;
+    }
+    const info = this.resolveViewInfo(waiting.view);
+    if (!info.markdownView || !info.documentId || info.documentId !== waiting.documentId || !info.isLivePreview) {
+      this.clearExternalValidationTracker(sessionId);
+      this.cancel("left-live-preview", true);
+      return;
+    }
+    if (waiting.expectedDocRef !== void 0 && waiting.expectedDocRef !== null && waiting.view.state.doc !== waiting.expectedDocRef) {
+      this.clearExternalValidationTracker(sessionId);
+      this.cancel("source-modified", true);
+      return;
+    }
+    if (tracker.activeReadTokens.size > 0) {
+      waiting.wavesWaited += 1;
+      if (waiting.wavesWaited > MAX_EXTERNAL_VALIDATION_WAIT_WAVES) {
+        const waitingView = waiting.view;
+        this.clearExternalValidationTracker(sessionId);
+        this.recordDiagnosticEvent("external-validation:wait-limit-exceeded", waitingView, {
+          operation: "external-validation",
+          sessionId,
+          exceptionOccurred: false,
+          errorCode: "EXTERNAL_VALIDATION_WAIT_LIMIT"
+        });
+        this.cancel("source-modified", true);
+      }
+      return;
+    }
+    this.clearExternalValidationTracker(sessionId);
+    if (waiting.kind === "reconnect") {
+      this.commitReconnectOnActiveView(waiting.notifySuccess, true);
+    } else {
+      this.commitOnActiveView(waiting.notifySuccess, true);
+    }
+  }
   handleSettingsChanged() {
     if (this.isDestroyed)
       return;
@@ -6861,43 +16108,82 @@ var ConnectionController = class {
     }
   }
   cancel(reason = "user-cancel", notify = false) {
+    const prevState = this.machine.getState();
     const prevView = this.activeView;
+    if (prevState.status === "source_selected" || prevState.status === "reconnecting") {
+      this.clearExternalValidationTracker(prevState.sessionId);
+    }
+    const opMdView = this.activeOperationMarkdownView ?? this.activeSelectedMarkdownView ?? (prevView ? this.resolveViewInfo(prevView).markdownView : null);
     if (prevView) {
       this.clearDebounceTimerForView(prevView);
     }
     const cancelled = this.machine.cancel(reason);
     this.activeView = null;
+    this.activeSelectedMarkdownView = null;
+    this.activeOperationMarkdownView = null;
+    this.syncExternalOverlaySelection(null, null);
     if (prevView) {
       this.scheduleHighlightSync(prevView);
     }
     this.hideAllToolbars();
-    if (cancelled && notify) {
-      const msg = reason === "command" || reason === "escape-key" || reason === "user-cancel" ? "Connect Mode cancelled." : reason === "document-switch" ? "Connect Mode cancelled after switching notes." : "Connect Mode cancelled.";
+    const resetModeOnCancel = reason === "mode-exit" || reason === "document-switch" || reason === "left-live-preview" || reason === "unload" || reason === "ownership-failed" && (prevState.status === "source_selected" || prevState.status === "reconnecting") && prevState.originMode === "normal";
+    let transition = null;
+    if (opMdView) {
+      transition = this.syncLeafOwnership(opMdView, resetModeOnCancel ? { desiredMode: "normal" } : void 0);
+      this.controllerCallbacks.onInteractionModeChanged?.();
+    } else if (prevView) {
+      transition = this.applyOwnershipToEditorView(prevView, "normal");
+    }
+    if (transition && !transition.ok && transition.connected) {
+      const label = prevState.status === "reconnecting" ? "Reconnect" : "Connect Mode";
+      if (notify) {
+        new import_obsidian5.Notice(`${label} cancelled, but editor protection release is pending recovery.`);
+      }
+      return;
+    }
+    if (cancelled && notify && prevState.status !== "selected") {
+      const prefix = prevState.status === "reconnecting" ? "Reconnect" : "Connect Mode";
+      const msg = reason === "command" || reason === "escape-key" || reason === "user-cancel" ? `${prefix} cancelled.` : reason === "document-switch" ? `${prefix} cancelled after switching notes.` : `${prefix} cancelled.`;
       new import_obsidian5.Notice(msg);
     }
   }
   getDebugSnapshot() {
     const state = this.machine.getState();
-    if (state.status !== "source_selected") {
-      return {
-        status: "idle",
-        documentId: null,
-        docRevision: null,
-        sourceRange: null,
-        targetRange: null,
-        targetValid: false,
-        style: null
-      };
-    }
-    return {
-      status: "source_selected",
-      documentId: state.documentId,
-      docRevision: state.docRevision,
-      sourceRange: { from: state.sourceFrom, to: state.sourceTo },
-      targetRange: state.targetFrom !== null && state.targetTo !== null ? { from: state.targetFrom, to: state.targetTo } : null,
-      targetValid: state.targetValid,
-      style: { ...state.style }
+    const activeMd = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    const targetMd = this.activeOperationMarkdownView ?? this.activeSelectedMarkdownView ?? activeMd;
+    const entry = targetMd ? this.leafModes.get(targetMd) : void 0;
+    const interactionMode = entry?.mode ?? "normal";
+    const effectiveOwnership = targetMd ? this.getEffectiveOwnership(targetMd) : "normal";
+    const cm = targetMd ? targetMd.editor?.cm ?? null : this.activeView;
+    const cmInspection = cm ? this.inspectEditorOwnership(cm) : null;
+    const effectiveEditable = cmInspection ? cmInspection.effectiveEditable : null;
+    const originMode = state.status === "source_selected" || state.status === "reconnecting" ? state.originMode : null;
+    const base = {
+      status: state.status,
+      interactionMode,
+      effectiveOwnership,
+      effectiveEditable,
+      compartmentPresent: cmInspection ? cmInspection.compartmentPresent : entry?.compartmentPresent ?? null,
+      guardInstalled: cmInspection ? cmInspection.guardInstalled : entry?.guardInstalled ?? null,
+      releasePending: Boolean(entry?.releasePending || cm && this.pendingReleaseViews.has(cm)),
+      pendingReleaseCount: this.pendingReleaseViews.size,
+      disconnectedUnverifiedCount: this.disconnectedUnverifiedCount,
+      lastTransitionOk: entry?.lastTransitionOk ?? null,
+      lastFailureReason: entry?.lastFailureReason ?? null,
+      originMode,
+      documentId: "documentId" in state ? state.documentId : null,
+      docRevision: "docRevision" in state ? state.docRevision : null,
+      selectedArrowId: state.status === "selected" || state.status === "reconnecting" ? state.arrowId : null,
+      selectedBranchOrdinal: state.status === "selected" || state.status === "reconnecting" ? state.branchOrdinal : null,
+      reconnectMode: state.status === "reconnecting" ? state.mode : null,
+      reconnectRole: state.status === "reconnecting" ? state.role : null,
+      sourceRange: state.status === "source_selected" ? { from: state.sourceFrom, to: state.sourceTo } : null,
+      targetRange: (state.status === "source_selected" || state.status === "reconnecting") && state.targetFrom !== null && state.targetTo !== null ? { from: state.targetFrom, to: state.targetTo } : null,
+      targetValid: state.status === "source_selected" || state.status === "reconnecting" ? state.targetValid : false,
+      style: state.status === "source_selected" ? { ...state.style } : null,
+      diagnosticsTelemetry: { ...this.passiveTelemetry }
     };
+    return base;
   }
   getDiagnosticTargetView() {
     const activeMarkdown = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
@@ -6962,7 +16248,10 @@ var ConnectionController = class {
       validationReason = "empty-selection";
       validationMessage = "No CM6 selection range.";
     }
-    const host = view ? this.findHostForView(view) : null;
+    const targetMd = info.markdownView ?? activeMarkdown ?? null;
+    const readingHost = targetMd?.getMode?.() === "preview" ? targetMd.containerEl?.querySelector?.(".markdown-reading-view") ?? null : null;
+    const editorHost = view ? this.findHostForView(view) : null;
+    const host = (readingHost && this.toolbarsByHost.has(readingHost) ? readingHost : null) ?? (editorHost && this.toolbarsByHost.has(editorHost) ? editorHost : null) ?? readingHost ?? editorHost ?? null;
     const toolbar = host ? this.toolbarsByHost.get(host) ?? null : null;
     const visibility = toolbar?.getVisibilitySnapshot() ?? null;
     let visualViewport = null;
@@ -6989,22 +16278,49 @@ var ConnectionController = class {
         pillInVisualViewport = r.width > 0 && r.height > 0 && r.bottom > vpTop && r.top < vpTop + vpHeight && r.right > vpLeft && r.left < vpLeft + vpWidth;
       }
     }
+    const leafEntry = targetMd ? this.leafModes.get(targetMd) : void 0;
+    const interactionMode = leafEntry?.mode ?? "normal";
+    const cmInspection = view ? this.inspectEditorOwnership(view) : null;
+    const effectiveOwnership = targetMd ? this.getEffectiveOwnership(targetMd) : cmInspection ? cmInspection.installedOwnership : "normal";
+    const effectiveEditable = cmInspection ? cmInspection.effectiveEditable : null;
+    let mobileLayout = toolbar?.getMobileLayoutSnapshot() ?? null;
+    if (import_obsidian5.Platform.isMobile && !mobileLayout && host) {
+      const hostRect = typeof host.getBoundingClientRect === "function" ? toMobileLayoutRectSnapshot(host.getBoundingClientRect()) : null;
+      const winInnerH = typeof window !== "undefined" && typeof window.innerHeight === "number" ? Math.round(window.innerHeight) : null;
+      mobileLayout = {
+        hostClass: summarizeDomClassName(host),
+        hostRect,
+        containingBlockClass: summarizeDomClassName(host) || null,
+        containingBlockRect: hostRect,
+        visualViewport: visualViewport ? {
+          width: Math.round(visualViewport.width),
+          height: Math.round(visualViewport.height),
+          offsetTop: Math.round(visualViewport.offsetTop),
+          offsetLeft: Math.round(visualViewport.offsetLeft)
+        } : null,
+        windowInnerHeight: winInnerH,
+        detectedObstructions: [],
+        cssInsets: readMobileCssInsets(host),
+        fallbackSource: null,
+        appliedDockBottom: null
+      };
+    }
     return {
       timestamp: new Date().toISOString(),
       stage1NativeSelection: {
         domHasSelection,
-        domRangeCount,
-        domCollapsed,
-        domTextLength,
-        domInActiveEditor
+        domRangeCount: sanitizeDiagnosticRequiredCount(domRangeCount),
+        domCollapsed: sanitizeDiagnosticRequiredBoolean(domCollapsed),
+        domTextLength: sanitizeDiagnosticRequiredCount(domTextLength),
+        domInActiveEditor: sanitizeDiagnosticBoolean(domInActiveEditor)
       },
       stage2Cm6Sync: {
         hasEditorView: Boolean(view),
-        cmFrom,
-        cmTo,
-        cmEmpty,
-        cmTextLength,
-        cmMatchesDomLength
+        cmFrom: sanitizeDiagnosticNumber(cmFrom, { nonNegative: true, integer: true }),
+        cmTo: sanitizeDiagnosticNumber(cmTo, { nonNegative: true, integer: true }),
+        cmEmpty: sanitizeDiagnosticBoolean(cmEmpty),
+        cmTextLength: sanitizeDiagnosticNumber(cmTextLength, { nonNegative: true, integer: true }),
+        cmMatchesDomLength: sanitizeDiagnosticBoolean(cmMatchesDomLength)
       },
       stage3ToolbarEligibility: {
         platformIsMobile: Boolean(import_obsidian5.Platform.isMobile),
@@ -7012,39 +16328,67 @@ var ConnectionController = class {
         viewMode: info.markdownView ? info.markdownView.getMode() : null,
         isLivePreview: info.isLivePreview,
         isActiveLeaf,
-        hasFocus,
-        isDragging,
-        idleEligible,
-        validationOk,
-        validationReason,
+        hasFocus: sanitizeDiagnosticRequiredBoolean(hasFocus),
+        isDragging: sanitizeDiagnosticRequiredBoolean(isDragging),
+        idleEligible: sanitizeDiagnosticRequiredBoolean(idleEligible),
+        validationOk: sanitizeDiagnosticBoolean(validationOk),
+        validationReason: sanitizeDiagnosticValidationReason(validationReason),
         validationMessage,
-        pillHidden: visibility?.pillHidden ?? null,
-        dockHidden: visibility?.dockHidden ?? null,
+        pillHidden: sanitizeDiagnosticBoolean(visibility?.pillHidden),
+        dockHidden: sanitizeDiagnosticBoolean(visibility?.dockHidden),
         pillRect: visibility?.pillRect ?? null,
         visualViewport,
-        pillInVisualViewport
+        pillInVisualViewport: sanitizeDiagnosticBoolean(pillInVisualViewport)
       },
       stage4InteractionCounters: {
-        sessionStatus: state.status,
+        sessionStatus: sanitizeDiagnosticSessionStatus(state.status),
         activeSessionDocId: state.status === "source_selected" ? state.documentId : null,
-        pointerDownCount: this.diagCounters.pointerDownCount,
-        pointerUpCount: this.diagCounters.pointerUpCount,
-        pointerCancelCount: this.diagCounters.pointerCancelCount,
-        lastPointerType: this.diagCounters.lastPointerType,
-        selectionUpdateCount: this.diagCounters.selectionUpdateCount,
-        focusCount: this.diagCounters.focusCount,
-        blurCount: this.diagCounters.blurCount,
-        toolbarTapCount: this.diagCounters.toolbarTapCount,
-        commandCount: this.diagCounters.commandCount,
-        lastEvent: this.diagCounters.lastEvent
-      }
+        pointerDownCount: sanitizeDiagnosticRequiredCount(this.diagCounters.pointerDownCount),
+        pointerUpCount: sanitizeDiagnosticRequiredCount(this.diagCounters.pointerUpCount),
+        pointerCancelCount: sanitizeDiagnosticRequiredCount(this.diagCounters.pointerCancelCount),
+        lastPointerType: sanitizePointerType(this.diagCounters.lastPointerType),
+        selectionUpdateCount: sanitizeDiagnosticRequiredCount(this.diagCounters.selectionUpdateCount),
+        focusCount: sanitizeDiagnosticRequiredCount(this.diagCounters.focusCount),
+        blurCount: sanitizeDiagnosticRequiredCount(this.diagCounters.blurCount),
+        toolbarTapCount: sanitizeDiagnosticRequiredCount(this.diagCounters.toolbarTapCount),
+        commandCount: sanitizeDiagnosticRequiredCount(this.diagCounters.commandCount),
+        lastEvent: sanitizeDiagnosticOptionalEventName(this.diagCounters.lastEvent)
+      },
+      interactionState: {
+        interactionMode,
+        effectiveOwnership,
+        effectiveEditable,
+        beforeEditable: leafEntry?.beforeEditable ?? null,
+        afterEditable: leafEntry?.afterEditable ?? null,
+        compartmentPresent: cmInspection ? cmInspection.compartmentPresent : leafEntry?.compartmentPresent ?? null,
+        guardInstalled: cmInspection ? cmInspection.guardInstalled : leafEntry?.guardInstalled ?? null,
+        releasePending: Boolean(leafEntry?.releasePending || view && this.pendingReleaseViews.has(view)),
+        pendingReleaseCount: this.pendingReleaseViews.size,
+        disconnectedUnverifiedCount: this.disconnectedUnverifiedCount,
+        lastTransitionOk: leafEntry?.lastTransitionOk ?? null,
+        lastFailureReason: leafEntry?.lastFailureReason ?? null
+      },
+      mobileLayout: import_obsidian5.Platform.isMobile ? mobileLayout : null
     };
   }
-  recordDiagnosticEvent(event, viewOverride) {
+  buildMutationDiagnosticMeta(outcome, operation, sessionId) {
+    return {
+      mutationOutcome: outcome.status,
+      mutationReason: outcome.reason,
+      authoritativeSource: outcome.authoritativeSource,
+      authoritativeAvailable: outcome.authoritativeAvailable,
+      exceptionOccurred: outcome.threw,
+      ...outcome.errorCode ? { errorCode: outcome.errorCode } : outcome.threw ? { errorCode: "DISPATCH_EXCEPTION" } : {},
+      operation,
+      ...sessionId !== void 0 ? { sessionId } : {}
+    };
+  }
+  recordDiagnosticEvent(event, viewOverride, meta) {
     if (this.isDestroyed)
       return;
     const point = this.buildDiagnosticPointSnapshot(viewOverride);
-    const entry = {
+    const cleanMeta = sanitizeDiagnosticEventMetadata(meta);
+    const entry = sanitizeDiagnosticEventEntry({
       timestamp: point.timestamp,
       event,
       pointerType: point.stage4InteractionCounters.lastPointerType,
@@ -7062,8 +16406,16 @@ var ConnectionController = class {
       dockHidden: point.stage3ToolbarEligibility.dockHidden,
       pillInVisualViewport: point.stage3ToolbarEligibility.pillInVisualViewport,
       validationReason: point.stage3ToolbarEligibility.validationReason,
-      sessionStatus: point.stage4InteractionCounters.sessionStatus
-    };
+      sessionStatus: point.stage4InteractionCounters.sessionStatus,
+      ...cleanMeta.mutationOutcome !== void 0 ? { mutationOutcome: cleanMeta.mutationOutcome } : {},
+      ...cleanMeta.mutationReason !== void 0 ? { mutationReason: cleanMeta.mutationReason } : {},
+      ...cleanMeta.authoritativeSource !== void 0 ? { authoritativeSource: cleanMeta.authoritativeSource } : {},
+      ...cleanMeta.authoritativeAvailable !== void 0 ? { authoritativeAvailable: cleanMeta.authoritativeAvailable } : {},
+      ...cleanMeta.exceptionOccurred !== void 0 ? { exceptionOccurred: cleanMeta.exceptionOccurred } : {},
+      ...cleanMeta.errorCode !== void 0 ? { errorCode: cleanMeta.errorCode } : {},
+      ...cleanMeta.operation !== void 0 ? { operation: cleanMeta.operation } : {},
+      ...cleanMeta.sessionId !== void 0 ? { sessionId: cleanMeta.sessionId } : {}
+    });
     this.diagnosticEvents.push(entry);
     if (this.diagnosticEvents.length > MAX_DIAGNOSTIC_EVENTS) {
       this.diagnosticEvents.shift();
@@ -7096,7 +16448,6 @@ var ConnectionController = class {
     };
   }
   destroy() {
-    this.isDestroyed = true;
     if (this.windowListenersAttached && typeof window !== "undefined" && typeof window.removeEventListener === "function") {
       window.removeEventListener("pointerup", this.handleWindowPointerEnd, true);
       window.removeEventListener("pointercancel", this.handleWindowPointerEnd, true);
@@ -7104,13 +16455,28 @@ var ConnectionController = class {
     }
     if (this.documentListenersAttached && typeof document !== "undefined" && typeof document.removeEventListener === "function") {
       document.removeEventListener("selectionchange", this.handleDocumentSelectionChange);
+      document.removeEventListener("more-arrows-overlay-select", this.handleOverlaySelectEvent);
+      document.removeEventListener("more-arrows-overlay-clear", this.handleOverlayClearEvent);
+      document.removeEventListener("more-arrows-dot-select", this.handleDotSelectEvent);
       this.documentListenersAttached = false;
     }
     this.activeDragViews.clear();
     this.diagnosticEvents = [];
     this.lastActiveSelection = null;
+    this.structuralCacheByDoc.clear();
     this.clearAllDebounceTimers();
     this.cancel("unload", false);
+    for (const [view, entry] of Array.from(this.leafModes.entries())) {
+      const res = entry.editorView ? this.applyOwnershipToEditorView(entry.editorView, "normal") : null;
+      this.applyLeafDomModeClasses(view, entry.editorView, res ? res.verifiedOwnership : "normal");
+    }
+    this.retryPendingReleases("destroy");
+    for (const restricted of Array.from(this.restrictedViews)) {
+      this.applyOwnershipToEditorView(restricted, "normal");
+    }
+    this.leafModes.clear();
+    this.clearAllExternalValidationTrackers();
+    this.isDestroyed = true;
     for (const toolbar of this.toolbarsByHost.values()) {
       toolbar.destroy();
     }
@@ -7120,7 +16486,15 @@ var ConnectionController = class {
     if (this.isDestroyed)
       return;
     const view = update.view;
+    if (this.pendingReleaseViews.size > 0) {
+      this.retryPendingReleases("update");
+    }
     const state = this.machine.getState();
+    if (update.docChanged) {
+      this.scheduleDiagnosticsForView(view, 350);
+    } else if (update.selectionSet) {
+      this.refreshVisibleDiagnosticsForView(view, view.hasFocus);
+    }
     if (update.selectionSet) {
       this.diagCounters.selectionUpdateCount += 1;
       this.diagCounters.lastEvent = "selectionSet";
@@ -7128,7 +16502,7 @@ var ConnectionController = class {
         this.draggingViews.delete(view);
         this.activeDragViews.delete(view);
       }
-      if (!update.state.selection.main.empty || state.status === "source_selected") {
+      if (!update.state.selection.main.empty || state.status === "source_selected" || state.status === "reconnecting") {
         this.recordDiagnosticEvent("selectionSet", view);
       }
     }
@@ -7142,8 +16516,8 @@ var ConnectionController = class {
       return;
     }
     const info = this.resolveViewInfo(view);
-    if (state.status === "source_selected" && view === this.activeView) {
-      if (!info.markdownView || !info.isLivePreview || info.documentId !== state.documentId) {
+    if ((state.status === "source_selected" || state.status === "reconnecting" || state.status === "selected") && (view === this.activeView || state.status === "selected" && info.documentId === state.documentId && !state.isReadingView)) {
+      if (state.status !== "selected" && (!info.markdownView || !info.isLivePreview || info.documentId !== state.documentId)) {
         this.cancel(info.documentId !== state.documentId ? "document-switch" : "left-live-preview", true);
         return;
       }
@@ -7151,17 +16525,38 @@ var ConnectionController = class {
         const docText = update.state.doc.toString();
         const mapped = this.machine.handleDocumentChange(update.changes, docText, (f, t) => rangeWithinExcludedContext(f, t, update.state));
         if (!mapped.ok) {
+          const opMdView = this.activeOperationMarkdownView ?? info.markdownView;
           this.clearDebounceTimerForView(view);
           this.activeView = null;
+          this.activeOperationMarkdownView = null;
+          this.syncExternalOverlaySelection(null, null);
           this.scheduleHighlightSync(view);
           this.hideAllToolbars();
+          if (opMdView) {
+            this.syncLeafOwnership(opMdView);
+            this.controllerCallbacks.onInteractionModeChanged?.();
+          }
           new import_obsidian5.Notice(mapped.message);
           return;
         }
         if (mapped.session.status === "source_selected") {
           this.scheduleHighlightSync(view);
+          this.syncToolbarForView(view);
+        } else if (mapped.session.status === "reconnecting" || mapped.session.status === "selected") {
+          this.syncToolbarForView(view);
+        } else if (mapped.session.status === "idle") {
+          this.activeSelectedMarkdownView = null;
+          this.syncExternalOverlaySelection(null, null);
+          this.hideAllToolbars();
+          if (info.markdownView) {
+            this.syncLeafOwnership(info.markdownView);
+          }
         }
       }
+    }
+    if (state.status === "selected") {
+      this.syncToolbarForView(view);
+      return;
     }
     if (state.status === "idle" && !view.hasFocus && !this.blurTimers.has(view)) {
       this.clearDebounceTimerForView(view);
@@ -7180,6 +16575,10 @@ var ConnectionController = class {
       window.clearTimeout(timerId);
     }
     this.debounceTimers.clear();
+    for (const timerId of this.diagnosticsTimers.values()) {
+      window.clearTimeout(timerId);
+    }
+    this.diagnosticsTimers.clear();
     for (const timerId of this.blurTimers.values()) {
       window.clearTimeout(timerId);
     }
@@ -7220,6 +16619,49 @@ var ConnectionController = class {
       return;
     const info = this.resolveViewInfo(view);
     const state = this.machine.getState();
+    if (state.status === "reconnecting") {
+      if (view !== this.activeView) {
+        return;
+      }
+      if (!info.markdownView || !info.isLivePreview || info.documentId !== state.documentId) {
+        this.cancel(info.documentId !== state.documentId ? "document-switch" : "left-live-preview", false);
+        return;
+      }
+      const sel2 = view.state.selection.main;
+      const docText2 = view.state.doc.toString();
+      const targetExcluded = sel2.from < sel2.to ? rangeWithinExcludedContext(sel2.from, sel2.to, view.state) : false;
+      const res = this.machine.updateReconnectTargetSelection({
+        documentId: info.documentId,
+        docText: docText2,
+        from: sel2.from,
+        to: sel2.to,
+        isLivePreview: info.isLivePreview,
+        targetExcluded
+      });
+      if (!res.ok) {
+        const opMdView = this.activeOperationMarkdownView ?? info.markdownView;
+        this.syncExternalOverlaySelection(null, null);
+        this.activeView = null;
+        this.activeOperationMarkdownView = null;
+        this.hideAllToolbars();
+        if (opMdView) {
+          this.syncLeafOwnership(opMdView);
+          this.controllerCallbacks.onInteractionModeChanged?.();
+        }
+        return;
+      }
+      const current = this.machine.getState();
+      if (current.status === "reconnecting") {
+        const toolbar2 = this.ensureToolbarForView(view);
+        toolbar2?.showReconnectDock(current);
+      }
+      return;
+    }
+    if (state.status === "selected") {
+      const toolbar2 = this.ensureToolbarForView(view);
+      toolbar2?.showSelectedDock(state);
+      return;
+    }
     if (state.status === "source_selected") {
       if (view !== this.activeView) {
         return;
@@ -7240,9 +16682,15 @@ var ConnectionController = class {
         targetExcluded
       });
       if (!res.ok) {
+        const opMdView = this.activeOperationMarkdownView ?? info.markdownView;
         this.clearHighlight(view);
         this.activeView = null;
+        this.activeOperationMarkdownView = null;
         this.hideAllToolbars();
+        if (opMdView) {
+          this.syncLeafOwnership(opMdView);
+          this.controllerCallbacks.onInteractionModeChanged?.();
+        }
         return;
       }
       const current = this.machine.getState();
@@ -7257,7 +16705,7 @@ var ConnectionController = class {
     const existingToolbar = host ? this.toolbarsByHost.get(host) : void 0;
     const activeMarkdown = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
     const sel = view.state.selection.main;
-    if (!shouldShowIdleToolbar({
+    if (info.markdownView && this.getInteractionMode(info.markdownView) !== "normal" || !shouldShowIdleToolbar({
       hasDocument: Boolean(info.markdownView && info.documentId),
       isLivePreview: info.isLivePreview,
       isActiveLeaf: info.markdownView !== null && info.markdownView === activeMarkdown,
@@ -7287,6 +16735,8 @@ var ConnectionController = class {
     this.recordDiagnosticEvent("syncToolbar:shown", view);
   }
   startFromView(view, documentId, docText, from, to, notifyOnFailure) {
+    const info = this.resolveViewInfo(view);
+    const originMode = info.markdownView ? this.getInteractionMode(info.markdownView) : "normal";
     const style = resolveDefaultConnectStyle(this.getSettings());
     const excluded = from < to ? rangeWithinExcludedContext(from, to, view.state) : false;
     const res = this.machine.start({
@@ -7294,14 +16744,27 @@ var ConnectionController = class {
       docText,
       from,
       to,
-      isLivePreview: this.resolveViewInfo(view).isLivePreview,
+      isLivePreview: info.isLivePreview,
       style,
-      sourceExcluded: excluded
+      sourceExcluded: excluded,
+      originMode
     });
     if (!res.ok) {
       if (notifyOnFailure) {
         new import_obsidian5.Notice(res.message);
       }
+      return;
+    }
+    const ownRes = this.applyOwnershipToEditorView(view, "anchor_select");
+    if (!ownRes.ok) {
+      this.machine.cancel("ownership-failed");
+      if (info.markdownView) {
+        this.syncLeafOwnership(info.markdownView, { desiredMode: originMode });
+      } else if (originMode === "normal" && (ownRes.verifiedOwnership !== "normal" || ownRes.guardInstalled)) {
+        this.applyOwnershipToEditorView(view, "normal");
+      }
+      this.controllerCallbacks.onInteractionModeChanged?.();
+      new import_obsidian5.Notice("Could not start Connect Mode: editor protection could not be verified.");
       return;
     }
     this.clearBlurTimerForView(view);
@@ -7312,10 +16775,21 @@ var ConnectionController = class {
     } else {
       this.activeView = view;
     }
-    view.dispatch({
-      selection: { anchor: to, head: to },
-      effects: setConnectHighlightEffect.of({ from, to })
-    });
+    this.activeOperationMarkdownView = info.markdownView;
+    try {
+      view.dispatch({
+        selection: { anchor: to, head: to },
+        effects: setConnectHighlightEffect.of({ from, to })
+      });
+    } catch {
+      this.cancel("ownership-failed", false);
+      new import_obsidian5.Notice("Could not start Connect Mode: selection update failed.");
+      return;
+    }
+    if (info.markdownView) {
+      this.syncLeafOwnership(info.markdownView);
+      this.controllerCallbacks.onInteractionModeChanged?.();
+    }
     const presets = this.getSettings().presets ?? [];
     const toolbar = this.ensureToolbarForView(view);
     toolbar?.showConnectDock(res.session, presets, null);
@@ -7394,13 +16868,50 @@ var ConnectionController = class {
     const toolbar = this.ensureToolbarForView(view);
     toolbar?.showConnectDock(res.session, presets, this.buildRecommendationForSession(res.session, docText, presets));
   }
-  commitOnActiveView(notifySuccess) {
-    this.diagCounters.toolbarTapCount += 1;
-    this.diagCounters.lastEvent = "toolbar:commit";
+  commitOnActiveView(notifySuccess, fromPendingReadWait = false) {
     const view = this.activeView;
     const state = this.machine.getState();
     if (!view || state.status !== "source_selected")
       return;
+    if (this.committingSessions.has(state.sessionId))
+      return;
+    if (!fromPendingReadWait) {
+      this.diagCounters.toolbarTapCount += 1;
+      this.diagCounters.lastEvent = "toolbar:commit";
+    }
+    const tracker = this.externalValidationBySession.get(state.sessionId);
+    if (tracker) {
+      if (tracker.conflictDetected || tracker.validationFailed || tracker.expired) {
+        const reason = tracker.conflictReason ?? "source-modified";
+        this.clearExternalValidationTracker(state.sessionId);
+        this.cancel(reason, true);
+        return;
+      }
+      if (tracker.activeReadTokens.size > 0) {
+        const infoCheck = this.resolveViewInfo(view);
+        if (!infoCheck.markdownView || !infoCheck.documentId || !infoCheck.isLivePreview) {
+          this.clearExternalValidationTracker(state.sessionId);
+          this.cancel("left-live-preview", true);
+          return;
+        }
+        const timeoutMs = this.getExternalValidationWaitTimeoutMs();
+        const deadlineAt = this.nowMs() + timeoutMs;
+        const sid = state.sessionId;
+        const timerId = typeof window !== "undefined" && typeof window.setTimeout === "function" ? window.setTimeout(() => this.handleExternalValidationTimeout(sid), timeoutMs) : null;
+        this.committingSessions.add(sid);
+        tracker.waitingCommit = {
+          kind: "connect",
+          notifySuccess,
+          view,
+          documentId: infoCheck.documentId,
+          expectedDocRef: view.state.doc,
+          wavesWaited: 0,
+          deadlineAt,
+          timerId
+        };
+        return;
+      }
+    }
     this.clearDebounceTimerForView(view);
     const info = this.resolveViewInfo(view);
     if (!info.markdownView || !info.documentId || !info.isLivePreview) {
@@ -7408,7 +16919,8 @@ var ConnectionController = class {
       return;
     }
     const sel = view.state.selection.main;
-    const docText = view.state.doc.toString();
+    const docRef = view.state.doc;
+    const docText = docRef.toString();
     const sourceExcluded = rangeWithinExcludedContext(state.sourceFrom, state.sourceTo, view.state);
     const targetExcluded = sel.from < sel.to ? rangeWithinExcludedContext(sel.from, sel.to, view.state) : false;
     const result = commitWithLiveSelection(this.machine, info.markdownView.editor, {
@@ -7419,29 +16931,969 @@ var ConnectionController = class {
       isLivePreview: info.isLivePreview,
       sourceExcluded,
       targetExcluded,
-      defaultLabelOrientation: getDefaultOrientationForStyle(state.style, this.getSettings())
+      defaultLabelOrientation: getDefaultOrientationForStyle(state.style, this.getSettings()),
+      identity: {
+        expectedCm: view,
+        expectedDocumentId: info.documentId,
+        getDocumentId: () => info.markdownView ? this.getMarkdownDocId(info.markdownView) : null,
+        expectedDocRef: docRef,
+        expectedDocText: docText,
+        requireNotComposing: true
+      }
     });
     if (!result.ok) {
+      const outcomeMeta = result.mutationOutcome ? this.buildMutationDiagnosticMeta(result.mutationOutcome, "connect", state.sessionId) : void 0;
       if (result.cancelled) {
+        const opMdView2 = this.activeOperationMarkdownView ?? info.markdownView;
+        this.clearExternalValidationTracker(state.sessionId);
+        if (result.reason === "mutation-indeterminate") {
+          this.recordDiagnosticEvent("commit:indeterminate", view, outcomeMeta);
+        }
         this.clearHighlight(view);
         this.activeView = null;
+        this.activeOperationMarkdownView = null;
         this.hideAllToolbars();
+        if (opMdView2) {
+          this.syncLeafOwnership(opMdView2);
+          this.controllerCallbacks.onInteractionModeChanged?.();
+        }
+        if (result.reason === "mutation-indeterminate") {
+          this.evaluateDiagnosticsForEditor(view);
+        }
       } else {
+        if (outcomeMeta) {
+          this.recordDiagnosticEvent("commit:not-committed", view, outcomeMeta);
+        }
         this.syncToolbarForView(view);
       }
       new import_obsidian5.Notice(result.message);
       return;
     }
+    if (result.mutationOutcome?.threw) {
+      this.recordDiagnosticEvent("commit:committed-with-dispatch-error", view, this.buildMutationDiagnosticMeta(result.mutationOutcome, "connect", state.sessionId));
+    }
+    this.clearExternalValidationTracker(state.sessionId);
+    const opMdView = this.activeOperationMarkdownView ?? info.markdownView;
     this.clearHighlight(view);
     this.activeView = null;
+    this.activeOperationMarkdownView = null;
     this.hideAllToolbars();
+    const transition = opMdView ? this.syncLeafOwnership(opMdView) : this.applyOwnershipToEditorView(view, "normal");
+    this.controllerCallbacks.onInteractionModeChanged?.();
     this.onArrowInserted({ id: result.arrowId, isBox: result.isBox });
-    if (notifySuccess) {
+    this.evaluateDiagnosticsForEditor(view);
+    if (!transition.ok && transition.connected) {
+      new import_obsidian5.Notice(`Connected arrow: ${result.arrowId} (note updated; editor mode restore pending recovery)`);
+    } else if (result.mutationOutcome?.threw) {
+      new import_obsidian5.Notice(`Connected arrow: ${result.arrowId} (note updated; host dispatch reported an error)`);
+    } else if (notifySuccess) {
       new import_obsidian5.Notice(`Connected arrow: ${result.arrowId}`);
     }
   }
+  commitReconnectOnActiveView(notifySuccess, fromPendingReadWait = false) {
+    const view = this.activeView;
+    const state = this.machine.getState();
+    if (!view || state.status !== "reconnecting")
+      return;
+    if (this.committingSessions.has(state.sessionId))
+      return;
+    if (!fromPendingReadWait) {
+      this.diagCounters.toolbarTapCount += 1;
+      this.diagCounters.lastEvent = "toolbar:reconnect-commit";
+    }
+    const tracker = this.externalValidationBySession.get(state.sessionId);
+    if (tracker) {
+      if (tracker.conflictDetected || tracker.validationFailed || tracker.expired) {
+        const reason = tracker.conflictReason ?? "source-modified";
+        this.clearExternalValidationTracker(state.sessionId);
+        this.cancel(reason, true);
+        return;
+      }
+      if (tracker.activeReadTokens.size > 0) {
+        const infoCheck = this.resolveViewInfo(view);
+        if (!infoCheck.markdownView || !infoCheck.documentId || !infoCheck.isLivePreview) {
+          this.clearExternalValidationTracker(state.sessionId);
+          this.cancel("left-live-preview", true);
+          return;
+        }
+        const timeoutMs = this.getExternalValidationWaitTimeoutMs();
+        const deadlineAt = this.nowMs() + timeoutMs;
+        const sid = state.sessionId;
+        const timerId = typeof window !== "undefined" && typeof window.setTimeout === "function" ? window.setTimeout(() => this.handleExternalValidationTimeout(sid), timeoutMs) : null;
+        this.committingSessions.add(sid);
+        tracker.waitingCommit = {
+          kind: "reconnect",
+          notifySuccess,
+          view,
+          documentId: infoCheck.documentId,
+          expectedDocRef: view.state.doc,
+          wavesWaited: 0,
+          deadlineAt,
+          timerId
+        };
+        return;
+      }
+    }
+    this.clearDebounceTimerForView(view);
+    const info = this.resolveViewInfo(view);
+    if (!info.markdownView || !info.documentId || !info.isLivePreview) {
+      this.cancel("left-live-preview", true);
+      return;
+    }
+    const sel = view.state.selection.main;
+    const docRef = view.state.doc;
+    const docText = docRef.toString();
+    const targetExcluded = sel.from < sel.to ? rangeWithinExcludedContext(sel.from, sel.to, view.state) : false;
+    const defaultStyle = resolveDefaultConnectStyle(this.getSettings());
+    this.machine.updateReconnectTargetSelection({
+      documentId: info.documentId,
+      docText,
+      from: sel.from,
+      to: sel.to,
+      isLivePreview: info.isLivePreview,
+      targetExcluded
+    });
+    const liveState = this.machine.getState();
+    const expectedRev = liveState.status === "reconnecting" ? liveState.docRevision : void 0;
+    const result = executeReconnectCommit(this.machine, info.markdownView.editor, {
+      documentId: info.documentId,
+      docText,
+      isLivePreview: info.isLivePreview,
+      targetFrom: sel.from,
+      targetTo: sel.to,
+      expectedRevision: expectedRev,
+      targetExcluded,
+      identity: {
+        expectedCm: view,
+        expectedDocumentId: info.documentId,
+        getDocumentId: () => info.markdownView ? this.getMarkdownDocId(info.markdownView) : null,
+        expectedDocRef: docRef,
+        expectedDocText: docText,
+        requireNotComposing: true
+      },
+      styleFallback: {
+        arrowType: state.isBox ? "margin,box" : "margin",
+        color: defaultStyle.color,
+        boxColor: defaultStyle.boxColor,
+        lineStyle: defaultStyle.lineStyle,
+        arrowhead: defaultStyle.arrowhead,
+        labelOrientation: defaultStyle.labelOrientation,
+        defaultLabelOrientation: getDefaultOrientationForStyle(defaultStyle, this.getSettings())
+      }
+    });
+    if (!result.ok) {
+      const outcomeMeta = result.mutationOutcome ? this.buildMutationDiagnosticMeta(result.mutationOutcome, "reconnect", state.sessionId) : void 0;
+      if (result.cancelled) {
+        const opMdView2 = this.activeOperationMarkdownView ?? info.markdownView;
+        this.clearExternalValidationTracker(state.sessionId);
+        if (result.reason === "mutation-indeterminate") {
+          this.recordDiagnosticEvent("reconnect-commit:indeterminate", view, outcomeMeta);
+        }
+        this.syncExternalOverlaySelection(null, null);
+        this.activeView = null;
+        this.activeOperationMarkdownView = null;
+        this.hideAllToolbars();
+        if (opMdView2) {
+          this.syncLeafOwnership(opMdView2);
+          this.controllerCallbacks.onInteractionModeChanged?.();
+        }
+        if (result.reason === "mutation-indeterminate") {
+          this.evaluateDiagnosticsForEditor(view);
+        }
+      } else {
+        if (outcomeMeta) {
+          this.recordDiagnosticEvent("reconnect-commit:not-committed", view, outcomeMeta);
+        }
+        this.syncToolbarForView(view);
+      }
+      new import_obsidian5.Notice(result.message);
+      return;
+    }
+    if (result.mutationOutcome?.threw) {
+      this.recordDiagnosticEvent("reconnect-commit:committed-with-dispatch-error", view, this.buildMutationDiagnosticMeta(result.mutationOutcome, "reconnect", state.sessionId));
+    }
+    this.clearExternalValidationTracker(state.sessionId);
+    const opMdView = this.activeOperationMarkdownView ?? info.markdownView;
+    this.evaluateDiagnosticsForEditor(view);
+    this.syncExternalOverlaySelection(null, null);
+    this.activeView = null;
+    this.activeSelectedMarkdownView = null;
+    this.activeOperationMarkdownView = null;
+    this.hideAllToolbars();
+    const transition = opMdView ? this.syncLeafOwnership(opMdView) : this.applyOwnershipToEditorView(view, "normal");
+    this.controllerCallbacks.onInteractionModeChanged?.();
+    if (!transition.ok && transition.connected) {
+      const actionLabel = result.mode === "attach-missing" ? `Attached endpoint for "${result.arrowId}"` : result.mode === "reselect-unclosed-box" ? `Repaired box "${result.arrowId}"` : `Reconnected ${result.role} of "${result.arrowId}"`;
+      new import_obsidian5.Notice(`${actionLabel} (note updated; editor mode restore pending recovery)`);
+    } else if (result.mutationOutcome?.threw) {
+      const actionLabel = result.mode === "attach-missing" ? `Attached endpoint for "${result.arrowId}"` : result.mode === "reselect-unclosed-box" ? `Repaired box "${result.arrowId}"` : `Reconnected ${result.role} of "${result.arrowId}"`;
+      new import_obsidian5.Notice(`${actionLabel} (note updated; host dispatch reported an error)`);
+    } else if (notifySuccess) {
+      const msg = result.mode === "attach-missing" ? `Attached endpoint for "${result.arrowId}"` : result.mode === "reselect-unclosed-box" ? `Repaired box "${result.arrowId}"` : `Reconnected ${result.role} of "${result.arrowId}"`;
+      new import_obsidian5.Notice(msg);
+    }
+  }
+  clearSelectionState() {
+    const prevMdView = this.activeSelectedMarkdownView;
+    if (this.machine.getState().status === "selected") {
+      this.machine.cancel("user-cancel");
+    }
+    this.activeSelectedMarkdownView = null;
+    this.syncExternalOverlaySelection(null, null);
+    this.hideAllToolbars();
+    if (prevMdView) {
+      this.syncLeafOwnership(prevMdView);
+    }
+  }
+  handleOverlaySelection(matches, clientX, clientY, viewOverride) {
+    if (this.isDestroyed || matches.length === 0)
+      return;
+    const state = this.machine.getState();
+    if (state.status === "source_selected" || state.status === "reconnecting") {
+      return;
+    }
+    const mdView = viewOverride ?? this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    if (!mdView || this.getEffectiveOwnership(mdView) !== "connection_browse")
+      return;
+    const applyPick = (pick) => {
+      if (state.status === "selected" && state.arrowId === pick.arrowId && state.branchOrdinal === pick.branchIndex) {
+        this.clearSelectionState();
+        return;
+      }
+      this.selectConnectionInView(mdView, pick.arrowId, pick.branchIndex);
+    };
+    if (matches.length === 1) {
+      applyPick(matches[0]);
+      return;
+    }
+    const docText = this.getMarkdownViewText(mdView);
+    const report = this.resolveSnapshotForMdView(mdView, docText).diagnosticsReport;
+    const menu = new import_obsidian5.Menu();
+    for (const candidate of matches) {
+      const group = report.groups.find((g) => g.arrowId === candidate.arrowId);
+      const endCount = group?.ends.length ?? 0;
+      const label = group?.start?.data.label;
+      const branchText = endCount > 1 && candidate.branchIndex !== null ? ` \xB7 Branch ${candidate.branchIndex + 1}/${endCount}` : "";
+      const labelText = label ? ` ("${label}")` : "";
+      menu.addItem((item) => {
+        item.setTitle(`${candidate.arrowId}${branchText}${labelText}`).onClick(() => {
+          applyPick(candidate);
+        });
+      });
+    }
+    menu.showAtPosition({ x: clientX, y: clientY });
+  }
+  handleDotSelect(detail, viewOverride) {
+    if (this.isDestroyed)
+      return;
+    const state = this.machine.getState();
+    if (state.status === "source_selected" || state.status === "reconnecting") {
+      return;
+    }
+    const mdView = viewOverride ?? this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    if (!mdView || this.getEffectiveOwnership(mdView) !== "connection_browse")
+      return;
+    if (state.status === "selected" && state.arrowId === detail.arrowId && state.branchOrdinal === detail.branchOrdinal) {
+      this.clearSelectionState();
+      return;
+    }
+    this.selectConnectionInView(mdView, detail.arrowId, detail.role === "start" ? null : detail.branchOrdinal);
+  }
+  selectConnectionInView(mdView, arrowId, branchOrdinal) {
+    const documentId = this.getMarkdownDocId(mdView);
+    const docText = this.getMarkdownViewText(mdView);
+    const isReadingView = mdView.getMode() === "preview";
+    const res = this.machine.selectConnection({
+      documentId,
+      docText,
+      arrowId,
+      branchOrdinal,
+      isReadingView
+    });
+    if (!res.ok) {
+      new import_obsidian5.Notice(res.message);
+      return false;
+    }
+    this.activeSelectedMarkdownView = mdView;
+    this.activeView = mdView.editor?.cm ?? null;
+    this.syncExternalOverlaySelection(arrowId, null);
+    const host = isReadingView ? mdView.containerEl.querySelector(".markdown-reading-view") ?? mdView.containerEl.querySelector(".markdown-preview-view") ?? mdView.containerEl : this.activeView ? this.findHostForView(this.activeView) : mdView.containerEl.querySelector(".markdown-source-view");
+    if (host) {
+      const toolbar = this.ensureToolbarForContainer(host, isReadingView ? null : this.activeView);
+      toolbar?.showSelectedDock(res.session);
+    }
+    return true;
+  }
+  handleSelectAtCursorCommand(editor) {
+    const mdView = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    if (!mdView)
+      return;
+    const docText = editor.getValue();
+    const offset = editor.posToOffset(editor.getCursor());
+    const cm = editor.cm;
+    const cachedSnap = cm?.state && cm.state.doc.toString() === docText ? getCachedLivePreviewScan(cm.state)?.snapshot : void 0;
+    const ids = findAllArrowIdsAtOffset(docText, offset, cachedSnap);
+    if (ids.length === 0) {
+      new import_obsidian5.Notice("No arrow found at cursor.");
+      return;
+    }
+    if (ids.length === 1) {
+      this.selectConnectionInView(mdView, ids[0], null);
+      return;
+    }
+    const menu = new import_obsidian5.Menu();
+    for (const id of ids) {
+      menu.addItem((item) => {
+        item.setTitle(`Select arrow: ${id}`).onClick(() => {
+          this.selectConnectionInView(mdView, id, null);
+        });
+      });
+    }
+    const coords = cm?.coordsAtPos(offset);
+    menu.showAtPosition({ x: coords?.left ?? 160, y: coords?.bottom ?? 160 });
+  }
+  handleReconnectCommand(editor, role) {
+    const mdView = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    const cm = editor.cm;
+    if (!mdView || !cm) {
+      new import_obsidian5.Notice("Reconnect is only available in Live Preview.");
+      return;
+    }
+    const state = this.machine.getState();
+    if (state.status === "selected") {
+      if (role === "source") {
+        this.handleMoveSourceSelected();
+      } else {
+        this.handleMoveTargetSelected();
+      }
+      return;
+    }
+    const docText = editor.getValue();
+    const offset = editor.posToOffset(editor.getCursor());
+    const cachedSnap = cm.state && cm.state.doc.toString() === docText ? getCachedLivePreviewScan(cm.state)?.snapshot : void 0;
+    const ids = findAllArrowIdsAtOffset(docText, offset, cachedSnap);
+    if (ids.length === 0) {
+      new import_obsidian5.Notice("Place cursor inside or select an arrow first.");
+      return;
+    }
+    if (ids.length === 1) {
+      if (this.selectConnectionInView(mdView, ids[0], null)) {
+        if (role === "source") {
+          this.handleMoveSourceSelected();
+        } else {
+          this.handleMoveTargetSelected();
+        }
+      }
+      return;
+    }
+    const menu = new import_obsidian5.Menu();
+    for (const id of ids) {
+      menu.addItem((item) => {
+        item.setTitle(`Reconnect ${role}: ${id}`).onClick(() => {
+          if (this.selectConnectionInView(mdView, id, null)) {
+            if (role === "source") {
+              this.handleMoveSourceSelected();
+            } else {
+              this.handleMoveTargetSelected();
+            }
+          }
+        });
+      });
+    }
+    const coords = cm.coordsAtPos(offset);
+    menu.showAtPosition({ x: coords?.left ?? 160, y: coords?.bottom ?? 160 });
+  }
+  handleJumpSelected() {
+    const state = this.machine.getState();
+    if (state.status !== "selected")
+      return;
+    const offset = this.machine.nextJumpOffset();
+    if (offset === null)
+      return;
+    const mdView = this.activeSelectedMarkdownView ?? this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    if (!mdView)
+      return;
+    if (state.isReadingView) {
+      const previewView = mdView.containerEl.querySelector(".markdown-preview-view");
+      if (previewView instanceof HTMLElement) {
+        const stops = Array.from(previewView.querySelectorAll(`[data-arrow-id="${state.arrowId}"].${"arrow-identifier-prettified-circle"}, [data-arrow-id="${state.arrowId}"].arrow-box`));
+        if (stops.length > 0) {
+          const idx = state.jumpCursor % stops.length;
+          const el = stops[idx];
+          if (el instanceof HTMLElement) {
+            el.scrollIntoView({ behavior: "smooth", block: "center" });
+            return;
+          }
+        }
+      }
+    }
+    const cm = mdView.editor?.cm ?? this.activeView;
+    if (cm) {
+      const clamped = Math.max(0, Math.min(offset, cm.state.doc.length));
+      cm.dispatch({
+        selection: { anchor: clamped, head: clamped },
+        effects: import_view4.EditorView.scrollIntoView(clamped, { y: "center" })
+      });
+    }
+  }
+  handleMoveSourceSelected() {
+    const state = this.machine.getState();
+    if (state.status !== "selected")
+      return;
+    this.enterReconnectFlow(state.arrowId, "source", null);
+  }
+  handleMoveTargetSelected() {
+    const state = this.machine.getState();
+    if (state.status !== "selected")
+      return;
+    const mdView = this.activeSelectedMarkdownView ?? this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    if (!mdView)
+      return;
+    const docText = this.getMarkdownViewText(mdView);
+    const documentId = this.getMarkdownDocId(mdView);
+    const liveSnap = this.resolveSnapshotForMdView(mdView, docText);
+    const resolved = resolveGroupBranchRefs(docText, state.arrowId, documentId, 0, {
+      tokens: liveSnap.tokens,
+      blockInfo: liveSnap.blockInfo,
+      snapshot: liveSnap
+    });
+    if (!resolved.group || !resolved.valid || resolved.branches.length === 0) {
+      new import_obsidian5.Notice(`Cannot move target: repair "${state.arrowId}" structure first.`);
+      return;
+    }
+    if (state.branchOrdinal !== null) {
+      const candidateRef = state.branchRef ?? resolved.branches[state.branchOrdinal];
+      if (!candidateRef || !validateBranchRefAgainstDoc(docText, candidateRef, {
+        tokens: liveSnap.tokens,
+        blockInfo: liveSnap.blockInfo,
+        snapshot: liveSnap
+      }).valid) {
+        new import_obsidian5.Notice("Selected branch is stale; re-select the target.");
+        this.selectConnectionInView(mdView, state.arrowId, null);
+        return;
+      }
+      this.enterReconnectFlow(state.arrowId, "target", candidateRef.branchOrdinal);
+      return;
+    }
+    if (resolved.branches.length === 1) {
+      this.enterReconnectFlow(state.arrowId, "target", 0);
+      return;
+    }
+    const menu = new import_obsidian5.Menu();
+    resolved.branches.forEach((b, idx) => {
+      const snippet = this.describeBranchSnippet(docText, b);
+      menu.addItem((item) => {
+        item.setTitle(`Move Target ${idx + 1}: ${snippet}`).onClick(() => {
+          this.enterReconnectFlow(state.arrowId, "target", idx);
+        });
+      });
+    });
+    menu.showAtPosition({ x: 180, y: 180 });
+  }
+  enterReconnectFlow(arrowId, role, branchOrdinal, mode = "reconnect-endpoint", unclosedToken = null) {
+    const mdView = this.activeSelectedMarkdownView ?? this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    const cm = mdView?.editor?.cm;
+    if (!mdView || !cm) {
+      new import_obsidian5.Notice("Switch to Live Preview mode to reconnect endpoints.");
+      return false;
+    }
+    const info = this.resolveViewInfo(cm);
+    if (!info.isLivePreview || !info.documentId) {
+      new import_obsidian5.Notice("Switch to Live Preview mode to reconnect endpoints.");
+      return false;
+    }
+    const docText = cm.state.doc.toString();
+    const originMode = this.getInteractionMode(mdView);
+    const started = this.machine.startReconnect({
+      documentId: info.documentId,
+      docText,
+      arrowId,
+      role,
+      branchOrdinal,
+      mode,
+      unclosedToken,
+      isLivePreview: info.isLivePreview,
+      originMode
+    });
+    if (!started.ok) {
+      new import_obsidian5.Notice(started.message);
+      return false;
+    }
+    const ownRes = this.applyOwnershipToEditorView(cm, "anchor_select");
+    if (!ownRes.ok) {
+      this.machine.cancel("ownership-failed");
+      this.syncLeafOwnership(mdView, { desiredMode: originMode });
+      this.controllerCallbacks.onInteractionModeChanged?.();
+      new import_obsidian5.Notice("Could not start Reconnect: editor protection could not be verified.");
+      return false;
+    }
+    this.activeView = cm;
+    this.activeSelectedMarkdownView = mdView;
+    this.activeOperationMarkdownView = mdView;
+    this.syncExternalOverlaySelection(arrowId, role === "target" ? branchOrdinal : null);
+    this.syncLeafOwnership(mdView);
+    this.controllerCallbacks.onInteractionModeChanged?.();
+    const toolbar = this.ensureToolbarForView(cm);
+    toolbar?.showReconnectDock(started.session);
+    return true;
+  }
+  startAttachMissing(mdView, params) {
+    this.activeSelectedMarkdownView = mdView;
+    return this.enterReconnectFlow(params.arrowId, params.role, null, params.mode ?? "attach-missing", params.unclosedToken ?? null);
+  }
+  handleEditSelected() {
+    const state = this.machine.getState();
+    if (state.status !== "selected")
+      return;
+    const mdView = this.activeSelectedMarkdownView ?? this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    if (!mdView || mdView.getMode() !== "source") {
+      new import_obsidian5.Notice("Switch to Live Preview mode to edit arrows.");
+      return;
+    }
+    const arrowId = state.arrowId;
+    this.clearSelectionState();
+    this.controllerCallbacks.onEditArrow?.(arrowId, mdView.editor);
+  }
+  handleDeleteSelected() {
+    const state = this.machine.getState();
+    if (state.status !== "selected")
+      return;
+    const mdView = this.activeSelectedMarkdownView ?? this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    if (!mdView || mdView.getMode() !== "source") {
+      new import_obsidian5.Notice("Switch to Live Preview mode to delete arrows.");
+      return;
+    }
+    const capturedRev = captureAuthoritativeEditorRevision(mdView.editor, mdView);
+    const docText = capturedRev.docText;
+    const documentId = capturedRev.documentId ?? this.getMarkdownDocId(mdView);
+    if (!documentId || documentId !== state.documentId) {
+      this.clearSelectionState();
+      return;
+    }
+    const liveSnap = this.resolveSnapshotForMdView(mdView, docText);
+    const resolved = resolveGroupBranchRefs(docText, state.arrowId, documentId, 0, {
+      tokens: liveSnap.tokens,
+      blockInfo: liveSnap.blockInfo,
+      snapshot: liveSnap
+    });
+    if (!resolved.group || !resolved.group.start) {
+      this.clearSelectionState();
+      return;
+    }
+    const sameAnchor = (a, b) => a === null ? b === null : b !== null && a.from === b.from && a.to === b.to && a.raw === b.raw;
+    const liveStartClose = resolved.group.startClose ? toTokenAnchorSnapshot(resolved.group.startClose) : null;
+    const sourceIntentOk = sameAnchor(state.sourceToken, toTokenAnchorSnapshot(resolved.group.start)) && sameAnchor(state.sourceCloseToken, liveStartClose);
+    const branchIntentOk = state.branchRef === null ? resolved.group.ends.length === state.targetTokens.length && state.targetTokens.every((t, idx) => {
+      const live = resolved.group.ends[idx];
+      const liveClose = live.close ? toTokenAnchorSnapshot(live.close) : null;
+      return sameAnchor(t.open, toTokenAnchorSnapshot(live.open)) && sameAnchor(t.close, liveClose);
+    }) : resolved.valid && resolved.branches.some((b) => sameAnchor(b.endOpen, state.branchRef.endOpen) && sameAnchor(b.endClose, state.branchRef.endClose));
+    if (!sourceIntentOk || !branchIntentOk) {
+      this.clearSelectionState();
+      return;
+    }
+    const cmView = capturedRev.cm ?? null;
+    const deleteIdentity = {
+      ...cmView ? { expectedCm: cmView } : {},
+      expectedDocumentId: documentId,
+      getDocumentId: () => this.getMarkdownDocId(mdView),
+      ...capturedRev.docRef !== null && capturedRev.docRef !== void 0 ? { expectedDocRef: capturedRev.docRef } : {},
+      expectedDocText: docText,
+      requireNotComposing: true
+    };
+    const buildDeleteMeta = (outcome) => this.buildMutationDiagnosticMeta(outcome, "delete");
+    if (resolved.group.ends.length <= 1) {
+      const changes = buildDeleteArrowChanges(docText, state.arrowId, {
+        precomputedSnapshot: liveSnap
+      });
+      if (changes.length > 0) {
+        const outcome = applyAtomicTextChangesWithOutcome(mdView.editor, changes, deleteIdentity);
+        if (outcome.status === "COMMITTED") {
+          if (outcome.threw) {
+            this.recordDiagnosticEvent("delete-arrow:committed-with-dispatch-error", cmView, buildDeleteMeta(outcome));
+          }
+          this.clearSelectionState();
+          this.refreshActiveDiagnosticsNow();
+          new import_obsidian5.Notice(`Deleted arrow group: ${state.arrowId}`);
+        } else if (outcome.status === "INDETERMINATE") {
+          this.recordDiagnosticEvent("delete-arrow:indeterminate", cmView, buildDeleteMeta(outcome));
+          this.clearSelectionState();
+          this.refreshActiveDiagnosticsNow();
+          new import_obsidian5.Notice(`Delete outcome for "${state.arrowId}" could not be verified; please review the note.`);
+        } else if (outcome.reason === "stale-revision" || outcome.reason === "authoritative-identity-changed" || outcome.reason === "ime-composing") {
+          this.recordDiagnosticEvent("delete-arrow:not-committed", cmView, buildDeleteMeta(outcome));
+          if (outcome.reason !== "ime-composing") {
+            this.clearSelectionState();
+          }
+          new import_obsidian5.Notice(outcome.reason === "ime-composing" ? "Finish IME composition before deleting arrow." : `Note changed before deleting arrow "${state.arrowId}"; cancelled cleanly.`);
+        } else {
+          this.recordDiagnosticEvent("delete-arrow:not-committed", cmView, buildDeleteMeta(outcome));
+          new import_obsidian5.Notice(`Cannot delete arrow "${state.arrowId}": atomic editor transaction unavailable.`);
+        }
+      }
+      return;
+    }
+    const performDeleteBranch = (ref) => {
+      const revCheck = isCapturedRevisionCurrent(mdView.editor, capturedRev, false);
+      if (!revCheck.ok) {
+        if (revCheck.reason !== "ime-composing") {
+          this.clearSelectionState();
+        }
+        new import_obsidian5.Notice(revCheck.reason === "ime-composing" ? "Finish IME composition before deleting branch." : `Note changed while delete menu was open; branch delete of "${ref.arrowId}" cancelled cleanly.`);
+        return;
+      }
+      const built = buildDeleteBranchChanges(docText, ref, liveSnap);
+      if (!built.ok || !built.changes) {
+        new import_obsidian5.Notice(built.message ?? "Cannot delete branch: selection is stale.");
+        this.clearSelectionState();
+        return;
+      }
+      const outcome = applyAtomicTextChangesWithOutcome(mdView.editor, built.changes, deleteIdentity);
+      if (outcome.status === "COMMITTED") {
+        if (outcome.threw) {
+          this.recordDiagnosticEvent("delete-branch:committed-with-dispatch-error", cmView, buildDeleteMeta(outcome));
+        }
+        this.refreshActiveDiagnosticsNow();
+        if (built.scope === "group") {
+          this.clearSelectionState();
+          new import_obsidian5.Notice(`Deleted arrow group: ${ref.arrowId}`);
+        } else {
+          this.selectConnectionInView(mdView, ref.arrowId, null);
+          new import_obsidian5.Notice(`Deleted Target ${ref.branchOrdinal + 1} of "${ref.arrowId}"`);
+        }
+      } else if (outcome.status === "INDETERMINATE") {
+        this.recordDiagnosticEvent("delete-branch:indeterminate", cmView, buildDeleteMeta(outcome));
+        this.clearSelectionState();
+        this.refreshActiveDiagnosticsNow();
+        new import_obsidian5.Notice(`Branch delete outcome for "${ref.arrowId}" could not be verified; please review the note.`);
+      } else if (outcome.reason === "stale-revision" || outcome.reason === "authoritative-identity-changed" || outcome.reason === "ime-composing") {
+        this.recordDiagnosticEvent("delete-branch:not-committed", cmView, buildDeleteMeta(outcome));
+        if (outcome.reason !== "ime-composing") {
+          this.clearSelectionState();
+        }
+        new import_obsidian5.Notice(outcome.reason === "ime-composing" ? "Finish IME composition before deleting branch." : `Note changed before deleting branch of "${ref.arrowId}"; cancelled cleanly.`);
+      } else {
+        this.recordDiagnosticEvent("delete-branch:not-committed", cmView, buildDeleteMeta(outcome));
+        new import_obsidian5.Notice("Cannot delete branch: atomic editor transaction unavailable.");
+      }
+    };
+    const performDeleteGroup = () => {
+      const revCheck = isCapturedRevisionCurrent(mdView.editor, capturedRev, false);
+      if (!revCheck.ok) {
+        if (revCheck.reason !== "ime-composing") {
+          this.clearSelectionState();
+        }
+        new import_obsidian5.Notice(revCheck.reason === "ime-composing" ? "Finish IME composition before deleting arrow group." : `Note changed while delete menu was open; delete of "${state.arrowId}" cancelled cleanly.`);
+        return;
+      }
+      const changes = buildDeleteArrowChanges(docText, state.arrowId, {
+        precomputedSnapshot: liveSnap
+      });
+      if (changes.length > 0) {
+        const outcome = applyAtomicTextChangesWithOutcome(mdView.editor, changes, deleteIdentity);
+        if (outcome.status === "COMMITTED") {
+          if (outcome.threw) {
+            this.recordDiagnosticEvent("delete-arrow:committed-with-dispatch-error", cmView, buildDeleteMeta(outcome));
+          }
+          this.clearSelectionState();
+          this.refreshActiveDiagnosticsNow();
+          new import_obsidian5.Notice(`Deleted entire arrow group: ${state.arrowId}`);
+        } else if (outcome.status === "INDETERMINATE") {
+          this.recordDiagnosticEvent("delete-arrow:indeterminate", cmView, buildDeleteMeta(outcome));
+          this.clearSelectionState();
+          this.refreshActiveDiagnosticsNow();
+          new import_obsidian5.Notice(`Delete outcome for "${state.arrowId}" could not be verified; please review the note.`);
+        } else if (outcome.reason === "stale-revision" || outcome.reason === "authoritative-identity-changed" || outcome.reason === "ime-composing") {
+          this.recordDiagnosticEvent("delete-arrow:not-committed", cmView, buildDeleteMeta(outcome));
+          if (outcome.reason !== "ime-composing") {
+            this.clearSelectionState();
+          }
+          new import_obsidian5.Notice(outcome.reason === "ime-composing" ? "Finish IME composition before deleting arrow group." : `Note changed before deleting arrow group "${state.arrowId}"; cancelled cleanly.`);
+        } else {
+          this.recordDiagnosticEvent("delete-arrow:not-committed", cmView, buildDeleteMeta(outcome));
+          new import_obsidian5.Notice(`Cannot delete arrow group "${state.arrowId}": atomic editor transaction unavailable.`);
+        }
+      }
+    };
+    const menu = new import_obsidian5.Menu();
+    if (state.branchOrdinal !== null && state.branchOrdinal < resolved.branches.length) {
+      const ref = state.branchRef ?? resolved.branches[state.branchOrdinal];
+      if (!ref || !validateBranchRefAgainstDoc(docText, ref, {
+        tokens: liveSnap.tokens,
+        blockInfo: liveSnap.blockInfo,
+        snapshot: liveSnap
+      }).valid) {
+        new import_obsidian5.Notice("Selected branch changed; re-select before deleting.");
+        this.selectConnectionInView(mdView, state.arrowId, null);
+        return;
+      }
+      menu.addItem((item) => {
+        item.setTitle(`Delete This Target (${ref.branchOrdinal + 1} of ${resolved.group.ends.length})`).onClick(() => performDeleteBranch(ref));
+      });
+    } else {
+      resolved.branches.forEach((b, idx) => {
+        const snippet = this.describeBranchSnippet(docText, b, liveSnap.blockInfo);
+        menu.addItem((item) => {
+          item.setTitle(`Delete Target ${idx + 1}: ${snippet}`).onClick(() => performDeleteBranch(b));
+        });
+      });
+    }
+    menu.addSeparator();
+    menu.addItem((item) => {
+      item.setTitle(`Delete Entire Group (${state.arrowId} \u2014 all ${resolved.group.ends.length} targets)`).onClick(() => performDeleteGroup());
+    });
+    menu.showAtPosition({ x: 180, y: 180 });
+  }
+  handleDiagnosticsRepairCommit(editor, action, capturedRevision, precomputedSnapshot) {
+    const rev = capturedRevision ?? captureAuthoritativeEditorRevision(editor);
+    const revCheck = isCapturedRevisionCurrent(editor, rev, false);
+    if (!revCheck.ok) {
+      return {
+        ok: false,
+        stale: revCheck.reason !== "ime-composing",
+        message: revCheck.reason === "ime-composing" ? "Finish IME composition before applying repair." : "Note changed before applying repair; cancelled cleanly."
+      };
+    }
+    const cm = rev.cm ?? null;
+    const lpCached = cm?.state ? getCachedLivePreviewScan(cm.state)?.snapshot : void 0;
+    const repairSnap = precomputedSnapshot ?? (lpCached && cm?.state?.doc === rev.docRef ? lpCached : void 0);
+    const built = buildGuidedRepairChanges(rev.docText, action, repairSnap);
+    if (!built.ok || !built.changes) {
+      return {
+        ok: false,
+        message: built.message ?? "Cannot apply repair safely."
+      };
+    }
+    const repairMeta = (outcome2) => this.buildMutationDiagnosticMeta(outcome2, "repair");
+    const outcome = applyAtomicTextChangesWithOutcome(editor, built.changes, {
+      expectedCm: rev.cm ?? void 0,
+      expectedDocumentId: rev.documentId,
+      getDocumentId: rev.getDocumentId,
+      expectedDocRef: rev.docRef ?? void 0,
+      expectedDocText: rev.docText,
+      requireNotComposing: true
+    });
+    if (outcome.status === "INDETERMINATE") {
+      this.recordDiagnosticEvent("repair:indeterminate", cm, repairMeta(outcome));
+      if (cm) {
+        this.evaluateDiagnosticsForEditor(cm);
+      } else {
+        this.refreshActiveDiagnosticsNow();
+      }
+      return {
+        ok: false,
+        message: "Repair outcome could not be verified; operation stopped without retrying. Please review the note."
+      };
+    }
+    if (outcome.status !== "COMMITTED") {
+      this.recordDiagnosticEvent("repair:not-committed", cm, repairMeta(outcome));
+      if (outcome.reason === "stale-revision" || outcome.reason === "authoritative-identity-changed" || outcome.reason === "ime-composing") {
+        return {
+          ok: false,
+          stale: outcome.reason !== "ime-composing",
+          message: outcome.reason === "ime-composing" ? "Finish IME composition before applying repair." : "Note changed before applying repair; cancelled cleanly."
+        };
+      }
+      return {
+        ok: false,
+        message: "Cannot apply repair: atomic CM6 transaction unavailable."
+      };
+    }
+    if (outcome.threw) {
+      this.recordDiagnosticEvent("repair:committed-with-dispatch-error", cm, repairMeta(outcome));
+    }
+    if (cm) {
+      this.evaluateDiagnosticsForEditor(cm);
+    } else {
+      this.refreshActiveDiagnosticsNow();
+    }
+    return {
+      ok: true,
+      message: built.scopePreview ?? "Repair applied.",
+      allocatedNewId: built.allocatedNewId
+    };
+  }
+  getStructuralReport() {
+    return this.currentStructuralReport;
+  }
+  getVisibleDiagnosticsReport() {
+    return [...this.currentVisibleDiagnostics];
+  }
+  getDiagnosticsTelemetry() {
+    return { ...this.passiveTelemetry };
+  }
+  scheduleDiagnosticsForView(view, delayMs) {
+    const info = this.resolveViewInfo(view);
+    const key = info.documentId ?? "__active__";
+    const prev = this.diagnosticsTimers.get(key);
+    if (prev !== void 0) {
+      window.clearTimeout(prev);
+    }
+    const timerId = window.setTimeout(() => {
+      this.diagnosticsTimers.delete(key);
+      if (!this.isDestroyed && view.dom.isConnected) {
+        this.evaluateDiagnosticsForEditor(view);
+      }
+    }, delayMs);
+    this.diagnosticsTimers.set(key, timerId);
+  }
+  evaluateDiagnosticsForEditor(view) {
+    if (!view || !view.state || typeof view.state.doc?.toString !== "function") {
+      return [];
+    }
+    const info = this.resolveViewInfo(view);
+    const docId = info.documentId ?? "active";
+    const docRef = view.state.doc;
+    const docText = view.state.doc.toString();
+    const existing = this.structuralCacheByDoc.get(docId);
+    let report;
+    if (existing && existing.docRef === docRef) {
+      report = existing.report;
+    } else {
+      const cachedScan = getCachedLivePreviewScan(view.state);
+      if (cachedScan) {
+        this.passiveTelemetry.scanReuseHits += 1;
+        this.passiveTelemetry.lastScanMs = cachedScan.scanMs;
+        const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+        report = cachedScan.snapshot.diagnosticsReport;
+        const t1 = typeof performance !== "undefined" ? performance.now() : Date.now();
+        this.passiveTelemetry.lastDiagnosticsMs = Math.max(0, t1 - t0);
+      } else {
+        this.passiveTelemetry.scanFullRuns += 1;
+        const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+        const snapshot = analyzeDocumentSnapshot(docText);
+        const t1 = typeof performance !== "undefined" ? performance.now() : Date.now();
+        report = snapshot.diagnosticsReport;
+        this.passiveTelemetry.lastScanMs = Math.max(0, t1 - t0);
+        this.passiveTelemetry.lastDiagnosticsMs = 0;
+      }
+      this.structuralCacheByDoc.set(docId, { docRef, docText, report });
+    }
+    this.activeDocumentDiagnosticsKey = docId;
+    const sel = view.state.selection.main;
+    return this.applyLayer2Filter(report, sel.from, sel.to, Boolean(view.hasFocus));
+  }
+  evaluateDiagnosticsForDocument(documentId, docText) {
+    const existing = this.structuralCacheByDoc.get(documentId);
+    let report;
+    if (existing && existing.docText === docText) {
+      report = existing.report;
+    } else {
+      this.passiveTelemetry.scanFullRuns += 1;
+      const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+      const snapshot = analyzeDocumentSnapshot(docText);
+      const t1 = typeof performance !== "undefined" ? performance.now() : Date.now();
+      report = snapshot.diagnosticsReport;
+      this.passiveTelemetry.lastScanMs = Math.max(0, t1 - t0);
+      this.passiveTelemetry.lastDiagnosticsMs = 0;
+      this.structuralCacheByDoc.set(documentId, {
+        docRef: null,
+        docText,
+        report
+      });
+    }
+    this.activeDocumentDiagnosticsKey = documentId;
+    return this.applyLayer2Filter(report, 0, 0, false);
+  }
+  refreshVisibleDiagnosticsForView(view, hasFocus) {
+    if (!view || !view.state?.doc) {
+      return [];
+    }
+    const info = this.resolveViewInfo(view);
+    const docId = info.documentId ?? "active";
+    const existing = this.structuralCacheByDoc.get(docId);
+    if (!existing || existing.docRef !== view.state.doc) {
+      return this.evaluateDiagnosticsForEditor(view);
+    }
+    this.activeDocumentDiagnosticsKey = docId;
+    const sel = view.state.selection.main;
+    return this.applyLayer2Filter(existing.report, sel.from, sel.to, hasFocus);
+  }
+  refreshActiveDiagnosticsNow() {
+    if (this.isDestroyed)
+      return;
+    const mdView = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    if (!mdView) {
+      this.activeDocumentDiagnosticsKey = null;
+      this.currentStructuralReport = null;
+      this.currentVisibleDiagnostics = [];
+      this.passiveTelemetry.structuralDiagnosticCount = 0;
+      this.passiveTelemetry.visibleDiagnosticCount = 0;
+      this.controllerCallbacks.onDiagnosticsChanged?.([], null);
+      return;
+    }
+    const cm = mdView.editor?.cm;
+    if (cm && cm.state?.doc && mdView.getMode() === "source") {
+      this.evaluateDiagnosticsForEditor(cm);
+    } else {
+      this.evaluateDiagnosticsForDocument(this.getMarkdownDocId(mdView), this.getMarkdownViewText(mdView));
+    }
+  }
+  applyLayer2Filter(report, cursorFrom, cursorTo, hasFocus) {
+    const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const visible = getVisibleDiagnostics(report, cursorFrom, cursorTo, hasFocus);
+    const t1 = typeof performance !== "undefined" ? performance.now() : Date.now();
+    this.passiveTelemetry.lastFilterMs = Math.max(0, t1 - t0);
+    this.passiveTelemetry.structuralDiagnosticCount = report.diagnostics.length;
+    this.passiveTelemetry.visibleDiagnosticCount = visible.length;
+    this.currentStructuralReport = report;
+    this.currentVisibleDiagnostics = visible;
+    this.controllerCallbacks.onDiagnosticsChanged?.(visible, report);
+    return visible;
+  }
+  syncExternalOverlaySelection(arrowId, reconnectBranchOrdinal) {
+    const state = this.machine.getState();
+    if (this.activeView) {
+      const mgr = typeof this.activeView.plugin === "function" ? this.activeView.plugin(arrowsViewPlugin)?.arrowsManager : void 0;
+      mgr?.setExternalSelection(arrowId);
+      mgr?.setReconnectOrigin(state.status === "reconnecting" ? arrowId : null, reconnectBranchOrdinal);
+    }
+    this.controllerCallbacks.onSetExternalSelection?.(arrowId);
+    this.controllerCallbacks.onSetReconnectOrigin?.(state.status === "reconnecting" ? arrowId : null, reconnectBranchOrdinal);
+  }
+  findMarkdownViewForEventTarget(target) {
+    let matched = null;
+    if (target instanceof Node) {
+      this.app.workspace.iterateAllLeaves((leaf) => {
+        if (matched)
+          return;
+        if (leaf?.view instanceof import_obsidian5.MarkdownView && leaf.view.containerEl.contains(target)) {
+          matched = leaf.view;
+        }
+      });
+    }
+    return matched ?? this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+  }
+  getMarkdownDocId(mdView) {
+    const leafId = mdView.leaf?.id ?? "leaf";
+    return mdView.file?.path ?? `untitled:${leafId}`;
+  }
+  getMarkdownViewText(mdView) {
+    if (typeof mdView.getViewData === "function") {
+      return mdView.getViewData();
+    }
+    if (mdView.editor && typeof mdView.editor.getValue === "function") {
+      return mdView.editor.getValue();
+    }
+    return "";
+  }
+  describeBranchSnippet(docText, branch, blockInfo) {
+    if (branch.endClose) {
+      return `"${summarizeSelectionPreview(docText.slice(branch.endOpen.to, branch.endClose.from))}" (L${getLineNumberAtOffset(docText, branch.endOpen.from, blockInfo)})`;
+    }
+    return `L${getLineNumberAtOffset(docText, branch.endOpen.from, blockInfo)}`;
+  }
+  resolveSnapshotForMdView(mdView, docText) {
+    const cm = mdView.editor?.cm;
+    if (cm?.state && cm.state.doc.toString() === docText) {
+      const cached = getCachedLivePreviewScan(cm.state);
+      if (cached)
+        return cached.snapshot;
+    }
+    return analyzeDocumentSnapshot(docText);
+  }
   resolveViewInfo(editorView) {
-    const cmLivePreview = Boolean(editorView.state.field(import_obsidian5.editorLivePreviewField, false));
+    const cmLivePreview = Boolean(editorView?.state && typeof editorView.state.field === "function" ? editorView.state.field(import_obsidian5.editorLivePreviewField, false) : false);
     let matchedView = null;
     const active = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
     if (active && active.editor?.cm === editorView) {
@@ -7471,14 +17923,19 @@ var ConnectionController = class {
     };
   }
   findHostForView(view) {
-    const sourceView = view.dom.closest(".markdown-source-view");
+    const sourceView = typeof view?.dom?.closest === "function" ? view.dom.closest(".markdown-source-view") : null;
     if (sourceView instanceof HTMLElement) {
       return sourceView;
     }
-    return view.dom.parentElement instanceof HTMLElement ? view.dom.parentElement : null;
+    return view?.dom?.parentElement instanceof HTMLElement ? view.dom.parentElement : null;
   }
   ensureToolbarForView(view) {
     const host = this.findHostForView(view);
+    if (!host || !host.isConnected)
+      return null;
+    return this.ensureToolbarForContainer(host, view);
+  }
+  ensureToolbarForContainer(host, view) {
     if (!host || !host.isConnected)
       return null;
     for (const [el, tb] of Array.from(this.toolbarsByHost.entries())) {
@@ -7493,8 +17950,23 @@ var ConnectionController = class {
         onStartConnect: (targetView) => this.handleStartFromToolbar(targetView),
         onSelectPreset: (preset) => this.handlePresetSelect(preset),
         onUseMarginBox: () => this.handleUseMarginBox(),
-        onCommitConnect: () => this.commitOnActiveView(true),
+        onCommitConnect: () => {
+          const st = this.machine.getState();
+          if (st.status === "reconnecting") {
+            this.commitReconnectOnActiveView(true);
+          } else {
+            this.commitOnActiveView(true);
+          }
+        },
         onCancelConnect: () => this.cancel("user-cancel", false),
+        onJumpSelected: () => this.handleJumpSelected(),
+        onMoveSourceSelected: () => this.handleMoveSourceSelected(),
+        onMoveTargetSelected: () => this.handleMoveTargetSelected(),
+        onEditSelected: () => this.handleEditSelected(),
+        onDeleteSelected: () => this.handleDeleteSelected(),
+        onOpenManagerSelected: () => {
+          this.controllerCallbacks.onOpenManager?.("connections");
+        },
         onToolbarPointerDown: () => {
           this.lastToolbarPointerDownAt = Date.now();
           this.diagCounters.lastEvent = "toolbar:pointerdown";
@@ -7523,9 +17995,12 @@ var ConnectionController = class {
         return;
       const state = this.machine.getState();
       const effectVal = state.status === "source_selected" && this.activeView === view && state.sourceFrom < state.sourceTo && state.sourceTo <= view.state.doc.length ? { from: state.sourceFrom, to: state.sourceTo } : null;
-      view.dispatch({
-        effects: setConnectHighlightEffect.of(effectVal)
-      });
+      try {
+        view.dispatch({
+          effects: setConnectHighlightEffect.of(effectVal)
+        });
+      } catch {
+      }
     });
   }
   clearHighlight(view) {
@@ -7566,12 +18041,45 @@ var ArrowsPlugin = class extends import_obsidian6.Plugin {
   constructor() {
     super(...arguments);
     this.lastInsertedArrow = null;
+    this.statusBarEl = null;
+    this.modeToggleButtons = /* @__PURE__ */ new Map();
+    this.headerActionButtons = /* @__PURE__ */ new Map();
+    this.latestVisibleDiagnostics = [];
+    this.handleStatusBarClick = () => {
+      const tab = this.latestVisibleDiagnostics.length > 0 ? "diagnostics" : "connections";
+      this.openConnectionManager(tab);
+    };
   }
   async onload() {
     await this.loadSettings();
     this.addSettingTab(new ArrowsSettingTab(this.app, this));
     this.connectionController = new ConnectionController(this.app, () => this.settings, (info) => {
       this.lastInsertedArrow = info;
+    }, {
+      onDiagnosticsChanged: (visible) => {
+        this.latestVisibleDiagnostics = visible;
+        this.updatePassiveDiagnosticsIndicators();
+      },
+      onOpenManager: (tab) => {
+        this.openConnectionManager(tab);
+      },
+      onEditArrow: (arrowId, editor) => {
+        const rev = captureAuthoritativeEditorRevision(editor);
+        const cm = rev.cm;
+        const cachedSnap = cm?.state && cm.state.doc === rev.docRef ? getCachedLivePreviewScan(cm.state)?.snapshot : void 0;
+        const snap = cachedSnap ?? analyzeDocumentSnapshot(rev.docText);
+        if (getArrowEditInitialState(rev.docText, arrowId, snap)) {
+          new QuickInsertArrowModal(this.app, editor, this, "edit", arrowId, rev).open();
+        } else {
+          new import_obsidian6.Notice(`Cannot edit "${arrowId}": missing start tag.`);
+        }
+      },
+      onSetExternalSelection: (arrowId) => {
+        this.readingViewManager?.setExternalSelection(arrowId);
+      },
+      onInteractionModeChanged: () => {
+        this.refreshHeaderModeToggles();
+      }
     });
     this.extensions = [
       getArrowsConfigExtension(this.settings),
@@ -7580,63 +18088,83 @@ var ArrowsPlugin = class extends import_obsidian6.Plugin {
     ];
     this.registerEditorExtension(this.extensions);
     this.readingViewManager = new ReadingViewArrowsManager(this.app.workspace, () => this.settings);
+    if (!import_obsidian6.Platform.isMobile && typeof this.addStatusBarItem === "function") {
+      this.statusBarEl = this.addStatusBarItem();
+      this.statusBarEl.classList.add("more-arrows-status-bar", "is-hidden");
+      this.statusBarEl.addEventListener("click", this.handleStatusBarClick);
+    }
     this.registerMarkdownPostProcessor((el, ctx) => {
       this.readingViewManager.postProcess(el, ctx);
     });
     this.registerEvent(this.app.workspace.on("layout-change", () => {
       this.readingViewManager.scheduleRefreshAll();
       this.connectionController.handleWorkspaceChange("layout-change");
+      this.refreshHeaderModeToggles();
+      this.refreshHeaderManagerActions();
     }));
     this.registerEvent(this.app.workspace.on("active-leaf-change", () => {
       this.readingViewManager.scheduleRefreshAll();
       this.connectionController.handleWorkspaceChange("active-leaf-change");
+      this.refreshHeaderModeToggles();
+      this.refreshHeaderManagerActions();
     }));
     this.registerEvent(this.app.workspace.on("file-open", () => {
       this.readingViewManager.handleFileOpen();
       this.connectionController.handleWorkspaceChange("file-open");
+      this.refreshHeaderModeToggles();
+      this.refreshHeaderManagerActions();
     }));
     this.registerEvent(this.app.workspace.on("editor-change", () => {
       this.readingViewManager.invalidateCaches(this.app.workspace.getActiveFile()?.path);
     }));
     this.registerEvent(this.app.vault.on("modify", (file) => {
       this.readingViewManager.invalidateCaches(file.path);
+      this.connectionController.handleExternalFileModify(file.path);
     }));
     this.app.workspace.onLayoutReady(() => {
       this.readingViewManager.scheduleRefreshAll();
+      this.refreshHeaderModeToggles();
+      this.refreshHeaderManagerActions();
+      this.connectionController.refreshActiveDiagnosticsNow();
     });
     this.addCommand({
       id: "insert-arrow-quick",
       name: "Insert arrow (Quick Insert)",
       editorCallback: (editor) => {
-        new QuickInsertArrowModal(this.app, editor, this, "auto").open();
+        const rev = captureAuthoritativeEditorRevision(editor);
+        new QuickInsertArrowModal(this.app, editor, this, "auto", void 0, rev).open();
       }
     });
     this.addCommand({
       id: "insert-arrow-end",
       name: "Insert matching arrow end",
       editorCallback: (editor) => {
-        insertMatchingArrowEnd(editor, this);
+        const rev = captureAuthoritativeEditorRevision(editor);
+        insertMatchingArrowEnd(editor, this, rev);
       }
     });
     this.addCommand({
       id: "wrap-arrow-box",
       name: "Wrap selection as arrow box",
       editorCallback: (editor) => {
-        new QuickInsertArrowModal(this.app, editor, this, "box").open();
+        const rev = captureAuthoritativeEditorRevision(editor);
+        new QuickInsertArrowModal(this.app, editor, this, "box", void 0, rev).open();
       }
     });
     this.addCommand({
       id: "edit-arrow",
       name: "Edit arrow (Update start & ends)",
       editorCallback: (editor) => {
-        const docText = editor.getValue();
-        const offset = editor.posToOffset(editor.getCursor());
-        const targetId = findArrowIdAtOffset(docText, offset);
-        if (targetId && getArrowEditInitialState(docText, targetId)) {
-          new QuickInsertArrowModal(this.app, editor, this, "edit", targetId).open();
+        const rev = captureAuthoritativeEditorRevision(editor);
+        const cm = rev.cm;
+        const cachedSnap = cm?.state && cm.state.doc === rev.docRef ? getCachedLivePreviewScan(cm.state)?.snapshot : void 0;
+        const snap = cachedSnap ?? analyzeDocumentSnapshot(rev.docText);
+        const targetId = findArrowIdAtOffset(rev.docText, rev.selectionFrom, snap);
+        if (targetId && getArrowEditInitialState(rev.docText, targetId, snap)) {
+          new QuickInsertArrowModal(this.app, editor, this, "edit", targetId, rev).open();
         } else {
-          new ArrowPickerModal(this.app, editor, this, "edit", (pickedId) => {
-            new QuickInsertArrowModal(this.app, editor, this, "edit", pickedId).open();
+          new ArrowPickerModal(this.app, editor, this, "edit", (pickedId, pickedRev) => {
+            new QuickInsertArrowModal(this.app, editor, this, "edit", pickedId, pickedRev).open();
           }).open();
         }
       }
@@ -7645,14 +18173,16 @@ var ArrowsPlugin = class extends import_obsidian6.Plugin {
       id: "delete-arrow",
       name: "Delete arrow (Remove start & ends)",
       editorCallback: (editor) => {
-        const docText = editor.getValue();
-        const offset = editor.posToOffset(editor.getCursor());
-        const targetId = findArrowIdAtOffset(docText, offset);
+        const rev = captureAuthoritativeEditorRevision(editor);
+        const cm = rev.cm;
+        const cachedSnap = cm?.state && cm.state.doc === rev.docRef ? getCachedLivePreviewScan(cm.state)?.snapshot : void 0;
+        const snap = cachedSnap ?? analyzeDocumentSnapshot(rev.docText);
+        const targetId = findArrowIdAtOffset(rev.docText, rev.selectionFrom, snap);
         if (targetId) {
-          executeDeleteArrow(editor, targetId);
+          executeDeleteArrow(editor, targetId, rev, snap);
         } else {
-          new ArrowPickerModal(this.app, editor, this, "delete", (pickedId) => {
-            executeDeleteArrow(editor, pickedId);
+          new ArrowPickerModal(this.app, editor, this, "delete", (pickedId, pickedRev) => {
+            executeDeleteArrow(editor, pickedId, pickedRev);
           }).open();
         }
       }
@@ -7679,6 +18209,61 @@ var ArrowsPlugin = class extends import_obsidian6.Plugin {
         new ConnectDiagnosticsModal(this.app, formatConnectDiagnostics(snapshot)).open();
       }
     });
+    this.addCommand({
+      id: "manage-connections-diagnostics",
+      name: "Manage connections & diagnostics",
+      checkCallback: (checking) => {
+        const mdView = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
+        if (!mdView)
+          return false;
+        if (!checking) {
+          const tab = this.latestVisibleDiagnostics.length > 0 ? "diagnostics" : "connections";
+          this.openConnectionManager(tab, mdView);
+        }
+        return true;
+      }
+    });
+    this.addCommand({
+      id: "select-connection-at-cursor",
+      name: "Select connection at cursor",
+      editorCallback: (editor) => {
+        this.connectionController.handleSelectAtCursorCommand(editor);
+      }
+    });
+    this.addCommand({
+      id: "reconnect-arrow-source",
+      name: "Reconnect arrow source",
+      editorCallback: (editor) => {
+        this.connectionController.handleReconnectCommand(editor, "source");
+      }
+    });
+    this.addCommand({
+      id: "resolve-ambiguous-dollar-quick-fix",
+      name: "Resolve ambiguous $ delimiter (Quick Fix)",
+      editorCallback: (editor) => {
+        new AmbiguousDollarQuickFixModal(this.app, editor, this).open();
+      }
+    });
+    this.addCommand({
+      id: "toggle-connection-mode",
+      name: "Toggle Connection Mode",
+      checkCallback: (checking) => {
+        const mdView = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
+        if (!mdView)
+          return false;
+        if (!checking) {
+          this.connectionController.toggleConnectionMode(mdView);
+        }
+        return true;
+      }
+    });
+    this.addCommand({
+      id: "reconnect-arrow-target",
+      name: "Reconnect arrow target",
+      editorCallback: (editor) => {
+        this.connectionController.handleReconnectCommand(editor, "target");
+      }
+    });
     window.__moreArrowsDebug = () => {
       const livePreview = [];
       iterateCM6(this.app.workspace, (view) => {
@@ -7697,13 +18282,144 @@ var ArrowsPlugin = class extends import_obsidian6.Plugin {
     };
   }
   onunload() {
-    delete window.__moreArrowsDebug;
+    if (typeof window !== "undefined") {
+      delete window.__moreArrowsDebug;
+    }
+    this.removeAllHeaderModeToggles();
+    this.removeAllHeaderManagerActions();
+    if (this.statusBarEl) {
+      this.statusBarEl.removeEventListener("click", this.handleStatusBarClick);
+      this.statusBarEl.remove();
+      this.statusBarEl = null;
+    }
     if (this.connectionController) {
       this.connectionController.destroy();
     }
     if (this.readingViewManager) {
       this.readingViewManager.destroyAll();
     }
+  }
+  openConnectionManager(tab, viewOverride) {
+    const mdView = viewOverride ?? this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
+    if (!mdView) {
+      new import_obsidian6.Notice("Open a Markdown note first.");
+      return;
+    }
+    const initialTab = tab ?? (this.latestVisibleDiagnostics.length > 0 ? "diagnostics" : "connections");
+    new ConnectionManagerModal(this.app, mdView, this, initialTab).open();
+  }
+  removeAllHeaderModeToggles() {
+    for (const btn of this.modeToggleButtons.values()) {
+      btn.remove();
+    }
+    this.modeToggleButtons.clear();
+  }
+  refreshHeaderModeToggles() {
+    const openMarkdownViews = /* @__PURE__ */ new Set();
+    this.app.workspace.iterateAllLeaves((leaf) => {
+      if (leaf?.view instanceof import_obsidian6.MarkdownView) {
+        openMarkdownViews.add(leaf.view);
+      }
+    });
+    for (const [view, btn] of Array.from(this.modeToggleButtons.entries())) {
+      if (!openMarkdownViews.has(view) || !btn.isConnected) {
+        btn.remove();
+        this.modeToggleButtons.delete(view);
+      }
+    }
+    for (const view of openMarkdownViews) {
+      const toggleState = typeof this.connectionController?.getHeaderModeToggleState === "function" ? this.connectionController.getHeaderModeToggleState(view) : null;
+      const isConn = toggleState?.mode === "connection" || !toggleState && this.connectionController?.getInteractionMode(view) === "connection";
+      const isActive = toggleState ? toggleState.isActive : isConn;
+      const isReleasePending = toggleState ? toggleState.isReleasePending : false;
+      const ariaPressed = toggleState ? toggleState.ariaPressed : String(isConn);
+      const label = toggleState?.label ?? (isConn ? "MoreArrows: Connection Mode ON (tap to exit)" : "MoreArrows: Enter Connection Mode");
+      let btn = this.modeToggleButtons.get(view) ?? null;
+      if (!btn || !btn.isConnected) {
+        if (typeof view.addAction === "function") {
+          btn = view.addAction("waypoints", label, () => {
+            this.connectionController.toggleConnectionMode(view);
+          });
+          if (btn) {
+            btn.classList.add("more-arrows-mode-toggle");
+            this.modeToggleButtons.set(view, btn);
+          }
+        }
+      }
+      if (btn) {
+        btn.setAttribute("aria-label", label);
+        btn.setAttribute("title", label);
+        btn.setAttribute("aria-pressed", ariaPressed);
+        btn.classList.toggle("is-active", isActive);
+        btn.classList.toggle("more-arrows-mode-release-pending", isReleasePending);
+      }
+    }
+  }
+  removeAllHeaderManagerActions() {
+    for (const btn of this.headerActionButtons.values()) {
+      btn.remove();
+    }
+    this.headerActionButtons.clear();
+  }
+  refreshHeaderManagerActions() {
+    if (!this.settings?.showHeaderManagerButton) {
+      this.removeAllHeaderManagerActions();
+      return;
+    }
+    const openMarkdownViews = /* @__PURE__ */ new Set();
+    this.app.workspace.iterateAllLeaves((leaf) => {
+      if (leaf?.view instanceof import_obsidian6.MarkdownView) {
+        openMarkdownViews.add(leaf.view);
+      }
+    });
+    for (const [view, btn] of Array.from(this.headerActionButtons.entries())) {
+      if (!openMarkdownViews.has(view) || !btn.isConnected) {
+        btn.remove();
+        this.headerActionButtons.delete(view);
+      }
+    }
+    const issueCount = this.latestVisibleDiagnostics.length;
+    const tooltip = issueCount > 0 ? `MoreArrows: ${issueCount} diagnostic issue${issueCount === 1 ? "" : "s"}` : "MoreArrows: Manage connections & diagnostics";
+    for (const view of openMarkdownViews) {
+      let btn = this.headerActionButtons.get(view) ?? null;
+      if (!btn || !btn.isConnected) {
+        if (typeof view.addAction === "function") {
+          btn = view.addAction("git-fork", tooltip, () => {
+            const tab = this.latestVisibleDiagnostics.length > 0 ? "diagnostics" : "connections";
+            this.openConnectionManager(tab, view);
+          });
+          if (btn) {
+            btn.classList.add("more-arrows-header-action");
+            this.headerActionButtons.set(view, btn);
+          }
+        }
+      }
+      if (btn) {
+        btn.setAttribute("aria-label", tooltip);
+        btn.setAttribute("title", tooltip);
+        btn.classList.toggle("is-warning", issueCount > 0);
+        if (issueCount > 0) {
+          btn.setAttribute("data-issue-count", String(issueCount));
+        } else {
+          btn.removeAttribute("data-issue-count");
+        }
+      }
+    }
+  }
+  updatePassiveDiagnosticsIndicators() {
+    const mdView = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
+    const issueCount = this.latestVisibleDiagnostics.length;
+    if (this.statusBarEl) {
+      if (!mdView || issueCount === 0) {
+        this.statusBarEl.classList.add("is-hidden");
+        this.statusBarEl.textContent = "";
+      } else {
+        this.statusBarEl.classList.remove("is-hidden");
+        this.statusBarEl.textContent = `Arrows: ${issueCount} issue${issueCount === 1 ? "" : "s"}`;
+        this.statusBarEl.setAttribute("aria-label", `MoreArrows: ${issueCount} diagnostic issue(s) \u2014 click to inspect`);
+      }
+    }
+    this.refreshHeaderManagerActions();
   }
   async loadSettings() {
     const loadedData = await this.loadData();

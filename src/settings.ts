@@ -50,6 +50,7 @@ export interface ArrowsPluginSettings {
 	diagonalArrowStyle: DiagonalArrowStyle;
 	userDefinedColors: string;
 	marginLabelOrientation: LabelOrientation;
+	showHeaderManagerButton: boolean;
 	presets: ArrowPreset[];
 }
 
@@ -59,6 +60,7 @@ export const DEFAULT_SETTINGS: ArrowsPluginSettings = {
 	diagonalArrowStyle: "fluid",
 	userDefinedColors: "",
 	marginLabelOrientation: "vertical",
+	showHeaderManagerButton: true,
 	presets: DEFAULT_PRESETS.map(p => ({ ...p }))
 }
 
@@ -141,7 +143,12 @@ export function migratePresets(rawPresets: unknown): ArrowPreset[] {
 
 export function normalizeLoadedSettings(loadedData: unknown): ArrowsPluginSettings {
 	const raw = isPlainRecord(loadedData) ? loadedData : {};
+	const showHeaderManagerButton =
+		typeof raw.showHeaderManagerButton === "boolean"
+			? raw.showHeaderManagerButton
+			: DEFAULT_SETTINGS.showHeaderManagerButton;
 	return Object.assign({}, DEFAULT_SETTINGS, raw, {
+		showHeaderManagerButton,
 		presets: migratePresets(raw.presets)
 	});
 }
@@ -227,6 +234,17 @@ export class ArrowsSettingTab extends PluginSettingTab {
 		}));
 
 		customColorsSetting.controlEl.addClass("arrows-custom-colors-input");
+
+		new Setting(containerEl)
+			.setName('Show connection manager button in note header')
+			.setDesc('Displays a header action button in each Markdown note to open Connection Management & Diagnostics in 1 tap (recommended for iPhone).')
+			.addToggle(toggle => toggle
+				.setValue(this.plugin.settings.showHeaderManagerButton)
+				.onChange(async (value) => {
+					this.plugin.settings.showHeaderManagerButton = value;
+					await this.plugin.saveSettings();
+					this.plugin.refreshHeaderManagerActions?.();
+				}));
 
 		this.renderPresetsSection(containerEl);
 	}

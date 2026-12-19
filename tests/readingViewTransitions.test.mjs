@@ -7,6 +7,7 @@ const {
 	ReadingViewInstance,
 	parseDocArrowMeta
 } = await loadTsModule("src/readingViewArrows.ts");
+const { analyzeDocumentSnapshot } = await loadTsModule("src/arrowDocumentOps.ts");
 const { DEFAULT_SETTINGS } = await loadTsModule("src/settings.ts");
 
 function makeCachedAnchor(y, color = "#1e90ff") {
@@ -398,6 +399,45 @@ describe("ReadingViewInstance — P1-01/P1-02 logical box & fold parity", () => 
 			// Line 2 box keeps natural indent left (24 - 2.5 = 21.5)
 			assert.equal(Number(boxes[1].attrs.x), 21.5);
 			assert.equal(svg.querySelectorAll(".more-arrows-path").length, 1);
+			assert.equal(svg.querySelectorAll(".more-arrows-path")[0].attrs["data-arrow-branch"], "0");
+			assert.equal(endDot.attrs["data-arrow-role"], "end");
+			assert.equal(endDot.attrs["data-arrow-branch"], "0");
+
+			// D01: Tap/click on Reading View dot dispatches more-arrows-dot-select unless altKey is pressed
+			const dotEvents = [];
+			const prevCustomEvent = globalThis.CustomEvent;
+			globalThis.CustomEvent = class {
+				constructor(type, init) {
+					this.type = type;
+					this.detail = init?.detail;
+					this.cancelable = Boolean(init?.cancelable);
+					this.defaultPrevented = false;
+				}
+				preventDefault() {
+					this.defaultPrevented = true;
+				}
+			};
+			endDot.dispatchEvent = (ev) => {
+				dotEvents.push(ev);
+				ev.preventDefault();
+			};
+			endDot.scrollIntoView = () => {};
+			endDot.onclick({ altKey: false, clientX: 50, clientY: 60, preventDefault() {}, stopPropagation() {} });
+			assert.equal(dotEvents.length, 0);
+
+			previewView.classList.add("more-arrows-connection-mode");
+			endDot.onclick({ altKey: false, clientX: 50, clientY: 60, preventDefault() {}, stopPropagation() {} });
+			assert.equal(dotEvents.length, 1);
+			assert.equal(dotEvents[0].type, "more-arrows-dot-select");
+			assert.equal(dotEvents[0].detail.arrowId, "b1");
+			assert.equal(dotEvents[0].detail.branchOrdinal, 0);
+
+			rv.setExternalSelection("b1");
+			assert.equal(svg.classList.contains("has-active-focus"), true);
+			rv.setExternalSelection(null);
+			assert.equal(svg.classList.contains("has-active-focus"), false);
+
+			globalThis.CustomEvent = prevCustomEvent;
 
 			// Folded end (0x0 rect in DOM) must suppress arrow path and start boxes
 			endDot.rect = makeRect(0, 0, 0, 0);
@@ -419,5 +459,39 @@ describe("ReadingViewInstance — P1-01/P1-02 logical box & fold parity", () => 
 			globalThis.requestAnimationFrame = prev.requestAnimationFrame;
 			globalThis.cancelAnimationFrame = prev.cancelAnimationFrame;
 		}
+	});
+
+	test("TC03-W20-RV-SNAPSHOT: reuses precomputed snapshot in parseDocArrowMeta/updateDocMeta and fails closed on incomplete analysis or unavailable section metadata", () => {
+		const doc = "Safe {rv1|#1e90ff}Src{/rv1} -> {rv1}Dst{/rv1} and Price $a, {ambFake} and code `5$`";
+		const snap = analyzeDocumentSnapshot(doc);
+		assert.equal(snap.analysisIncomplete, false);
+
+		// Differential proof that parseDocArrowMeta consumes passed snapshot directly without re-scanning doc:
+		// Strip rv1 from a cloned snapshot; if parseDocArrowMeta re-scanned `doc`, rv1 would still appear.
+		const filteredSnap = { ...snap, diagnosticsReport: { ...snap.diagnosticsReport, groups: [] } };
+		assert.equal(parseDocArrowMeta(doc, snap).has("rv1"), true);
+		assert.equal(parseDocArrowMeta(doc, filteredSnap).size, 0);
+
+		const rvState = new ReadingViewDocumentState();
+		rvState.syncDocument("RVSnapshot.md", true);
+		rvState.updateDocMeta(doc, snap);
+		assert.equal(rvState.lastAnalysisIncomplete, false);
+		assert.equal(rvState.docArrowMeta.has("rv1"), true);
+		assert.equal(rvState.docArrowMeta.has("ambFake"), false);
+		assert.deepEqual(rvState.getRenderableArrowIds(["rv1", "ambFake"]), ["rv1"]);
+
+		// Fail closed on incomplete analysis: existing anchorCache clears and renderable IDs become empty
+		rvState.anchorCache.set("rv1", makeCachedAnchor(50));
+		rvState.clearCacheForSameDocument();
+		const incSnap = { ...snap, analysisIncomplete: true, inventoryComplete: false, tokens: [], diagnosticsReport: { groups: [], diagnostics: [], tokenCount: 0 } };
+		rvState.updateDocMeta(doc, incSnap);
+		assert.equal(rvState.lastAnalysisIncomplete, true);
+		assert.equal(rvState.docArrowMeta.size, 0);
+		assert.equal(rvState.anchorCache.size, 0);
+		assert.deepEqual(rvState.getRenderableArrowIds(["rv1"]), []);
+
+		// Unavailable sectionInfo / raw non-authoritative source: docState never activates an arrow ID absent from docArrowMeta
+		rvState.updateDocMeta("# Plain heading without valid source metadata\n", analyzeDocumentSnapshot("# Plain\n"));
+		assert.deepEqual(rvState.getRenderableArrowIds(["ambFake", "rv1"]), []);
 	});
 });

@@ -6,7 +6,7 @@ Concise operational map for working on the **MoreArrows** Obsidian plugin (conta
 
 - **Repository root (source of truth):** `/Users/apple/code/obsidian-custom/more-arrows`
   - Always operate inside this directory; ignore stale or non-existent paths such as `/Users/apple/code/more-arrows` or `~/.gemini/antigravity/scratch/more-arrows`.
-- **Vault deploy target (iCloud):** `/Users/apple/Library/Mobile Documents/iCloud~md~obsidian/Documents/Engineering Work library/.obsidian/plugins/more-arrows/`
+- **Vault deploy target (iCloud):** `/Users/apple/Library/Mobile Documents/iCloud~md~obsidian/Documents/Engineering Work library/.obsidian/plugins/more-arrows-studio/`
   - Override with `OBSIDIAN_VAULT="/path/to/vault" npm run deploy` when targeting another vault.
 - **Baseline QA note:** `/Users/apple/Library/Mobile Documents/iCloud~md~obsidian/Documents/Engineering Work library/MoreArrows-Baseline-Test.md`
 

@@ -857,11 +857,338 @@ describe("computeLogicalBoxGeometry & resolveBoxAnchorRect (P1-01 / P1-02)", () 
 			manager.drawArrows(collections);
 			assert.equal(svg.querySelectorAll(".more-arrows-box").length, 1);
 			assert.equal(svg.querySelectorAll(".more-arrows-path").length, 1);
+			assert.equal(svg.querySelectorAll(".more-arrows-path")[0].getAttribute("data-arrow-branch"), "0");
 		} finally {
 			globalThis.HTMLElement = prev.HTMLElement;
 			globalThis.Element = prev.Element;
 			globalThis.document = prev.document;
 			globalThis.window = prev.window;
+		}
+	});
+
+	test("SvgOverlayRenderer disambiguates stacked branches via elementsFromPoint and supports external selection + reconnect origin classes", async () => {
+		const prevDoc = globalThis.document;
+		const { SvgOverlayRenderer } = await loadTsModule("src/svgOverlayRenderer.ts");
+
+		const createSvgEl = (tag) => {
+			const attrs = {};
+			const classes = new Set();
+			const children = [];
+			const listeners = new Map();
+			const el = {
+				tagName: tag,
+				children,
+				style: {},
+				classList: {
+					add(c) { classes.add(c); },
+					remove(c) { classes.delete(c); },
+					contains(c) { return classes.has(c); }
+				},
+				setAttribute(k, v) { attrs[k] = String(v); },
+				getAttribute(k) { return k in attrs ? attrs[k] : null; },
+				removeAttribute(k) { delete attrs[k]; },
+				appendChild(c) { c.parentElement = el; children.push(c); return c; },
+				replaceChildren() { children.length = 0; },
+				remove() { el.parentElement = null; },
+				contains(node) {
+					if (node === el) return true;
+					return children.some((c) => c.contains(node));
+				},
+				closest(sel) {
+					const parts = sel.split(",").map((s) => s.trim());
+					for (const p of parts) {
+						if (p.startsWith(".") && classes.has(p.slice(1))) return el;
+						if (p === "[data-arrow-id]" && "data-arrow-id" in attrs) return el;
+					}
+					return null;
+				},
+				querySelectorAll(sel) {
+					const out = [];
+					const walk = (n) => {
+						for (const c of n.children) {
+							if (sel === "[data-arrow-id]" && c.getAttribute("data-arrow-id") !== null) out.push(c);
+							if (sel === ".is-focused" && c.classList.contains("is-focused")) out.push(c);
+							walk(c);
+						}
+					};
+					walk(el);
+					return out;
+				},
+				addEventListener(type, fn) {
+					const list = listeners.get(type) ?? [];
+					list.push(fn);
+					listeners.set(type, list);
+				},
+				removeEventListener(type, fn) {
+					const list = listeners.get(type) ?? [];
+					listeners.set(type, list.filter((f) => f !== fn));
+				},
+				dispatchEvent(ev) {
+					if (typeof ev.preventDefault !== "function") ev.preventDefault = () => {};
+					if (typeof ev.stopPropagation !== "function") ev.stopPropagation = () => {};
+					for (const fn of listeners.get(ev.type) ?? []) fn(ev);
+				}
+			};
+			return el;
+		};
+
+		let hitStack = [];
+		globalThis.document = {
+			createElementNS(_ns, tag) {
+				return createSvgEl(tag);
+			},
+			elementsFromPoint() {
+				return hitStack;
+			}
+		};
+
+		try {
+			const svg = createSvgEl("svg");
+			const renderer = new SvgOverlayRenderer(svg);
+			const receivedMatches = [];
+			let cleared = 0;
+			renderer.setSelectionHandlers({
+				onSelectionMatches(matches) {
+					receivedMatches.push(matches);
+				},
+				onClearSelection() {
+					cleared += 1;
+				}
+			});
+
+			renderer.syncArrows(
+				[
+					{
+						key: "a1::0",
+						arrowId: "a1",
+						branchIndex: 0,
+						pathD: "M 0 0 L 10 10",
+						color: "#1e90ff",
+						opacity: "1",
+						startMarker: "disc",
+						endMarker: "arrow"
+					},
+					{
+						key: "a1::1",
+						arrowId: "a1",
+						branchIndex: 1,
+						pathD: "M 0 0 L 10 20",
+						color: "#1e90ff",
+						opacity: "1",
+						startMarker: "disc",
+						endMarker: "arrow"
+					}
+				],
+				{ minSafeX: 0, maxSafeX: 500 }
+			);
+
+			const hitboxes = svg.children[3].children;
+			assert.equal(hitboxes.length, 2);
+			assert.equal(hitboxes[0].getAttribute("data-arrow-branch"), "0");
+			assert.equal(hitboxes[1].getAttribute("data-arrow-branch"), "1");
+			assert.equal(hitboxes[0].getAttribute("stroke"), "#000");
+			assert.equal(hitboxes[0].getAttribute("stroke-opacity"), "0");
+
+			// Simulate elementsFromPoint returning both stacked hitboxes
+			hitStack = [hitboxes[1], hitboxes[0]];
+			renderer.attachInteractionRoot(svg);
+			svg.dispatchEvent({ type: "click", target: hitboxes[1], clientX: 50, clientY: 50 });
+			assert.deepEqual(receivedMatches[0], [
+				{ arrowId: "a1", branchIndex: 1 },
+				{ arrowId: "a1", branchIndex: 0 }
+			]);
+
+			// Clicking empty space triggers clear handler
+			hitStack = [];
+			svg.dispatchEvent({ type: "click", target: svg, clientX: 1, clientY: 1 });
+			assert.equal(cleared, 1);
+
+			// Reconnect origin highlight toggles strictly on the specified branch
+			renderer.setReconnectOrigin("a1", 1);
+			const paths = svg.children[2].children;
+			assert.equal(paths[0].classList.contains("more-arrows-reconnect-origin"), false);
+			assert.equal(paths[1].classList.contains("more-arrows-reconnect-origin"), true);
+		} finally {
+			globalThis.document = prevDoc;
+		}
+	});
+
+	test("Stage B: SvgOverlayRenderer gates Live Preview / Reading View selection on .more-arrows-connection-mode, handles touch short-tap without blocking scroll, and suppresses duplicate synthetic click", async () => {
+		const { SvgOverlayRenderer } = await loadTsModule("src/svgOverlayRenderer.ts");
+		const prevDoc = globalThis.document;
+
+		const makeDomNode = (tagName) => {
+			const listeners = new Map();
+			const classes = new Set();
+			const attrs = {};
+			const node = {
+				tagName: tagName.toUpperCase(),
+				children: [],
+				parentElement: null,
+				style: {},
+				classList: {
+					add: (...xs) => xs.forEach((x) => classes.add(x)),
+					remove: (...xs) => xs.forEach((x) => classes.delete(x)),
+					contains: (x) => classes.has(x),
+					toggle: (x, f) => (f === undefined ? (classes.has(x) ? classes.delete(x) : classes.add(x)) : f ? classes.add(x) : classes.delete(x))
+				},
+				appendChild(child) {
+					child.parentElement = node;
+					node.children.push(child);
+					return child;
+				},
+				setAttribute: (k, v) => { attrs[k] = String(v); },
+				getAttribute: (k) => (k in attrs ? attrs[k] : null),
+				removeAttribute: (k) => { delete attrs[k]; },
+				remove() {
+					if (!node.parentElement) return;
+					node.parentElement.children = node.parentElement.children.filter((c) => c !== node);
+					node.parentElement = null;
+				},
+				replaceChildren() { node.children = []; },
+				querySelectorAll() { return []; },
+				contains(other) {
+					let cur = other;
+					while (cur) {
+						if (cur === node) return true;
+						cur = cur.parentElement;
+					}
+					return false;
+				},
+				closest(sel) {
+					const wants = sel.split(",").map((s) => s.trim().replace(/^\./, ""));
+					let cur = node;
+					while (cur) {
+						if (wants.some((w) => cur.classList.contains(w))) return cur;
+						cur = cur.parentElement;
+					}
+					return null;
+				},
+				addEventListener: (t, fn) => {
+					const arr = listeners.get(t) ?? [];
+					arr.push(fn);
+					listeners.set(t, arr);
+				},
+				removeEventListener: (t, fn) => {
+					listeners.set(t, (listeners.get(t) ?? []).filter((f) => f !== fn));
+				},
+				listenerCount: () => Array.from(listeners.values()).reduce((s, a) => s + a.length, 0),
+				dispatchEvent(ev) {
+					const eventObj = {
+						...ev,
+						defaultPrevented: false,
+						propagationStopped: false,
+						preventDefault() { this.defaultPrevented = true; },
+						stopPropagation() { this.propagationStopped = true; }
+					};
+					for (const fn of [...(listeners.get(ev.type) ?? [])]) {
+						fn(eventObj);
+					}
+					return eventObj;
+				}
+			};
+			return node;
+		};
+
+		let hitStack = [];
+		globalThis.document = {
+			createElementNS: (_ns, tag) => makeDomNode(tag),
+			elementsFromPoint: () => hitStack
+		};
+
+		try {
+			const viewRoot = makeDomNode("div");
+			viewRoot.classList.add("markdown-source-view");
+			const sizerRoot = makeDomNode("div");
+			sizerRoot.classList.add("cm-sizer");
+			viewRoot.appendChild(sizerRoot);
+			const svg = makeDomNode("svg");
+			sizerRoot.appendChild(svg);
+
+			const renderer = new SvgOverlayRenderer(svg);
+			const selections = [];
+			renderer.setSelectionHandlers({
+				onSelectionMatches(matches) {
+					selections.push(matches);
+				}
+			});
+			renderer.syncArrows(
+				[
+					{
+						key: "m1::0",
+						arrowId: "m1",
+						branchIndex: 0,
+						pathD: "M 0 0 L 0 40",
+						color: "#22c55e",
+						opacity: "1",
+						startMarker: "disc",
+						endMarker: "arrow"
+					}
+				],
+				{ minSafeX: 0, maxSafeX: 400 }
+			);
+			renderer.attachInteractionRoot(sizerRoot);
+			const hitbox = svg.children[3].children[0];
+			hitStack = [hitbox];
+
+			// 1. Normal Mode (.more-arrows-connection-mode absent): pointerover, touch, and click are ignored cleanly
+			const normalClick = sizerRoot.dispatchEvent({ type: "click", target: hitbox, clientX: 10, clientY: 10 });
+			assert.equal(normalClick.defaultPrevented, false);
+			assert.equal(selections.length, 0);
+
+			// 2. Enter Connection Mode (.more-arrows-connection-mode present):
+			viewRoot.classList.add("more-arrows-connection-mode");
+
+			// Desktop mousedown prevents caret/focus race on arrow hit
+			const md = sizerRoot.dispatchEvent({ type: "mousedown", button: 0, target: hitbox, clientX: 10, clientY: 10 });
+			assert.equal(md.defaultPrevented, true);
+			assert.equal(md.propagationStopped, true);
+
+			// Touch scroll (> 10px touchmove) NEVER calls preventDefault on touchstart or touchend and does NOT select
+			const tsScroll = sizerRoot.dispatchEvent({
+				type: "touchstart",
+				touches: [{ identifier: 1, clientX: 10, clientY: 10 }]
+			});
+			assert.equal(tsScroll.defaultPrevented, false);
+			sizerRoot.dispatchEvent({
+				type: "touchmove",
+				touches: [{ identifier: 1, clientX: 10, clientY: 36 }]
+			});
+			const teScroll = sizerRoot.dispatchEvent({
+				type: "touchend",
+				target: hitbox,
+				changedTouches: [{ identifier: 1, clientX: 10, clientY: 36 }]
+			});
+			assert.equal(teScroll.defaultPrevented, false);
+			assert.equal(selections.length, 0);
+
+			// Stationary short tap (< 350ms, <= 10px): touchstart unprevented, touchend selects & suppresses duplicate synthetic click
+			const tsTap = sizerRoot.dispatchEvent({
+				type: "touchstart",
+				touches: [{ identifier: 2, clientX: 10, clientY: 20 }]
+			});
+			assert.equal(tsTap.defaultPrevented, false);
+			const teTap = sizerRoot.dispatchEvent({
+				type: "touchend",
+				target: hitbox,
+				changedTouches: [{ identifier: 2, clientX: 12, clientY: 21 }]
+			});
+			assert.equal(teTap.defaultPrevented, true);
+			assert.equal(teTap.propagationStopped, true);
+			assert.equal(selections.length, 1);
+
+			// Subsequent synthetic click within 450ms is consumed without double-toggling selection
+			const synClick = sizerRoot.dispatchEvent({ type: "click", target: hitbox, clientX: 12, clientY: 21 });
+			assert.equal(synClick.defaultPrevented, true);
+			assert.equal(selections.length, 1);
+
+			// Detach / destroy cleans up every listener attached to root and svg
+			assert.ok(sizerRoot.listenerCount() >= 9);
+			renderer.destroy();
+			assert.equal(sizerRoot.listenerCount(), 0);
+			assert.equal(svg.listenerCount(), 0);
+		} finally {
+			globalThis.document = prevDoc;
 		}
 	});
 });

@@ -15,7 +15,11 @@ import {
 	computeLogicalBoxGeometry,
 	resolveBoxAnchorRect
 } from "./svgPathGenerator";
-import { scanDocumentArrowTokens, scanPlainTextArrowTokens } from "./arrowDocumentOps";
+import {
+	analyzeDocumentSnapshot,
+	DocumentAnalysisSnapshot,
+	scanPlainTextArrowTokens
+} from "./arrowDocumentOps";
 import {
 	ArrowIdentifierData,
 	ArrowLineStyle,
@@ -94,6 +98,7 @@ export interface ReadingViewDebugSnapshot {
 export interface ReadingViewDocumentContext {
 	documentId: string | null;
 	docText: string | null;
+	snapshot?: DocumentAnalysisSnapshot | null;
 }
 
 export class ReadingViewDocumentState {
@@ -104,6 +109,7 @@ export class ReadingViewDocumentState {
 	docMetaDirty = true;
 	docMetaResolved = false;
 	lastDocText: string | null = null;
+	lastAnalysisIncomplete = false;
 	awaitingFreshDom = false;
 
 	/**
@@ -143,14 +149,16 @@ export class ReadingViewDocumentState {
 		return expectedGeneration === this.generation && expectedDocumentId === this.documentId;
 	}
 
-	updateDocMeta(docText: string | null | undefined): void {
+	updateDocMeta(docText: string | null | undefined, snapshot?: DocumentAnalysisSnapshot | null): void {
 		if (typeof docText !== "string") return;
 		if (!this.docMetaDirty && this.docMetaResolved && docText === this.lastDocText) {
 			return;
 		}
 
-		this.docArrowMeta = parseDocArrowMeta(docText);
+		const resolvedSnap = snapshot ?? analyzeDocumentSnapshot(docText);
+		this.docArrowMeta = parseDocArrowMeta(docText, resolvedSnap);
 		this.lastDocText = docText;
+		this.lastAnalysisIncomplete = resolvedSnap.analysisIncomplete;
 		this.docMetaDirty = false;
 		this.docMetaResolved = true;
 
@@ -213,6 +221,7 @@ interface DocArrowMeta {
 interface PendingRvMarginDraw {
 	key: string;
 	arrowId: string;
+	branchIndex: number;
 	groupKey: string;
 	startPoint: Point;
 	endPoint: Point;
@@ -229,51 +238,18 @@ interface PendingRvMarginDraw {
 	labelOrientation: LabelOrientation;
 }
 
-export function parseDocArrowMeta(docText: string): Map<string, DocArrowMeta> {
-	const tokens = scanDocumentArrowTokens(docText);
-	const temp = new Map<
-		string,
-		{ start?: ArrowIdentifierData; startIdx?: number; ends: ArrowIdentifierData[]; firstEndIdx?: number }
-	>();
-
-	for (const token of tokens) {
-		const { data, from } = token;
-		if (!data.identifier || data.isBoxClosing) continue;
-
-		let entry = temp.get(data.identifier);
-		if (!entry) {
-			entry = { ends: [] };
-			temp.set(data.identifier, entry);
-		}
-
-		if (data.isStart) {
-			if (entry.start && data.isBox) {
-				if (entry.firstEndIdx === undefined) entry.firstEndIdx = from;
-				entry.ends.push(data);
-			} else if (!entry.start) {
-				entry.start = data;
-				entry.startIdx = from;
-			} else {
-				if (entry.firstEndIdx === undefined) entry.firstEndIdx = from;
-				entry.ends.push(data);
-			}
-		} else {
-			if (entry.firstEndIdx === undefined) entry.firstEndIdx = from;
-			entry.ends.push(data);
-		}
-	}
-
+export function parseDocArrowMeta(
+	docText: string,
+	snapshot?: DocumentAnalysisSnapshot | null
+): Map<string, DocArrowMeta> {
+	const groups = (snapshot ?? analyzeDocumentSnapshot(docText)).diagnosticsReport.groups;
 	const result = new Map<string, DocArrowMeta>();
-	for (const [id, entry] of temp.entries()) {
-		if (!entry.start || entry.ends.length === 0) continue;
-		const startBeforeEnd =
-			entry.startIdx !== undefined && entry.firstEndIdx !== undefined
-				? entry.startIdx <= entry.firstEndIdx
-				: true;
-		result.set(id, {
-			start: entry.start,
-			ends: entry.ends,
-			startBeforeEnd
+	for (const group of groups) {
+		if (!group.start || group.ends.length === 0) continue;
+		result.set(group.arrowId, {
+			start: group.start.data,
+			ends: group.ends.map((entry) => entry.open.data),
+			startBeforeEnd: group.start.from <= group.ends[0].open.from
 		});
 	}
 	return result;
@@ -633,7 +609,7 @@ export class ReadingViewInstance {
 			this.lastHostWidth = hostWidth;
 
 			if (liveContext) {
-				this.docState.updateDocMeta(liveContext.docText);
+				this.docState.updateDocMeta(liveContext.docText, liveContext.snapshot);
 			}
 
 			if (
@@ -810,7 +786,14 @@ export class ReadingViewInstance {
 						...domCol.ends
 					];
 					cycleItems.forEach((item, index) => {
+						const isStartItem = domCol.start === item;
+						const endBranchIdx = isStartItem ? -1 : domCol.ends.indexOf(item);
 						item.el.setAttribute("data-arrow-id", id);
+						item.el.setAttribute("data-arrow-role", isStartItem ? "start" : "end");
+						item.el.setAttribute(
+							"data-arrow-branch",
+							isStartItem ? "start" : String(Math.max(0, endBranchIdx))
+						);
 						if (item.isBoxElement) {
 							const itemBoxColor = item.arrowData.boxColor
 								? colorToEffectiveColor(item.arrowData.boxColor, settings)
@@ -825,11 +808,34 @@ export class ReadingViewInstance {
 							if (item.el.textContent !== "●") {
 								item.el.textContent = "●";
 							}
-							const isStartItem = domCol.start === item;
 							const nextDomItem =
 								cycleItems.length > 1 ? cycleItems[(index + 1) % cycleItems.length] : null;
 							const fallbackRect = isStartItem ? cached?.ends[0]?.rect : cached?.startRect;
 							item.el.onclick = (ev: MouseEvent) => {
+								if (!ev.altKey) {
+									if (!item.el.closest(".more-arrows-connection-mode")) {
+										return;
+									}
+									ev.preventDefault();
+									ev.stopPropagation();
+									const selectEv = new CustomEvent("more-arrows-dot-select", {
+										bubbles: true,
+										cancelable: true,
+										detail: {
+											arrowId: id,
+											role: isStartItem ? "start" : "end",
+											branchOrdinal:
+												!isStartItem && endBranchIdx >= 0 ? endBranchIdx : null,
+											clientX: ev.clientX,
+											clientY: ev.clientY,
+											hostType: "reading-view"
+										}
+									});
+									item.el.dispatchEvent(selectEv);
+									if (selectEv.defaultPrevented) {
+										return;
+									}
+								}
 								ev.preventDefault();
 								if (nextDomItem && nextDomItem !== item) {
 									nextDomItem.el.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -1147,6 +1153,7 @@ export class ReadingViewInstance {
 						pendingMargins.push({
 							key: `rv::${id}::${endIndex}`,
 							arrowId: id,
+							branchIndex: endIndex,
 							groupKey: id,
 							startPoint,
 							endPoint,
@@ -1182,6 +1189,7 @@ export class ReadingViewInstance {
 					specs.push({
 						key: `rv::${id}::${endIndex}`,
 						arrowId: id,
+						branchIndex: endIndex,
 						pathD: generated.d,
 						color: effectiveColor,
 						opacity: effectiveStartData.opacity.toString(),
@@ -1215,6 +1223,7 @@ export class ReadingViewInstance {
 					specs.push({
 						key: item.key,
 						arrowId: item.arrowId,
+						branchIndex: item.branchIndex,
 						pathD: generated.d,
 						color: item.color,
 						opacity: item.opacity,
@@ -1247,6 +1256,10 @@ export class ReadingViewInstance {
 			this.mutationObserver?.takeRecords();
 			this.isRendering = false;
 		}
+	}
+
+	setExternalSelection(arrowId: string | null) {
+		this.renderer.setExternalSelection(arrowId);
 	}
 
 	private applyUnresolvedState(collection: RvArrowCollection) {
@@ -1616,6 +1629,13 @@ export class ReadingViewArrowsManager {
 			if (filePath === undefined || instance.getBoundDocumentId() === null || instance.getBoundDocumentId() === filePath) {
 				instance.clearCache();
 			}
+		});
+	}
+
+	setExternalSelection(arrowId: string | null) {
+		this.pruneDisconnected();
+		this.instances.forEach((instance) => {
+			instance.setExternalSelection(arrowId);
 		});
 	}
 

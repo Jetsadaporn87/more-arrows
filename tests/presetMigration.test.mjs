@@ -159,5 +159,23 @@ describe("ArrowsPlugin.loadSettings reload regression", () => {
 		await plugin.loadSettings();
 		assert.equal(plugin.settings.defaultArrowColor, "#ef4444");
 		assert.deepEqual(plugin.settings.presets, DEFAULT_PRESETS);
+		assert.equal(plugin.settings.showHeaderManagerButton, true);
+	});
+
+	test("defaults showHeaderManagerButton to true when missing/invalid and preserves explicit false across reload", async () => {
+		assert.equal(normalizeLoadedSettings({}).showHeaderManagerButton, true);
+		assert.equal(normalizeLoadedSettings({ showHeaderManagerButton: "yes" }).showHeaderManagerButton, true);
+		assert.equal(normalizeLoadedSettings({ showHeaderManagerButton: false }).showHeaderManagerButton, false);
+
+		const { plugin: first, getStored } = createPluginWithStorage({});
+		await first.loadSettings();
+		assert.equal(first.settings.showHeaderManagerButton, true);
+		first.settings.showHeaderManagerButton = false;
+		await first.saveSettings();
+
+		const second = Object.create(ArrowsPlugin.prototype);
+		second.loadData = async () => structuredClone(getStored());
+		await second.loadSettings();
+		assert.equal(second.settings.showHeaderManagerButton, false);
 	});
 });

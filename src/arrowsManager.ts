@@ -32,6 +32,7 @@ import { ArrowRenderSpec, BoxRenderSpec, LabelLayoutHint, SvgArrowEntry, SvgOver
 interface PendingMarginDraw {
 	key: string;
 	arrowId: string;
+	branchIndex: number;
 	groupKey: string;
 	startPoint: Point;
 	endPoint: Point;
@@ -299,6 +300,7 @@ export class ArrowsManager {
 					pendingMargins.push({
 						key: `${collection.identifier}::${endIndex}`,
 						arrowId: collection.identifier,
+						branchIndex: endIndex,
 						groupKey,
 						startPoint: anchors.startPoint,
 						endPoint: anchors.endPoint,
@@ -340,6 +342,7 @@ export class ArrowsManager {
 				specs.push({
 					key: `${collection.identifier}::${endIndex}`,
 					arrowId: collection.identifier,
+					branchIndex: endIndex,
 					pathD: generated.d,
 					color,
 					opacity: start.arrowData.opacity.toString(),
@@ -374,6 +377,7 @@ export class ArrowsManager {
 				specs.push({
 					key: item.key,
 					arrowId: item.arrowId,
+					branchIndex: item.branchIndex,
 					pathD: generated.d,
 					color: item.color,
 					opacity: item.opacity,
@@ -402,6 +406,14 @@ export class ArrowsManager {
 			(count, col) => count + (col.start ? 1 : 0) + col.ends.length,
 			0
 		);
+	}
+
+	setExternalSelection(arrowId: string | null) {
+		this.renderer.setExternalSelection(arrowId);
+	}
+
+	setReconnectOrigin(arrowId: string | null, branchIndex: number | null = null) {
+		this.renderer.setReconnectOrigin(arrowId, branchIndex);
 	}
 
 	getDebugSnapshot(): ArrowsDebugSnapshot {

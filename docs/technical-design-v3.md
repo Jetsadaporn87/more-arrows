@@ -106,10 +106,18 @@ All acceptance criteria below mirror [`governance/gates/phase-0.json`](../govern
 
 ### 4.3 `phase-2` — Connection Management
 
-- **Depends On:** `phase-1` (accepted)
+- **Depends On:** `phase-1` (accepted — candidate `cf5555185cf445af34bc96a01274da816257433c346a0aa4a0e6453fb1ec45eb`, commit `e6aabcffc6a2bb22dbfb59a22c7deae3bdae74bf`)
+- **Frozen Design Specification:** [`docs/phase-2-connection-management.md`](./phase-2-connection-management.md) (SHA-256: `31bd58edc3f6e8ed6e3b7b3df7ff04b60e9d0ad996a9e309db8477d213e483c3`)
+- **Explicit Connection Mode Addendum:** [`docs/phase-2-explicit-connection-mode.md`](./phase-2-explicit-connection-mode.md) (`CM-R01`–`CM-R04`, `D-M1`–`D-M3`, Safeguards `S01`–`S05`, and independent mobile layout remediation)
+- **Approved Owner Decisions & Guardrails (`D01`–`D04`, Refinements `A`–`G`):**
+  - `D01` — Single click/tap on `●` selects the connection (opening the Selected Dock Bar with `[Jump ↔]` for both Mac and iPhone); `Alt+Click` on desktop performs immediate endpoint navigation.
+  - `D02` — Diagnose `empty-box` and `unclosed-box`; standalone non-box point tags remain valid; preserve legacy intra-block single-`\n` soft-newline boxes via block-bounded pairing without automatic migration.
+  - `D03` — Entrypoints via Desktop Status Bar, optional note leaf header Connection Manager action (`MarkdownView.addAction`, enabled by default with Settings toggle `showHeaderManagerButton: boolean`), and Command Palette (with zero duplicate actions across leaf, mode, or settings changes).
+  - `D04` — Non-box endpoint reconnect requires a non-empty destination text selection (`[from, to]`); Quick Insert keeps existing caret-placement behavior.
+  - Mandatory guardrails: two-tier identity (`ConnectionGroupId` vs `SnapshotBranchRef`), post-mutation branch ordinal re-resolution, stale-ordinal fail-closed validation, explicit target selection before multi-target branch deletion, lossless raw-token relocation with pre-dispatch post-validation, `isolateHistory.of("full")` undo isolation verified against real CM6 `history()`, and two-layer passive diagnostics reusing `ArrowsViewPlugin` scanner tokens.
 - **Scope:**
-  1. **Reconnect Endpoint:** Move a start or specific end endpoint of an existing arrow to a new anchor position while preserving `edgeId`, untouched sibling endpoints, and wrapped text; validates IDs and commits in a single atomic CM6 transaction supporting single-step undo/redo.
-  2. **Arrow Diagnostics:** Deterministic note-level inspection built on `scanDocumentArrowTokens()` that identifies orphan ends, unpaired/missing ends or starts, duplicate IDs, and unclosed/unmatched box tags without misreading fenced code, inline code, or math blocks, with jump-to-location navigation.
+  1. **Hybrid Selection & Lossless Reconnect Endpoint:** Select connections via SVG path (`elementsFromPoint` branch-aware hit-testing + native disambiguation `Menu`), anchor dots (`●`), or cursor; move a source (group-level) or specific target branch (branch-level) to a new anchor position while preserving `edgeId`, unknown `key=value` options, untouched sibling endpoints, and wrapped text verbatim; validate IDs/ownership before mutation, re-resolve moved branch ordinals after commit, and commit in a single isolated CM6 transaction (`isolateHistory.of("full")`).
+  2. **Two-Layer Passive Arrow Diagnostics & Guided Repair:** Deterministic note-level inspection reusing `scanDocumentArrowTokens()` and Markdown block boundaries to identify `unpaired-start`, `orphan-end`, `duplicate-start`, `unclosed-box`, `stray-box-closing`, and cursor-aware `empty-box` without misreading fenced code, inline code, or `$`/`$$` math blocks, surfaced via `ConnectionManagerModal`, jump-to-location navigation, and fail-closed Guided Repairs with explicit mutation scope previews.
 - **Acceptance Criteria (`governance/gates/phase-2.json`):**
   - `automated-check` (`tool`): `npm run check` exits 0 (TypeScript and all regression tests).
   - `management-review` (`reviewer`): Reconnect preserves untouched endpoints and text, validates IDs and supports atomic undo; diagnostics identify orphan/missing/duplicate/unclosed tags without misreading code/math.

@@ -55,12 +55,26 @@
     "phase-2": {
       "management-review": [
         "CODING_STANDARDS.md",
+        "docs/phase-2-connection-management.md",
+        "docs/phase-2-explicit-connection-mode.md",
         "docs/technical-design-v3.md",
+        "src/settings.ts",
         "src/connectionController.ts",
         "src/arrowDocumentOps.ts",
         "src/utils.ts",
+        "src/quickInsertModal.ts",
+        "src/arrowsViewPlugin.ts",
+        "src/arrowsManager.ts",
+        "src/readingViewArrows.ts",
+        "src/svgOverlayRenderer.ts",
         "src/main.ts",
-        "tests/arrowDocumentOps.test.mjs"
+        "styles.css",
+        "tests/helpers/loadTsModule.mjs",
+        "tests/arrowDocumentOps.test.mjs",
+        "tests/connectionController.test.mjs",
+        "tests/svgPathGenerator.test.mjs",
+        "tests/readingViewTransitions.test.mjs",
+        "tests/presetMigration.test.mjs"
       ]
     },
     "phase-3": {

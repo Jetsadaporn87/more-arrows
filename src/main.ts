@@ -1,23 +1,31 @@
-import { Editor, Modal, Notice, Plugin, Setting } from 'obsidian';
+import { Editor, MarkdownView, Modal, Notice, Platform, Plugin, Setting } from 'obsidian';
 import { Extension } from '@codemirror/state';
 import {
 	ArrowsSettingTab,
 	ArrowsPluginSettings,
 	normalizeLoadedSettings
 } from "./settings";
-import { arrowsViewPlugin, refreshAllArrows } from "./arrowsViewPlugin";
+import { arrowsViewPlugin, getCachedLivePreviewScan, refreshAllArrows } from "./arrowsViewPlugin";
 import { ArrowsDebugSnapshot } from "./arrowsManager";
 import { getArrowsConfigExtension, reconfigureArrowsConfig } from './arrowsConfig';
 import { iterateCM6 } from './utils';
 import { ReadingViewArrowsManager } from "./readingViewArrows";
 import {
+	AmbiguousDollarQuickFixModal,
 	ArrowPickerModal,
+	ConnectionManagerModal,
 	LastInsertedArrowInfo,
 	QuickInsertArrowModal,
+	captureAuthoritativeEditorRevision,
 	executeDeleteArrow,
 	insertMatchingArrowEnd
 } from "./quickInsertModal";
-import { findArrowIdAtOffset, getArrowEditInitialState } from "./arrowDocumentOps";
+import {
+	StructuralDiagnostic,
+	analyzeDocumentSnapshot,
+	findArrowIdAtOffset,
+	getArrowEditInitialState
+} from "./arrowDocumentOps";
 import { ConnectionController, formatConnectDiagnostics } from "./connectionController";
 
 class ConnectDiagnosticsModal extends Modal {
@@ -69,6 +77,14 @@ export default class ArrowsPlugin extends Plugin {
 	readingViewManager: ReadingViewArrowsManager;
 	connectionController: ConnectionController;
 	lastInsertedArrow: LastInsertedArrowInfo | null = null;
+	private statusBarEl: HTMLElement | null = null;
+	private modeToggleButtons: Map<MarkdownView, HTMLElement> = new Map();
+	private headerActionButtons: Map<MarkdownView, HTMLElement> = new Map();
+	private latestVisibleDiagnostics: StructuralDiagnostic[] = [];
+	private handleStatusBarClick = () => {
+		const tab = this.latestVisibleDiagnostics.length > 0 ? "diagnostics" : "connections";
+		this.openConnectionManager(tab);
+	};
 
 	async onload() {
 		await this.loadSettings();
@@ -79,6 +95,35 @@ export default class ArrowsPlugin extends Plugin {
 			() => this.settings,
 			(info) => {
 				this.lastInsertedArrow = info;
+			},
+			{
+				onDiagnosticsChanged: (visible) => {
+					this.latestVisibleDiagnostics = visible;
+					this.updatePassiveDiagnosticsIndicators();
+				},
+				onOpenManager: (tab) => {
+					this.openConnectionManager(tab);
+				},
+				onEditArrow: (arrowId, editor) => {
+					const rev = captureAuthoritativeEditorRevision(editor);
+					const cm = rev.cm as import("@codemirror/view").EditorView | null;
+					const cachedSnap =
+						cm?.state && cm.state.doc === rev.docRef
+							? getCachedLivePreviewScan(cm.state)?.snapshot
+							: undefined;
+					const snap = cachedSnap ?? analyzeDocumentSnapshot(rev.docText);
+					if (getArrowEditInitialState(rev.docText, arrowId, snap)) {
+						new QuickInsertArrowModal(this.app, editor, this, "edit", arrowId, rev).open();
+					} else {
+						new Notice(`Cannot edit "${arrowId}": missing start tag.`);
+					}
+				},
+				onSetExternalSelection: (arrowId) => {
+					this.readingViewManager?.setExternalSelection(arrowId);
+				},
+				onInteractionModeChanged: () => {
+					this.refreshHeaderModeToggles();
+				}
 			}
 		);
 
@@ -94,6 +139,12 @@ export default class ArrowsPlugin extends Plugin {
 			() => this.settings
 		);
 
+		if (!Platform.isMobile && typeof this.addStatusBarItem === "function") {
+			this.statusBarEl = this.addStatusBarItem();
+			this.statusBarEl.classList.add("more-arrows-status-bar", "is-hidden");
+			this.statusBarEl.addEventListener("click", this.handleStatusBarClick);
+		}
+
 		this.registerMarkdownPostProcessor((el, ctx) => {
 			this.readingViewManager.postProcess(el, ctx);
 		});
@@ -102,6 +153,8 @@ export default class ArrowsPlugin extends Plugin {
 			this.app.workspace.on("layout-change", () => {
 				this.readingViewManager.scheduleRefreshAll();
 				this.connectionController.handleWorkspaceChange("layout-change");
+				this.refreshHeaderModeToggles();
+				this.refreshHeaderManagerActions();
 			})
 		);
 
@@ -109,6 +162,8 @@ export default class ArrowsPlugin extends Plugin {
 			this.app.workspace.on("active-leaf-change", () => {
 				this.readingViewManager.scheduleRefreshAll();
 				this.connectionController.handleWorkspaceChange("active-leaf-change");
+				this.refreshHeaderModeToggles();
+				this.refreshHeaderManagerActions();
 			})
 		);
 
@@ -116,6 +171,8 @@ export default class ArrowsPlugin extends Plugin {
 			this.app.workspace.on("file-open", () => {
 				this.readingViewManager.handleFileOpen();
 				this.connectionController.handleWorkspaceChange("file-open");
+				this.refreshHeaderModeToggles();
+				this.refreshHeaderManagerActions();
 			})
 		);
 
@@ -128,18 +185,23 @@ export default class ArrowsPlugin extends Plugin {
 		this.registerEvent(
 			this.app.vault.on("modify", (file) => {
 				this.readingViewManager.invalidateCaches(file.path);
+				this.connectionController.handleExternalFileModify(file.path);
 			})
 		);
 
 		this.app.workspace.onLayoutReady(() => {
 			this.readingViewManager.scheduleRefreshAll();
+			this.refreshHeaderModeToggles();
+			this.refreshHeaderManagerActions();
+			this.connectionController.refreshActiveDiagnosticsNow();
 		});
 
 		this.addCommand({
 			id: "insert-arrow-quick",
 			name: "Insert arrow (Quick Insert)",
 			editorCallback: (editor: Editor) => {
-				new QuickInsertArrowModal(this.app, editor, this, "auto").open();
+				const rev = captureAuthoritativeEditorRevision(editor);
+				new QuickInsertArrowModal(this.app, editor, this, "auto", undefined, rev).open();
 			}
 		});
 
@@ -147,7 +209,8 @@ export default class ArrowsPlugin extends Plugin {
 			id: "insert-arrow-end",
 			name: "Insert matching arrow end",
 			editorCallback: (editor: Editor) => {
-				insertMatchingArrowEnd(editor, this);
+				const rev = captureAuthoritativeEditorRevision(editor);
+				insertMatchingArrowEnd(editor, this, rev);
 			}
 		});
 
@@ -155,7 +218,8 @@ export default class ArrowsPlugin extends Plugin {
 			id: "wrap-arrow-box",
 			name: "Wrap selection as arrow box",
 			editorCallback: (editor: Editor) => {
-				new QuickInsertArrowModal(this.app, editor, this, "box").open();
+				const rev = captureAuthoritativeEditorRevision(editor);
+				new QuickInsertArrowModal(this.app, editor, this, "box", undefined, rev).open();
 			}
 		});
 
@@ -163,14 +227,19 @@ export default class ArrowsPlugin extends Plugin {
 			id: "edit-arrow",
 			name: "Edit arrow (Update start & ends)",
 			editorCallback: (editor: Editor) => {
-				const docText = editor.getValue();
-				const offset = editor.posToOffset(editor.getCursor());
-				const targetId = findArrowIdAtOffset(docText, offset);
-				if (targetId && getArrowEditInitialState(docText, targetId)) {
-					new QuickInsertArrowModal(this.app, editor, this, "edit", targetId).open();
+				const rev = captureAuthoritativeEditorRevision(editor);
+				const cm = rev.cm as import("@codemirror/view").EditorView | null;
+				const cachedSnap =
+					cm?.state && cm.state.doc === rev.docRef
+						? getCachedLivePreviewScan(cm.state)?.snapshot
+						: undefined;
+				const snap = cachedSnap ?? analyzeDocumentSnapshot(rev.docText);
+				const targetId = findArrowIdAtOffset(rev.docText, rev.selectionFrom, snap);
+				if (targetId && getArrowEditInitialState(rev.docText, targetId, snap)) {
+					new QuickInsertArrowModal(this.app, editor, this, "edit", targetId, rev).open();
 				} else {
-					new ArrowPickerModal(this.app, editor, this, "edit", (pickedId) => {
-						new QuickInsertArrowModal(this.app, editor, this, "edit", pickedId).open();
+					new ArrowPickerModal(this.app, editor, this, "edit", (pickedId, pickedRev) => {
+						new QuickInsertArrowModal(this.app, editor, this, "edit", pickedId, pickedRev).open();
 					}).open();
 				}
 			}
@@ -180,14 +249,19 @@ export default class ArrowsPlugin extends Plugin {
 			id: "delete-arrow",
 			name: "Delete arrow (Remove start & ends)",
 			editorCallback: (editor: Editor) => {
-				const docText = editor.getValue();
-				const offset = editor.posToOffset(editor.getCursor());
-				const targetId = findArrowIdAtOffset(docText, offset);
+				const rev = captureAuthoritativeEditorRevision(editor);
+				const cm = rev.cm as import("@codemirror/view").EditorView | null;
+				const cachedSnap =
+					cm?.state && cm.state.doc === rev.docRef
+						? getCachedLivePreviewScan(cm.state)?.snapshot
+						: undefined;
+				const snap = cachedSnap ?? analyzeDocumentSnapshot(rev.docText);
+				const targetId = findArrowIdAtOffset(rev.docText, rev.selectionFrom, snap);
 				if (targetId) {
-					executeDeleteArrow(editor, targetId);
+					executeDeleteArrow(editor, targetId, rev, snap);
 				} else {
-					new ArrowPickerModal(this.app, editor, this, "delete", (pickedId) => {
-						executeDeleteArrow(editor, pickedId);
+					new ArrowPickerModal(this.app, editor, this, "delete", (pickedId, pickedRev) => {
+						executeDeleteArrow(editor, pickedId, pickedRev);
 					}).open();
 				}
 			}
@@ -218,6 +292,65 @@ export default class ArrowsPlugin extends Plugin {
 			}
 		});
 
+		this.addCommand({
+			id: "manage-connections-diagnostics",
+			name: "Manage connections & diagnostics",
+			checkCallback: (checking: boolean) => {
+				const mdView = this.app.workspace.getActiveViewOfType(MarkdownView);
+				if (!mdView) return false;
+				if (!checking) {
+					const tab = this.latestVisibleDiagnostics.length > 0 ? "diagnostics" : "connections";
+					this.openConnectionManager(tab, mdView);
+				}
+				return true;
+			}
+		});
+
+		this.addCommand({
+			id: "select-connection-at-cursor",
+			name: "Select connection at cursor",
+			editorCallback: (editor: Editor) => {
+				this.connectionController.handleSelectAtCursorCommand(editor);
+			}
+		});
+
+		this.addCommand({
+			id: "reconnect-arrow-source",
+			name: "Reconnect arrow source",
+			editorCallback: (editor: Editor) => {
+				this.connectionController.handleReconnectCommand(editor, "source");
+			}
+		});
+
+		this.addCommand({
+			id: "resolve-ambiguous-dollar-quick-fix",
+			name: "Resolve ambiguous $ delimiter (Quick Fix)",
+			editorCallback: (editor: Editor) => {
+				new AmbiguousDollarQuickFixModal(this.app, editor, this).open();
+			}
+		});
+
+		this.addCommand({
+			id: "toggle-connection-mode",
+			name: "Toggle Connection Mode",
+			checkCallback: (checking: boolean) => {
+				const mdView = this.app.workspace.getActiveViewOfType(MarkdownView);
+				if (!mdView) return false;
+				if (!checking) {
+					this.connectionController.toggleConnectionMode(mdView);
+				}
+				return true;
+			}
+		});
+
+		this.addCommand({
+			id: "reconnect-arrow-target",
+			name: "Reconnect arrow target",
+			editorCallback: (editor: Editor) => {
+				this.connectionController.handleReconnectCommand(editor, "target");
+			}
+		});
+
 		(window as any).__moreArrowsDebug = () => {
 			const livePreview: ArrowsDebugSnapshot[] = [];
 			iterateCM6(this.app.workspace, (view) => {
@@ -237,13 +370,178 @@ export default class ArrowsPlugin extends Plugin {
 	}
 
 	onunload() {
-		delete (window as any).__moreArrowsDebug;
+		if (typeof window !== "undefined") {
+			delete (window as any).__moreArrowsDebug;
+		}
+		this.removeAllHeaderModeToggles();
+		this.removeAllHeaderManagerActions();
+		if (this.statusBarEl) {
+			this.statusBarEl.removeEventListener("click", this.handleStatusBarClick);
+			this.statusBarEl.remove();
+			this.statusBarEl = null;
+		}
 		if (this.connectionController) {
 			this.connectionController.destroy();
 		}
 		if (this.readingViewManager) {
 			this.readingViewManager.destroyAll();
 		}
+	}
+
+	openConnectionManager(
+		tab?: "connections" | "diagnostics",
+		viewOverride?: MarkdownView | null
+	): void {
+		const mdView = viewOverride ?? this.app.workspace.getActiveViewOfType(MarkdownView);
+		if (!mdView) {
+			new Notice("Open a Markdown note first.");
+			return;
+		}
+		const initialTab =
+			tab ?? (this.latestVisibleDiagnostics.length > 0 ? "diagnostics" : "connections");
+		new ConnectionManagerModal(this.app, mdView, this, initialTab).open();
+	}
+
+	private removeAllHeaderModeToggles(): void {
+		for (const btn of this.modeToggleButtons.values()) {
+			btn.remove();
+		}
+		this.modeToggleButtons.clear();
+	}
+
+	refreshHeaderModeToggles(): void {
+		const openMarkdownViews = new Set<MarkdownView>();
+		this.app.workspace.iterateAllLeaves((leaf) => {
+			if (leaf?.view instanceof MarkdownView) {
+				openMarkdownViews.add(leaf.view);
+			}
+		});
+
+		for (const [view, btn] of Array.from(this.modeToggleButtons.entries())) {
+			if (!openMarkdownViews.has(view) || !btn.isConnected) {
+				btn.remove();
+				this.modeToggleButtons.delete(view);
+			}
+		}
+
+		for (const view of openMarkdownViews) {
+			const toggleState =
+				typeof this.connectionController?.getHeaderModeToggleState === "function"
+					? this.connectionController.getHeaderModeToggleState(view)
+					: null;
+			const isConn =
+				toggleState?.mode === "connection" ||
+				(!toggleState && this.connectionController?.getInteractionMode(view) === "connection");
+			const isActive = toggleState ? toggleState.isActive : isConn;
+			const isReleasePending = toggleState ? toggleState.isReleasePending : false;
+			const ariaPressed = toggleState ? toggleState.ariaPressed : String(isConn);
+			const label =
+				toggleState?.label ??
+				(isConn
+					? "MoreArrows: Connection Mode ON (tap to exit)"
+					: "MoreArrows: Enter Connection Mode");
+
+			let btn = this.modeToggleButtons.get(view) ?? null;
+			if (!btn || !btn.isConnected) {
+				if (typeof view.addAction === "function") {
+					btn = view.addAction("waypoints", label, () => {
+						this.connectionController.toggleConnectionMode(view);
+					});
+					if (btn) {
+						btn.classList.add("more-arrows-mode-toggle");
+						this.modeToggleButtons.set(view, btn);
+					}
+				}
+			}
+			if (btn) {
+				btn.setAttribute("aria-label", label);
+				btn.setAttribute("title", label);
+				btn.setAttribute("aria-pressed", ariaPressed);
+				btn.classList.toggle("is-active", isActive);
+				btn.classList.toggle("more-arrows-mode-release-pending", isReleasePending);
+			}
+		}
+	}
+
+	private removeAllHeaderManagerActions(): void {
+		for (const btn of this.headerActionButtons.values()) {
+			btn.remove();
+		}
+		this.headerActionButtons.clear();
+	}
+
+	refreshHeaderManagerActions(): void {
+		if (!this.settings?.showHeaderManagerButton) {
+			this.removeAllHeaderManagerActions();
+			return;
+		}
+
+		const openMarkdownViews = new Set<MarkdownView>();
+		this.app.workspace.iterateAllLeaves((leaf) => {
+			if (leaf?.view instanceof MarkdownView) {
+				openMarkdownViews.add(leaf.view);
+			}
+		});
+
+		// Prune closed views or disconnected DOM elements (Guardrail #6)
+		for (const [view, btn] of Array.from(this.headerActionButtons.entries())) {
+			if (!openMarkdownViews.has(view) || !btn.isConnected) {
+				btn.remove();
+				this.headerActionButtons.delete(view);
+			}
+		}
+
+		const issueCount = this.latestVisibleDiagnostics.length;
+		const tooltip =
+			issueCount > 0
+				? `MoreArrows: ${issueCount} diagnostic issue${issueCount === 1 ? "" : "s"}`
+				: "MoreArrows: Manage connections & diagnostics";
+
+		for (const view of openMarkdownViews) {
+			let btn = this.headerActionButtons.get(view) ?? null;
+			if (!btn || !btn.isConnected) {
+				if (typeof view.addAction === "function") {
+					btn = view.addAction("git-fork", tooltip, () => {
+						const tab =
+							this.latestVisibleDiagnostics.length > 0 ? "diagnostics" : "connections";
+						this.openConnectionManager(tab, view);
+					});
+					if (btn) {
+						btn.classList.add("more-arrows-header-action");
+						this.headerActionButtons.set(view, btn);
+					}
+				}
+			}
+			if (btn) {
+				btn.setAttribute("aria-label", tooltip);
+				btn.setAttribute("title", tooltip);
+				btn.classList.toggle("is-warning", issueCount > 0);
+				if (issueCount > 0) {
+					btn.setAttribute("data-issue-count", String(issueCount));
+				} else {
+					btn.removeAttribute("data-issue-count");
+				}
+			}
+		}
+	}
+
+	private updatePassiveDiagnosticsIndicators(): void {
+		const mdView = this.app.workspace.getActiveViewOfType(MarkdownView);
+		const issueCount = this.latestVisibleDiagnostics.length;
+		if (this.statusBarEl) {
+			if (!mdView || issueCount === 0) {
+				this.statusBarEl.classList.add("is-hidden");
+				this.statusBarEl.textContent = "";
+			} else {
+				this.statusBarEl.classList.remove("is-hidden");
+				this.statusBarEl.textContent = `Arrows: ${issueCount} issue${issueCount === 1 ? "" : "s"}`;
+				this.statusBarEl.setAttribute(
+					"aria-label",
+					`MoreArrows: ${issueCount} diagnostic issue(s) — click to inspect`
+				);
+			}
+		}
+		this.refreshHeaderManagerActions();
 	}
 
 	async loadSettings() {
