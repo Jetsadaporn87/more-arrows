@@ -1529,6 +1529,24 @@ describe("Phase 1 ConnectionController & FloatingConnectToolbar Integration (Sim
 		});
 	});
 
+	test("MA-T01 idle annotation buttons ignore stale selections and stay inactive during Connect", async () => {
+		const hits = [];
+		await withControllerHarness({ docA: "Alpha then Beta", controllerCallbacks: { onAnnotate: (_, view, kind) => hits.push(kind) } },
+			async ({ leafA, fakeWindow }) => {
+				leafA.select(0,5);
+				fakeWindow.flushTimers();
+				const click = cls => leafA.hostEl.querySelector("." + cls).dispatchEvent({ type: "click" });
+				click("more-arrows-annotation-box");
+				click("more-arrows-annotation-brace");
+				leafA.select(11,15);
+				click("more-arrows-annotation-box");
+				fakeWindow.flushTimers();
+				click("more-arrows-connect-btn");
+				click("more-arrows-annotation-brace");
+				assert.deepEqual(hits, ["box","brace"]);
+			});
+	});
+
 	test("toolbar progressive disclosure, preset chip click, and live-selection commit guard (ignoring stale debounced target)", async () => {
 		await withControllerHarness(
 			{ docA: "Alpha then OldTarget then NewTarget done." },
@@ -1561,7 +1579,11 @@ describe("Phase 1 ConnectionController & FloatingConnectToolbar Integration (Sim
 				// Switch preset chip to Fault / Alarm (margin, dashed)
 				const chips = leafA.hostEl.querySelectorAll(".more-arrows-preset-chip");
 				assert.equal(chips.length, 3);
+				assert.equal(chips[0].getAttribute("aria-expanded"), "false");
+				chips[0].dispatchEvent({ type: "click" });
+				assert.equal(chips[0].getAttribute("aria-expanded"), "true");
 				chips[1].dispatchEvent({ type: "click" });
+				assert.equal(chips[1].getAttribute("aria-expanded"), "false");
 				assert.equal(controller.getDebugSnapshot().style.presetId, "fault-alarm");
 				assert.equal(chips[1].classList.contains("is-active"), true);
 				assert.equal(chips[1].getAttribute("aria-pressed"), "true");
@@ -1578,6 +1600,14 @@ describe("Phase 1 ConnectionController & FloatingConnectToolbar Integration (Sim
 					leafA.getDoc(),
 					"Alpha {a1|#ef4444|style=dashed} then OldTarget then NewTarget {a1} done."
 				);
+				const next = leafA.getDoc().indexOf("OldTarget");
+				leafA.select(next, next + 9);
+				fakeWindow.flushTimers();
+				await flushMicrotasks();
+				assert.equal(controller.getDebugSnapshot().status, "idle");
+				assert.equal(dock.classList.contains("is-hidden"), true);
+				assert.equal(pill.classList.contains("is-hidden"), false);
+				assert.ok(leafA.hostEl.querySelector(".more-arrows-box-btn"));
 			}
 		);
 	});

@@ -2874,6 +2874,7 @@ const connectHighlightField = StateField.define<DecorationSet>({
 });
 
 interface ToolbarCallbacks {
+	onAnnotate?: (view: EditorView, kind: "box" | "brace") => void;
 	onStartConnect: (view: EditorView) => void;
 	onSelectPreset: (preset: ArrowPreset) => void;
 	onUseMarginBox: () => void;
@@ -3001,6 +3002,8 @@ class FloatingConnectToolbar {
 	private callbacks: ToolbarCallbacks;
 	private pillEl: HTMLDivElement;
 	private pillBtn: HTMLButtonElement;
+	private boxBtn?: HTMLButtonElement;
+	private annotationTarget: { doc: EditorView["state"]["doc"]; from: number; to: number } | null = null;
 	private dockEl: HTMLDivElement;
 	private statusEl: HTMLDivElement;
 	private sourceEl: HTMLSpanElement;
@@ -3044,7 +3047,7 @@ class FloatingConnectToolbar {
 		this.currentView = view;
 		this.callbacks = callbacks;
 
-		// 1. Minimal idle pill ([Connect] only — Progressive Disclosure)
+		// Idle tools use the selection shown when the pill opened.
 		this.pillEl = document.createElement("div");
 		this.pillEl.className = "more-arrows-connect-pill is-hidden";
 		this.pillEl.setAttribute("role", "toolbar");
@@ -3060,10 +3063,32 @@ class FloatingConnectToolbar {
 			ev.preventDefault();
 			ev.stopPropagation();
 			if (this.currentView) {
+				this.presetsRowEl.classList.remove("ma-expanded");
 				this.callbacks.onStartConnect(this.currentView);
 			}
 		});
 		this.pillEl.appendChild(this.pillBtn);
+		for (const kind of ["box", "brace"] as const) {
+			const btn = document.createElement("button");
+			btn.type = "button";
+			btn.className = "more-arrows-connect-btn more-arrows-box-btn more-arrows-annotation-" + kind;
+			if (kind === "box") this.boxBtn = btn;
+			btn.textContent = kind === "box" ? "Box" : "Brace";
+			btn.setAttribute("aria-label", "Toggle standalone " + kind);
+			btn.addEventListener("pointerdown", this.preventFocusLoss);
+			btn.addEventListener("mousedown", this.preventFocusLoss);
+			btn.addEventListener("click", (ev) => {
+				ev.preventDefault();
+				ev.stopPropagation();
+				const v = this.currentView;
+				const shown = this.annotationTarget;
+				if (!v || !shown || this.pillEl.classList.contains("is-hidden") ||
+					v.state.doc !== shown.doc || v.state.selection.main.from !== shown.from ||
+					v.state.selection.main.to !== shown.to) return;
+				this.callbacks.onAnnotate?.(v, kind);
+			});
+			this.pillEl.appendChild(btn);
+		}
 
 		// 2. Connect Mode leaf-scoped Dock Bar (revealed ONLY during source_selected)
 		this.dockEl = document.createElement("div");
@@ -3290,6 +3315,8 @@ class FloatingConnectToolbar {
 	}
 
 	hideAll(): void {
+		this.annotationTarget = null;
+		this.presetsRowEl.classList.remove("ma-expanded");
 		this.cancelSettledUpdates();
 		this.pillEl.classList.add("is-hidden");
 		this.dockEl.classList.add("is-hidden");
@@ -3505,7 +3532,10 @@ class FloatingConnectToolbar {
 		return { pillHidden, dockHidden, pillRect };
 	}
 
-	showIdlePill(view: EditorView, from: number, to: number): void {
+	showIdlePill(view: EditorView, from: number, to: number, multiline = false, canConnect = true): void {
+		if (this.boxBtn) this.boxBtn.hidden = multiline;
+		this.pillBtn.hidden = !canConnect;
+		this.annotationTarget = { doc: view.state.doc, from, to };
 		this.dockEl.classList.add("is-hidden");
 		this.routeHintEl.classList.add("is-hidden");
 		this.dockEl.style.bottom = "";
@@ -3568,7 +3598,8 @@ class FloatingConnectToolbar {
 		this.selectedActionsEl.classList.add("is-hidden");
 
 		this.sourceEl.textContent = `From: "${session.sourcePreview}"`;
-		this.hintEl.textContent = session.targetMessage ?? "Select destination text";
+		this.hintEl.textContent = session.targetMessage === "Select destination text, then choose Connect Here."
+			? "Select destination text" : session.targetMessage ?? "Select destination text";
 		this.hintEl.classList.toggle("is-ready", session.targetValid);
 		this.commitBtn.textContent = "Connect Here";
 		this.commitBtn.disabled = !session.targetValid;
@@ -3712,6 +3743,14 @@ class FloatingConnectToolbar {
 				chip.addEventListener("click", (ev) => {
 					ev.preventDefault();
 					ev.stopPropagation();
+					if (this.presetsRowEl.classList.contains("ma-compact") && chip.classList.contains("is-active")) {
+						const open = !this.presetsRowEl.classList.contains("ma-expanded");
+						this.presetsRowEl.classList.toggle("ma-expanded", open);
+						chip.setAttribute("aria-expanded", String(open));
+						this.scheduleSettledMobileDockUpdate();
+						return;
+					}
+					this.presetsRowEl.classList.remove("ma-expanded");
 					const latest = this.latestPresetsById.get(presetId);
 					if (latest) {
 						this.callbacks.onSelectPreset(latest);
@@ -3723,7 +3762,11 @@ class FloatingConnectToolbar {
 			}
 		}
 
+		const compact = this.presetButtons.size > 1 && !!activePresetId && this.presetButtons.has(activePresetId);
+		this.presetsRowEl.classList.toggle("ma-compact", compact);
 		for (const [id, btn] of this.presetButtons.entries()) {
+			if (compact && id === activePresetId) btn.setAttribute("aria-expanded", String(this.presetsRowEl.classList.contains("ma-expanded")));
+			else btn.removeAttribute?.("aria-expanded");
 			const isActive = id === activePresetId;
 			btn.classList.toggle("is-active", isActive);
 			btn.setAttribute("aria-pressed", String(isActive));
@@ -3773,6 +3816,7 @@ class FloatingConnectToolbar {
 }
 
 export interface ConnectionControllerCallbacks {
+	onAnnotate?: (editor: Editor, view: EditorView, kind: "box" | "brace") => void;
 	onDiagnosticsChanged?: (
 		visible: StructuralDiagnostic[],
 		report: StructuralDiagnosticsReport | null
@@ -6499,11 +6543,12 @@ export class ConnectionController {
 
 		const defaultStyle = resolveDefaultConnectStyle(this.getSettings());
 		const docText = view.state.doc.toString();
+		const multiline = docText.slice(sel.from, sel.to).includes("\n");
 		const check = validateConnectRange(
 			docText,
 			{ from: sel.from, to: sel.to },
 			{
-				isBox: isBoxStyle(defaultStyle),
+				isBox: !multiline && isBoxStyle(defaultStyle),
 				extraExcluded: rangeWithinExcludedContext(sel.from, sel.to, view.state)
 			}
 		);
@@ -6514,7 +6559,7 @@ export class ConnectionController {
 		}
 
 		const toolbar = this.ensureToolbarForView(view);
-		toolbar?.showIdlePill(view, sel.from, sel.to);
+		toolbar?.showIdlePill(view, sel.from, sel.to, multiline, !multiline || !isBoxStyle(defaultStyle));
 		this.recordDiagnosticEvent("syncToolbar:shown", view);
 	}
 
@@ -8104,6 +8149,14 @@ export class ConnectionController {
 		if (!toolbar) {
 			toolbar = new FloatingConnectToolbar(host, view, {
 				onStartConnect: (targetView) => this.handleStartFromToolbar(targetView),
+				onAnnotate: (target, kind) => {
+					const info = this.resolveViewInfo(target);
+					if (this.machine.getState().status !== "idle" || !info.isLivePreview ||
+						!info.markdownView || !info.documentId || target.state.selection.main.empty) return;
+					if (info.markdownView !== this.app.workspace.getActiveViewOfType(MarkdownView) ||
+						this.getInteractionMode(info.markdownView) !== "normal") return;
+					this.controllerCallbacks.onAnnotate?.(info.markdownView.editor, target, kind);
+				},
 				onSelectPreset: (preset) => this.handlePresetSelect(preset),
 				onUseMarginBox: () => this.handleUseMarginBox(),
 				onCommitConnect: () => {

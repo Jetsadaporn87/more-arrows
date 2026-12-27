@@ -1,6 +1,7 @@
 import { MarkdownPostProcessorContext, MarkdownRenderChild, MarkdownView, Workspace } from "obsidian";
 import * as constants from "./consts";
 import { ArrowsPluginSettings, LabelOrientation } from "./settings";
+import { visibleBoxRouter } from "./visibleBoxRouting";
 import { ArrowRenderSpec, BoxRenderSpec, LabelLayoutHint, SvgOverlayRenderer } from "./svgOverlayRenderer";
 import {
 	GeneratedArrowPath,
@@ -8,6 +9,7 @@ import {
 	MarginTrackItem,
 	Point,
 	Rect,
+	marginBranchTips,
 	assignMarginTracks,
 	buildDiagonalArrowPath,
 	buildMarginArrowPath,
@@ -472,6 +474,10 @@ export class ReadingViewInstance {
 		this.mutationObserver?.takeRecords();
 	}
 
+	private syncBraceLayout = () => {
+		this.renderer.syncNoteBraces?.(this.svgHost, this.getHostOrigin(), undefined, this.syncBraceLayout);
+	};
+
 	private setupObservers() {
 		if (typeof ResizeObserver !== "undefined") {
 			this.resizeObserver = new ResizeObserver(() => {
@@ -618,6 +624,9 @@ export class ReadingViewInstance {
 			) {
 				this.docState.anchorCache.clear();
 				this.renderer.removeAllArrows();
+				if (!this.docState.awaitingFreshDom && this.svgHost.querySelector("span.ma-note-brace")) {
+					this.syncBraceLayout();
+				}
 				this.lastSpecsCount = 0;
 				this.lastDomAnchorCount = 0;
 				return;
@@ -629,6 +638,7 @@ export class ReadingViewInstance {
 			const visibleTop = previewRect.top - origin.top;
 			const visibleBottom = previewRect.bottom - origin.top;
 			const hostHeight = this.svgHost.scrollHeight;
+			const routeLiveBoxes = visibleBoxRouter(this.svgHost, origin);
 			const specs: ArrowRenderSpec[] = [];
 			const boxSpecs: BoxRenderSpec[] = [];
 			const pendingMargins: PendingRvMarginDraw[] = [];
@@ -1047,7 +1057,13 @@ export class ReadingViewInstance {
 					let generated: GeneratedArrowPath | null = null;
 					let labelHint: LabelLayoutHint | undefined;
 
-					if (arrowType === constants.STRAIGHT) {
+					const routed = startIsLive && endIsLive && liveStartBoxGeom && liveEnd?.boxGeom &&
+						(arrowType === constants.MARGIN || arrowType === constants.STRAIGHT)
+						? routeLiveBoxes(liveStartBoxGeom, liveEnd.boxGeom, arrowType === constants.MARGIN, endIndex)
+						: null;
+					if (routed) {
+						generated = routed;
+					} else if (arrowType === constants.STRAIGHT) {
 						const startRefY = edgeEndRect ? (edgeEndRect.top + edgeEndRect.bottom) / 2 : null;
 						const endRefY = edgeStartRect ? (edgeStartRect.top + edgeStartRect.bottom) / 2 : null;
 						const resolvedStartRect =
@@ -1210,9 +1226,10 @@ export class ReadingViewInstance {
 					: 0;
 				const trackMap = assignMarginTracks(Array.from(marginTrackGroups.values()), availableGutter);
 
+				const branchTips = marginBranchTips(pendingMargins);
 				for (const item of pendingMargins) {
 					const resolvedTrack = trackMap.get(item.groupKey) ?? item.explicitTrack ?? 0;
-					const generated = buildMarginArrowPath(item.startPoint, item.endPoint, {
+					const generated = buildMarginArrowPath(item.startPoint, branchTips.get(item) ?? item.endPoint, {
 						minSafeX: origin.minSafeX,
 						track: resolvedTrack,
 						startOffscreen: item.startOffscreen,
@@ -1241,6 +1258,7 @@ export class ReadingViewInstance {
 				}
 			}
 
+			this.renderer.syncNoteBraces?.(this.svgHost, origin, undefined, this.syncBraceLayout);
 			this.renderer.syncBoxes(boxSpecs);
 			this.renderer.syncArrows(specs, {
 				minSafeX: origin.minSafeX,

@@ -13,6 +13,11 @@ import {
 } from "./arrowDocumentOps";
 import { getArrowConfigFromView } from "./arrowsConfig";
 
+import { editorLivePreviewField } from "obsidian";
+import { readAnnotations } from "./standaloneAnnotations";
+
+const noteAnnotations = new WeakMap<Text, ReturnType<typeof readAnnotations>>();
+
 export const refreshAllArrows = StateEffect.define();
 
 export interface CachedLivePreviewScan {
@@ -336,6 +341,27 @@ export class ArrowsViewPlugin {
         const decos = [];
         const docText = view.state.doc.toString();
         const cachedScan = getCachedLivePreviewScan(view.state);
+        if (cachedScan && view.state.field?.(editorLivePreviewField, false)) {
+            let spans = noteAnnotations.get(view.state.doc);
+            if (!spans) {
+                spans = readAnnotations(docText, cachedScan.snapshot);
+                noteAnnotations.set(view.state.doc, spans);
+            }
+            for (const item of spans) {
+                const sel = view.state.selection.main;
+                const editingTag = (sel.from > item.from && sel.from < item.start) ||
+                    (sel.to > item.end && sel.to < item.to);
+                if (editingTag || (item.label && sel.to >= item.to && sel.to < item.label.to)) continue;
+                decos.push(Decoration.replace({ inclusive: false }).range(item.from, item.start));
+                decos.push(Decoration.mark({ class: "ma-note-" + item.kind + (item.align === "left" ? "" : " ma-align-" + item.align), attributes: { "data-ma-note-group": String(item.from) } }).range(item.start, item.end));
+                const widget = item.kind === "brace" ? new BraceControl(item.from,item.label?.value ?? "",view.state.doc) : undefined;
+                decos.push(Decoration.replace({ inclusive: false }).range(item.end, item.to));
+                if (widget) {
+                    if (item.label) decos.push(Decoration.replace({inclusive:false}).range(item.to,item.label.to));
+                    decos.push(Decoration.widget({widget,side:1}).range(item.label?.to ?? item.to));
+                }
+            }
+        }
         const blockInfo = cachedScan?.blockInfo;
         let snapshotGroupById: Map<string, ResolvedConnectionGroup> | null = null;
         if (cachedScan?.snapshot?.diagnosticsReport) {
@@ -596,6 +622,34 @@ export const arrowsViewPlugin = ViewPlugin.fromClass(
     }
 );
 
+
+class BraceControl extends WidgetType {
+    constructor(readonly at: number, readonly label: string, readonly doc: Text) { super(); }
+    eq(other: BraceControl) {
+        return this.at === other.at && this.label === other.label && this.doc === other.doc;
+    }
+    toDOM(view: EditorView) {
+        const el = view.dom.ownerDocument.createElement("span");
+        el.className = "ma-brace-control" + (this.label ? " ma-brace-label" : " ma-brace-add");
+        el.dataset.maFor = String(this.at);
+        el.setAttribute("role","button");
+        el.setAttribute("aria-label",this.label ? "Edit label " + this.label : "Add brace label");
+        el.tabIndex = 0;
+        el.textContent = this.label || "⊕";
+        const open = (e: Event) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (view.state.doc !== this.doc || !el.isConnected) return;
+            view.dom.dispatchEvent(new CustomEvent("ma-brace-edit", {
+                bubbles:true, detail:{view, at:this.at}
+            }));
+        };
+        el.onmousedown = e => e.preventDefault();
+        el.onclick = open;
+        el.onkeydown = e => { if (e.key === "Enter" || e.key === " ") open(e); };
+        return el;
+    }
+}
 
 class PrettifiedCircle extends WidgetType {
     private readonly color: string;

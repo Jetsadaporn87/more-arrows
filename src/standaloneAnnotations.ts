@@ -1,0 +1,141 @@
+import { analyzeDocumentSnapshot, isRangeInUnsafeMarkdown } from "./arrowDocumentOps";
+
+// Independent, portable HTML spans. No arrow ID, synthetic endpoint or repair action.
+export type AnnotationKind = "box" | "brace";
+const opening = { box: '<span class="ma-note-box">', brace: '<span class="ma-note-brace">' };
+const closing = "</span>";
+const limit = 4096;
+const labelOpen = '<span class="ma-brace-label">';
+export type BraceAlign = "left" | "center" | "right";
+const braceTags = {
+	left: opening.brace,
+	center: '<span class="ma-note-brace ma-align-center">',
+	right: '<span class="ma-note-brace ma-align-right">'
+};
+interface Annotation {
+	align: BraceAlign;
+	label?: { kind: "text"; value: string; to: number };
+	kind: AnnotationKind;
+	from: number;
+	to: number;
+	start: number;
+	end: number;
+}
+
+function plain(text: string, kind: AnnotationKind): boolean {
+	if (!text.trim() || text.length > limit || /[<>{}\r]/.test(text)) return false;
+	if (!text.includes("\n")) return true;
+	return kind === "brace" && text.split("\n").every(line =>
+		line.trim() && !/^(?:\t| {4}|\s*(?:#|[-+*]\s|\d+[.)]\s|\||={2,}|-{2,}))/.test(line)
+	);
+}
+
+export function readAnnotations(doc: string, snapshot = analyzeDocumentSnapshot(doc)): Annotation[] {
+	const result: Annotation[] = [];
+	if (snapshot.analysisIncomplete || doc.length !== snapshot.docLength) return result;
+	let pos = 0;
+	while ((pos = doc.indexOf("<span ", pos)) !== -1) {
+		const from = pos;
+		pos += 6;
+		const align = doc.startsWith(braceTags.center,from) ? "center" :
+			doc.startsWith(braceTags.right,from) ? "right" : "left";
+		const kind = doc.startsWith(opening.box, from) ? "box" :
+			doc.startsWith(braceTags[align], from) ? "brace" : null;
+		if (!kind) continue;
+		const start = from + (kind === 'brace' ? braceTags[align] : opening.box).length;
+		let end = start;
+		while (end < doc.length && end - start <= limit && doc[end] !== "<") end++;
+		if (!doc.startsWith(closing, end) || !plain(doc.slice(start, end), kind)) continue;
+		const to = end + closing.length;
+		pos = to;
+		if (isRangeInUnsafeMarkdown(doc, from, to, snapshot)) continue;
+		const item: Annotation = {kind,from,to,start,end,align};
+		if (kind === "brace" && doc.startsWith(labelOpen,to)) {
+			const at = to + labelOpen.length;
+			const raw = doc.slice(at,at+1024);
+			const len = raw.indexOf(closing);
+			const value = raw.slice(0,len).replace(/&#10;/g,"\n");
+			const finish = at + len + closing.length;
+			if (len < 1 || !validLabel(value) || isRangeInUnsafeMarkdown(doc,to,finish,snapshot)) continue;
+			item.label = {kind:"text",value,to:finish};
+			pos = finish;
+		}
+		result.push(item);
+	}
+	return result;
+}
+
+export function planAnnotation(doc: string, from: number, to: number, kind: AnnotationKind) {
+	if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || to > doc.length ||
+		from >= to || to - from > limit + 64) return null;
+	const snapshot = analyzeDocumentSnapshot(doc);
+	if (snapshot.analysisIncomplete || isRangeInUnsafeMarkdown(doc, from, to, snapshot)) return null;
+	let text = doc.slice(from, to);
+	let remove = false;
+	for (const item of readAnnotations(doc, snapshot)) {
+		if ((item.label?.to ?? item.to) <= from || item.from >= to) continue;
+		if (item.label) return null;
+		if ((from !== item.start || to !== item.end) && (from !== item.from || to !== item.to)) return null;
+		text = doc.slice(item.start, item.end);
+		from = item.from;
+		to = item.to;
+		remove = item.kind === kind;
+		break;
+	}
+	if (!plain(text, kind)) return null;
+	// Wrapping delimiters would change how Markdown interprets the note.
+	if (!remove && /[\[\]|\x60]/.test(text)) return null;
+	// Avoid splitting HTML, Markdown link destinations or UTF-16 pairs.
+	const lineStart = doc.lastIndexOf("\n", from - 1) + 1;
+	const lineEnd = doc.indexOf("\n", to);
+	const left = doc.slice(lineStart, from);
+	const right = doc.slice(to, lineEnd < 0 ? doc.length : lineEnd);
+	if (left.lastIndexOf("<") > left.lastIndexOf(">") || /\]\([^)]*$/.test(left) ||
+		/[\\\ud800-\udbff]$/.test(left) || /^[\udc00-\udfff]/.test(right)) return null;
+	if (!remove && (left.lastIndexOf("[") > left.lastIndexOf("]") ||
+		(!left && /^(?:#{1,6} |[-+*] |\d+[.)] |---$)/.test(text)))) return null;
+	const insert = remove ? text : opening[kind] + text + closing;
+	return { from, to, insert };
+}
+
+function validLabel(s: string) {
+	return s.length <= 160 && !!s.trim() && !/[<>{}\[\]\x60*$~\\|\r]|&(?:#|\w+;)/.test(s)
+		&& s.split("\n").every(line=>!!line.trim());
+}
+
+export function ownBraceLine(doc: string, item: Annotation) {
+	const end = item.label?.to ?? item.to;
+	return (!item.from || doc[item.from-1] === "\n") && (end === doc.length || doc[end] === "\n");
+}
+
+export function planBraceLabel(doc: string, at: number, input: string | {from:number;to:number} | null, align?: BraceAlign) {
+	const snapshot = analyzeDocumentSnapshot(doc);
+	const items = readAnnotations(doc,snapshot);
+	const item = items.find(a=>a.kind === "brace" && a.from === at);
+	if (!item) return null;
+	const changes: {from:number;to:number;insert:string}[] = [];
+	if (align && align !== item.align) {
+		if (!ownBraceLine(doc,item) || !["left","center","right"].includes(align)) return null;
+		changes.push({from:item.from,to:item.start,insert:braceTags[align]});
+	}
+	if (input === null) return changes;
+	let value: string;
+	if (typeof input === "string") value = input.trim();
+	else {
+		const {from,to} = input;
+		if (item.label || !Number.isInteger(from) || !Number.isInteger(to) || from < 0 || to > doc.length ||
+			from >= to || to-from > 160 || isRangeInUnsafeMarkdown(doc,from,to,snapshot) ||
+			items.some(a=>from < (a.label?.to ?? a.to) && to > a.from)) return null;
+		const end = doc.indexOf("\n",to);
+		const line = doc.slice(doc.lastIndexOf("\n",from-1)+1,end < 0 ? doc.length : end);
+		if (/[<>{}\[\]\x60*$~\\|_#]|^\s*(?:[-+] |\d+[.)] )/m.test(line) ||
+			/[\ud800-\udbff]/.test(doc.charAt(from-1)) || /[\udc00-\udfff]/.test(doc.charAt(to))) return null;
+		value = doc.slice(from,to);
+		if (!value.trim()) return null;
+		changes.push({from,to,insert:""});
+	}
+	if (value && !validLabel(value)) return null;
+	const insert = value ? labelOpen + value.replace(/\n/g,"&#10;") + closing : "";
+	changes.push({from:item.to,to:item.label?.to ?? item.to,insert});
+	return changes.sort((a,b)=>a.from-b.from);
+}

@@ -3,6 +3,9 @@ import assert from "node:assert/strict";
 import { loadTsModule } from "./helpers/loadTsModule.mjs";
 
 const {
+	routeBoxPair,
+	buildNoteBrace,
+	marginBranchTips,
 	assignMarginTracks,
 	buildMarginArrowPath,
 	buildStraightArrowPath,
@@ -39,6 +42,62 @@ function parseSvgCommands(d) {
 	}
 	return commands;
 }
+
+describe("QA-05 visible box routing at a 330px text column", () => {
+	const bounds = { contentLeft: 0, contentRight: 330, minSafeX: -42, maxSafeX: 370 };
+	const a = makeRect(-2.5, 169, 68, 19);
+	const b = makeRect(114, 256, 76, 19);
+	const rows = [makeRect(69, 169, 251, 19), makeRect(0, 191, 258, 17),
+		makeRect(0, 234, 320, 17), makeRect(0, 256, 110, 19), makeRect(192, 256, 5, 19)];
+	test("QA05-R1 route above the intervening words to TargetOne, not back to ReconSrc", () => {
+		const src = makeRect(-2,104,67,19), dest = makeRect(210,104,72,19);
+		const result = routeBoxPair(src, dest, bounds, [makeRect(68,105,140,16), makeRect(0,126,70,19)], true);
+		const cmds = parseSvgCommands(result.d);
+		assert.deepEqual(cmds[0].nums, [31.5,101]);
+		assert.deepEqual(cmds.at(-1).nums, [246,101]);
+		assert.ok(result.labelPoint.y < 101);
+	});
+	test("QA05-R2 wrapped paragraphs use the gutter, forward and reverse", () => {
+		for (const [s,t] of [[a,b],[b,a]]) {
+			const path = routeBoxPair(s,t,bounds,rows,false);
+			const cmds = parseSvgCommands(path.d);
+			assert.ok(cmds.some(c => c.nums[0] < -5));
+			assert.ok(cmds.every(c => c.nums[0] >= bounds.minSafeX));
+			assert.deepEqual(cmds[0].nums, s===a ? [-5.5,178.5] : [152,278]);
+			assert.deepEqual(cmds.at(-1).nums, t===b ? [152,278] : [-5.5,178.5]);
+		}
+	});
+	test("QA05-R4 use the tighter bottom clearance when a paragraph follows", () => {
+		const route = routeBoxPair(a,b,bounds,[...rows,makeRect(0,288,250,17)],false);
+		assert.ok(route);
+		assert.ok(parseSvgCommands(route.d).every(c => c.nums[1] < 287));
+	});
+	test("QA05-R3 keep clear direct links; leave distinct margin rows on their track", () => {
+		assert.equal(routeBoxPair(a,b,bounds,[],false), null);
+		assert.equal(routeBoxPair(a,b,bounds,rows,true), null);
+	});
+});
+
+test("MA-R02 a single brace covers the measured text height and rejects hidden ranges", () => {
+	assert.equal(buildNoteBrace(40, 10, 10), null);
+	assert.equal(buildNoteBrace(NaN, 0, 30), null);
+	const d = buildNoteBrace(40, 10, 80);
+	assert.ok(d.startsWith("M 40 10"));
+	assert.equal(d.split("M").length, 2);
+	assert.ok(d.includes("V 75"));
+});
+
+test("MA-R01 separate coincident branch tips within the row, retaining shared source and offscreen anchors", () => {
+	for (const y of [20, 80]) {
+		const make = () => ({ groupKey: "Hub", startPoint: { x: 32, y: 50 }, endPoint: { x: 32, y }, startOffscreen: 0, endOffscreen: 0 });
+		const a = make(), b = make(), hidden = { ...make(), endOffscreen: 1 }, other = { ...make(), groupKey:"other" };
+		const offsets = marginBranchTips([a,b,hidden,other]);
+		assert.equal(offsets.size, 2);
+		assert.equal(Math.abs(offsets.get(a).y - offsets.get(b).y), 9);
+		assert.equal((offsets.get(a).y + offsets.get(b).y)/2, y);
+		assert.deepEqual(a, make());
+	}
+});
 
 describe("assignMarginTracks", () => {
 	test("reuses track 0 for non-overlapping intervals", () => {

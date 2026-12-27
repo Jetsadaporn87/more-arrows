@@ -8,7 +8,8 @@ import {
 import { arrowsViewPlugin, getCachedLivePreviewScan, refreshAllArrows } from "./arrowsViewPlugin";
 import { ArrowsDebugSnapshot } from "./arrowsManager";
 import { getArrowsConfigExtension, reconfigureArrowsConfig } from './arrowsConfig';
-import { iterateCM6 } from './utils';
+import { planAnnotation, planBraceLabel, readAnnotations, ownBraceLine, BraceAlign } from "./standaloneAnnotations";
+import { iterateCM6, rangeWithinExcludedContext } from './utils';
 import { ReadingViewArrowsManager } from "./readingViewArrows";
 import {
 	AmbiguousDollarQuickFixModal,
@@ -16,6 +17,7 @@ import {
 	ConnectionManagerModal,
 	LastInsertedArrowInfo,
 	QuickInsertArrowModal,
+	applyAtomicTextChangesWithOutcome,
 	captureAuthoritativeEditorRevision,
 	executeDeleteArrow,
 	insertMatchingArrowEnd
@@ -88,6 +90,76 @@ export default class ArrowsPlugin extends Plugin {
 
 	async onload() {
 		await this.loadSettings();
+		const onBrace = (event: Event) => {
+			const { view, at } = (event as CustomEvent<{view: import("@codemirror/view").EditorView; at:number}>).detail;
+			const active = this.app.workspace.getActiveViewOfType(MarkdownView);
+			if (!active || view.dom !== event.target || view.composing || view.state.readOnly ||
+				view.state.selection.ranges.length !== 1) return;
+			const editor = active.editor;
+			const rev = captureAuthoritativeEditorRevision(editor,active);
+			if (rev.cm !== view || rev.docRef !== view.state.doc) return;
+			const item = readAnnotations(rev.docText).find(a=>a.from === at && a.kind === "brace");
+			if (!item) return;
+			const {from,to} = view.state.selection.main;
+			const modal = new Modal(this.app);
+			modal.titleEl.setText("Brace Label");
+			const root = modal.contentEl;
+			const field = root.createEl("textarea");
+			field.style.width = "100%";
+			field.rows = 3;
+			field.maxLength = 160;
+			field.placeholder = "พิมพ์ข้อความกำกับ";
+			field.value = item.label?.value ?? "";
+			let align: BraceAlign = item.align;
+			if (ownBraceLine(rev.docText,item)) {
+				const setting = new Setting(root).setName("จัดแนวทั้งกลุ่ม");
+				const options = [["left","ซ้าย"],["center","กลาง"],["right","ขวา"]] as const;
+				const buttons = new Map<BraceAlign,HTMLButtonElement>();
+				for (const [side,name] of options) setting.addButton(b=>{
+					buttons.set(side,b.buttonEl);
+					b.setButtonText(name).onClick(()=>{align=side; refresh();});
+				});
+				function refresh() {
+					buttons.forEach((el,side)=>{
+						el.classList.toggle("mod-cta",side===align);
+						el.setAttribute("aria-pressed",String(side===align));
+					});
+				}
+				refresh();
+			}
+			const save = (input: string | {from:number;to:number} | null) => {
+				if (this.app.workspace.getActiveViewOfType(MarkdownView) !== active ||
+					active.editor !== editor || view.state.doc !== rev.docRef || view.state.readOnly || view.composing) {
+					modal.close();
+					new Notice("โน้ตเปลี่ยนแล้ว กรุณาเลือกใหม่");
+					return;
+				}
+				const changes = planBraceLabel(rev.docText,at,input,align);
+				if (!changes) return new Notice("ใช้ข้อความธรรมดาไม่เกิน 160 ตัวอักษร");
+				if (!changes.length) { modal.close(); return; }
+				const outcome = applyAtomicTextChangesWithOutcome(editor,changes,{
+					expectedCm:view,expectedDocumentId:rev.documentId,getDocumentId:rev.getDocumentId,
+					expectedDocRef:rev.docRef,expectedDocText:rev.docText,requireNotComposing:true
+				});
+				modal.close();
+				if (outcome.status !== "COMMITTED") new Notice("ตรวจสอบโน้ตก่อนลองอีกครั้ง");
+			};
+			if (!item.label) {
+				if (from < to && !rangeWithinExcludedContext(from,to,view.state) &&
+					planBraceLabel(rev.docText,at,{from,to})) {
+					new Setting(root).setName(rev.docText.slice(from,to)).setDesc("ข้อความจะถูกย้ายออกจากตำแหน่งเดิม")
+						.addButton(b=>b.setButtonText("ย้ายมาเป็น Label").onClick(()=>{save({from,to});}));
+				} else root.createEl("p",{text:"หากต้องการย้ายข้อความ ให้เลือกข้อความธรรมดาในบรรทัดอื่นก่อน แล้วแตะ ⊕"});
+			}
+			const actions = new Setting(root);
+			if (item.label) actions.addButton(b=>b.setButtonText("ลบป้าย").onClick(()=>{save("");}));
+			actions.addButton(b=>b.setButtonText("ยกเลิก").onClick(()=>modal.close()))
+				.addButton(b=>b.setButtonText("บันทึก").setCta().onClick(()=>{save(field.value.trim() && field.value !== item.label?.value ? field.value : null);}));
+			modal.open();
+			if (from === to || item.label) field.focus();
+		};
+		document.addEventListener("ma-brace-edit",onBrace);
+		this.register(()=>document.removeEventListener("ma-brace-edit",onBrace));
 		this.addSettingTab(new ArrowsSettingTab(this.app, this));
 
 		this.connectionController = new ConnectionController(
@@ -100,6 +172,24 @@ export default class ArrowsPlugin extends Plugin {
 				onDiagnosticsChanged: (visible) => {
 					this.latestVisibleDiagnostics = visible;
 					this.updatePassiveDiagnosticsIndicators();
+				},
+				onAnnotate: (editor, view, kind) => {
+					const rev = captureAuthoritativeEditorRevision(editor, this.app.workspace.getActiveViewOfType(MarkdownView));
+					const { from, to } = view.state.selection.main;
+					if (rev.cm !== view || view.state.doc !== rev.docRef || view.composing ||
+						view.state.readOnly || view.state.selection.ranges.length !== 1) return;
+					const change = rangeWithinExcludedContext(from, to, view.state) ? null :
+						planAnnotation(rev.docText, from, to, kind);
+					if (!change) {
+						new Notice("Select plain text in one paragraph. Box needs a single line.");
+						return;
+					}
+					const outcome = applyAtomicTextChangesWithOutcome(editor, [change], {
+						expectedCm: view, expectedDocumentId: rev.documentId, getDocumentId: rev.getDocumentId,
+						expectedDocRef: rev.docRef, expectedDocText: rev.docText, requireNotComposing: true
+					});
+					if (outcome.status !== "COMMITTED") new Notice(outcome.status === "INDETERMINATE"
+						? "Check the note before retrying." : "Annotation cancelled. Select the text again.");
 				},
 				onOpenManager: (tab) => {
 					this.openConnectionManager(tab);

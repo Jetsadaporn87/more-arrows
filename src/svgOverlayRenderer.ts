@@ -1,6 +1,6 @@
 import * as constants from "./consts";
 import { LabelOrientation } from "./settings";
-import { Point, Rect } from "./svgPathGenerator";
+import { Point, Rect, buildNoteBrace } from "./svgPathGenerator";
 import { ArrowLineStyle, MarkerKind } from "./utils";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -743,6 +743,11 @@ export class SvgOverlayRenderer {
 		});
 
 		if (!arrows) {
+			this.lineObserver?.disconnect();
+			this.observedLines.clear();
+			this.realign = undefined;
+			this.bracePath?.remove();
+			this.bracePath = undefined;
 			this.removeAllBoxes();
 			this.defs.replaceChildren();
 			this.markerCache.clear();
@@ -750,6 +755,106 @@ export class SvgOverlayRenderer {
 				this.setFocusedArrow(null);
 			}
 		}
+	}
+
+	private bracePath?: SVGPathElement;
+	private lineObserver?: ResizeObserver;
+	private observedLines = new Set<Element>();
+	private realign?: () => void;
+
+	syncNoteBraces(host: HTMLElement, origin: { left: number; top: number; maxSafeX: number }, view?: import('@codemirror/view').EditorView, realign?: () => void) {
+		const lines = new Set<Element>();
+		this.realign = realign;
+		const bounds = new Map<string | Element, { left: number; right: number; top: number; bottom: number; parts: Set<HTMLElement> }>();
+		for (const el of Array.from(host.querySelectorAll<HTMLElement>("span.ma-note-brace"))) {
+			const embed = el.closest(".cm-html-embed");
+			let key: string | Element = el.dataset.maNoteGroup || el;
+			if (embed && view?.contentDOM?.contains(embed)) {
+				try { key = String(view.posAtDOM(embed)); } catch { /* detached during layout */ }
+			}
+			for (const rect of Array.from(el.getClientRects())) {
+				if (rect.width < 1 || rect.height < 1) continue;
+				const prev = parseFloat(el.style.getPropertyValue("--ma-group-x")) || 0;
+				const box = bounds.get(key) ?? {left:rect.left-prev, right:rect.right-prev,top:rect.top,bottom:rect.bottom,parts:new Set<HTMLElement>()};
+				box.parts.add(el);
+				box.left = Math.min(box.left, rect.left-prev);
+				box.right = Math.max(box.right, rect.right-prev);
+				box.top = Math.min(box.top, rect.top);
+				box.bottom = Math.max(box.bottom, rect.bottom);
+				bounds.set(key, box);
+			}
+		}
+		const paths: string[] = [];
+		const controls = new Map<string, HTMLElement>();
+		for (const el of Array.from(host.querySelectorAll<HTMLElement>(".ma-brace-control"))) {
+			controls.set(el.dataset.maFor!,el);
+		}
+		for (const [key,b] of bounds) {
+			const label = typeof key === "string" ? controls.get(key) :
+				key.nextElementSibling as HTMLElement | null;
+			const first = Array.from(b.parts)[0];
+			const line = first.closest(".cm-line, p");
+			const factor = first.classList.contains("ma-align-center") ? .5 :
+				first.classList.contains("ma-align-right") ? 1 : 0;
+			const hasLabel = label?.matches(".ma-brace-label,.ma-brace-add");
+			let offset = 0;
+			if (factor && line) {
+				lines.add(line);
+				const style = line.ownerDocument.defaultView!.getComputedStyle(line);
+				const edge = Math.min(origin.left + origin.maxSafeX,
+					line.getBoundingClientRect().right - (parseFloat(style.paddingRight)||0));
+				const space = hasLabel && label ? 20 + label.getBoundingClientRect().width : 12;
+				offset = Math.floor(Math.max(0,edge - b.right - space) * factor);
+			}
+			for (const part of b.parts) {
+				const prev = parseFloat(part.style.getPropertyValue("--ma-group-x")) || 0;
+				if (prev !== offset) part.style.setProperty("--ma-group-x",offset+"px");
+			}
+			b.right += offset;
+			if (label && hasLabel) {
+				const rect = label.getBoundingClientRect();
+				const left = rect.left - Number(label.dataset.maDx || 0);
+				const top = rect.top - Number(label.dataset.maDy || 0);
+				const dx = Math.round(b.right + 20 - left);
+				const dy = Math.round((b.top + b.bottom - rect.height)/2 - top);
+				const fits = b.right + 20 + rect.width <= origin.left + origin.maxSafeX &&
+					rect.height <= b.bottom - b.top + 12 && top < b.bottom + 12 &&
+					!label.nextSibling?.textContent?.trim();
+				const tx = fits ? dx : 0, ty = fits ? dy : 0;
+				if (label.dataset.maDx !== String(tx) || label.dataset.maDy !== String(ty)) {
+					label.dataset.maDx = String(tx);
+					label.dataset.maDy = String(ty);
+					label.style.transform = "translate("+tx+"px,"+ty+"px)";
+				}
+			}
+			const x = Math.min(b.right - origin.left + 2, origin.maxSafeX - 11);
+			if (x < b.right - origin.left) continue;
+			const path = buildNoteBrace(x, b.top - origin.top, b.bottom - origin.top);
+			if (path) paths.push(path);
+		}
+		if (realign && lines.size && typeof ResizeObserver !== "undefined") {
+			this.lineObserver ??= new ResizeObserver(()=>this.realign?.());
+		}
+		for (const el of this.observedLines) if (!lines.has(el)) this.lineObserver?.unobserve(el);
+		for (const el of lines) if (!this.observedLines.has(el)) this.lineObserver?.observe(el);
+		this.observedLines = lines;
+		if (!paths.length) {
+			this.bracePath?.remove();
+			this.bracePath = undefined;
+			return;
+		}
+		if (!this.bracePath) {
+			const path = host.ownerDocument.createElementNS(SVG_NS, "path");
+			path.setAttribute("class", "ma-brace-path");
+			path.setAttribute("fill", "none");
+			path.setAttribute("stroke", "var(--interactive-accent)");
+			path.setAttribute("stroke-width", "1.8");
+			path.setAttribute("stroke-linecap", "round");
+			path.setAttribute("pointer-events", "none");
+			this.svg.appendChild(path);
+			this.bracePath = path;
+		}
+		this.bracePath.setAttribute("d", paths.join(" "));
 	}
 
 	removeAllBoxes() {
@@ -924,11 +1029,12 @@ export class SvgOverlayRenderer {
 		}
 
 		// Margin arrows:
-		// - Vertical: stay centered on point.x (trunkX) while clamping within [minCx, maxRight - visualW / 2]
+		// - Vertical: use free gutter left of the trunk before covering a short shaft.
 		// - Horizontal: align left of trunkX (or at most textLeft - 8) so horizontal text doesn't overlap paragraph
 		if (isVertical) {
 			if (hint?.maxRight !== undefined) {
 				const upperCx = hint.maxRight - visualW / 2;
+				if (hint.preferRight !== undefined) cx = hint.preferRight - visualW / 2;
 				cx = minCx <= upperCx ? Math.max(minCx, Math.min(cx, upperCx)) : minCx;
 			}
 		} else if (hint?.preferRight !== undefined) {
@@ -999,7 +1105,7 @@ export class SvgOverlayRenderer {
 			marker.appendChild(circle);
 		} else {
 			marker.setAttribute("viewBox", "0 0 12 12");
-			marker.setAttribute("markerWidth", "9");
+			marker.setAttribute("markerWidth", "10");
 			marker.setAttribute("markerHeight", "9");
 			marker.setAttribute("refY", "6");
 
@@ -1008,13 +1114,13 @@ export class SvgOverlayRenderer {
 				marker.setAttribute("refX", "8.2");
 				head.setAttribute(
 					"d",
-					"M 2 2.2 Q 2 1.4 2.8 1.8 L 10.2 5.3 Q 11.1 6 10.2 6.7 L 2.8 10.2 Q 2 10.6 2 9.8 L 3.4 6 Z"
+					"M 0 5 H 3 L 1.4 2.6 Q 1 1.8 2 2.2 L 10.6 5.55 Q 11.4 6 10.6 6.45 L 2 9.8 Q 1 10.2 1.4 9.4 L 3 7 H 0 Z"
 				);
 			} else {
 				marker.setAttribute("refX", "3.8");
 				head.setAttribute(
 					"d",
-					"M 10 2.2 Q 10 1.4 9.2 1.8 L 1.8 5.3 Q 0.9 6 1.8 6.7 L 9.2 10.2 Q 10 10.6 10 9.8 L 8.6 6 Z"
+					"M 12 5 H 9 L 10.6 2.6 Q 11 1.8 10 2.2 L 1.4 5.55 Q 0.6 6 1.4 6.45 L 10 9.8 Q 11 10.2 10.6 9.4 L 9 7 H 12 Z"
 				);
 			}
 			head.style.fill = color;

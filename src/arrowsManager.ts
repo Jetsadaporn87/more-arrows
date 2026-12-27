@@ -20,6 +20,7 @@ import {
 	MarginTrackItem,
 	Point,
 	Rect,
+	marginBranchTips,
 	assignMarginTracks,
 	buildDiagonalArrowPath,
 	buildMarginArrowPath,
@@ -27,6 +28,7 @@ import {
 	computeLogicalBoxGeometry,
 	resolveBoxAnchorRect
 } from "./svgPathGenerator";
+import { visibleBoxRouter } from "./visibleBoxRouting";
 import { ArrowRenderSpec, BoxRenderSpec, LabelLayoutHint, SvgArrowEntry, SvgOverlayRenderer } from "./svgOverlayRenderer";
 
 interface PendingMarginDraw {
@@ -85,6 +87,7 @@ export class ArrowsManager {
 	drawArrows(arrowIdentifierCollections: ArrowIdentifierCollection[]) {
 		const origin = this.getHostOrigin();
 		const config = getArrowConfigFromView(this.view);
+		const routeLiveBoxes = visibleBoxRouter(this.view.contentDOM, origin);
 		const specs: ArrowRenderSpec[] = [];
 		const boxSpecs: BoxRenderSpec[] = [];
 		const seenBoxEndpoints = new Set<string>();
@@ -192,7 +195,13 @@ export class ArrowsManager {
 				const startRefY = this.getEndpointMidY(start, startEl, startOffscreen, startBox?.geometry ?? null, false, origin);
 				const endRefY = this.getEndpointMidY(end, endEl, endOffscreen, endBox?.geometry ?? null, true, origin);
 
-				if (arrowType === constants.DIAGONAL || arrowType === constants.STRAIGHT) {
+				const routed = startBox && endBox &&
+					(arrowType === constants.MARGIN || arrowType === constants.STRAIGHT)
+					? routeLiveBoxes(startBox.geometry, endBox.geometry, arrowType === constants.MARGIN, endIndex)
+					: null;
+				if (routed) {
+					generated = routed;
+				} else if (arrowType === constants.DIAGONAL || arrowType === constants.STRAIGHT) {
 					const startRect = this.getElementOrOffscreenRect(
 						start,
 						startEl,
@@ -363,9 +372,10 @@ export class ArrowsManager {
 				: 0;
 			const trackMap = assignMarginTracks(Array.from(marginTrackGroups.values()), availableGutter);
 
+			const branchTips = marginBranchTips(pendingMargins);
 			for (const item of pendingMargins) {
 				const resolvedTrack = trackMap.get(item.groupKey) ?? item.explicitTrack ?? 0;
-				const generated = buildMarginArrowPath(item.startPoint, item.endPoint, {
+				const generated = buildMarginArrowPath(item.startPoint, branchTips.get(item) ?? item.endPoint, {
 					minSafeX: origin.minSafeX,
 					track: resolvedTrack,
 					startOffscreen: item.startOffscreen,
@@ -395,6 +405,8 @@ export class ArrowsManager {
 			}
 		}
 
+		const syncBraces = (): void => this.renderer.syncNoteBraces?.(this.svgHost, this.getHostOrigin(), this.view, syncBraces);
+		this.renderer.syncNoteBraces?.(this.svgHost, origin, this.view, syncBraces);
 		this.renderer.syncBoxes(boxSpecs);
 		this.renderer.syncArrows(specs, {
 			minSafeX: origin.minSafeX,

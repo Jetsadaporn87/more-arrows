@@ -27,7 +27,7 @@ __export(main_exports, {
   default: () => ArrowsPlugin
 });
 module.exports = __toCommonJS(main_exports);
-var import_obsidian6 = require("obsidian");
+var import_obsidian7 = require("obsidian");
 
 // src/settings.ts
 var import_obsidian = require("obsidian");
@@ -674,6 +674,42 @@ function reconfigureArrowsConfig(arrowPluginSettings) {
 }
 
 // src/svgPathGenerator.ts
+function buildNoteBrace(x, top, bottom) {
+  if (![x, top, bottom].every(Number.isFinite) || bottom - top < 6)
+    return null;
+  const mid = (top + bottom) / 2;
+  const r = Math.min(5, (bottom - top) / 4);
+  return [
+    `M ${fmt(x)} ${fmt(top)} q ${r} 0 ${r} ${r}`,
+    `V ${fmt(mid - r)} q 0 ${r} ${r} ${r}`,
+    `q -${r} 0 -${r} ${r} V ${fmt(bottom - r)} q 0 ${r} -${r} ${r}`
+  ].join(" ");
+}
+function marginBranchTips(items) {
+  const rows = /* @__PURE__ */ new Map();
+  for (const item of items) {
+    if (item.startOffscreen || item.endOffscreen)
+      continue;
+    const key = JSON.stringify([item.groupKey, Math.round(item.startPoint.y), Math.round(item.endPoint.y)]);
+    const group = rows.get(key) ?? [];
+    group.push(item);
+    rows.set(key, group);
+  }
+  const tips = /* @__PURE__ */ new Map();
+  for (const group of rows.values()) {
+    if (group.length < 2)
+      continue;
+    const first = group[0];
+    const dy = first.endPoint.y - first.startPoint.y;
+    if (Math.abs(dy) < 12)
+      continue;
+    group.forEach((item, i) => {
+      const shift = Math.sign(dy) * (i / (group.length - 1) - 0.5) * 9;
+      tips.set(item, { x: item.endPoint.x, y: item.endPoint.y + shift });
+    });
+  }
+  return tips;
+}
 function fmt(value) {
   return Number(value.toFixed(2)).toString();
 }
@@ -821,7 +857,7 @@ function buildMarginArrowPath(start, end, options) {
   if (availableGutter >= 60) {
     desiredDepth = 18 + clampedTrack * 3.5;
   } else {
-    const minDepth = Math.min(9, availableGutter * 0.42);
+    const minDepth = Math.min(14, availableGutter * 0.55);
     desiredDepth = minDepth + clampedTrack / 30 * Math.max(0, availableGutter - minDepth);
   }
   const trunkX = Math.min(anchorX, Math.max(options.minSafeX, anchorX - desiredDepth));
@@ -943,6 +979,87 @@ function buildStraightArrowPath(startRect, endRect, startIsBox = false, endIsBox
     segmentDy: pts.end.y - pts.start.y
   };
 }
+function crossesText(a, b, rows) {
+  for (const r of rows) {
+    const l = r.left - 2, h = r.right + 2, top = r.top - 2, bottom = r.bottom + 2;
+    if (Math.max(a.x, b.x) < l || Math.min(a.x, b.x) > h || Math.max(a.y, b.y) < top || Math.min(a.y, b.y) > bottom)
+      continue;
+    if (a.x === b.x || a.y === b.y)
+      return true;
+    const x1 = (l - a.x) / (b.x - a.x), x2 = (h - a.x) / (b.x - a.x);
+    const y1 = (top - a.y) / (b.y - a.y), y2 = (bottom - a.y) / (b.y - a.y);
+    if (Math.max(0, Math.min(x1, x2), Math.min(y1, y2)) <= Math.min(1, Math.max(x1, x2), Math.max(y1, y2)))
+      return true;
+  }
+  return false;
+}
+function routeBoxPair(a, b, bounds, rows, margin, branch = 0) {
+  const ax = (a.left + a.right) / 2, bx = (b.left + b.right) / 2;
+  const ay = (a.top + a.bottom) / 2, by = (b.top + b.bottom) / 2;
+  const sameRow = Math.abs(ay - by) < Math.min(a.height, b.height) * 0.55;
+  if (margin && !sameRow)
+    return null;
+  const direct = computeTrimmedStraightEndpoints(a, b, true, true);
+  if (!margin && direct && !crossesText(direct.start, direct.end, rows))
+    return null;
+  const occupied = [a, b, ...rows];
+  const lift = 13 + Math.min(branch, 3) * 4;
+  let best = null;
+  let cost = Infinity;
+  const consider = (points) => {
+    let length = 0, longest = 0;
+    let labelPoint = points[0];
+    for (let i = 1; i < points.length; i++) {
+      const p = points[i - 1], q = points[i];
+      const distance = Math.hypot(q.x - p.x, q.y - p.y);
+      if (distance < 1 || Math.min(p.x, q.x) < bounds.minSafeX || Math.max(p.x, q.x) > bounds.maxSafeX || crossesText(p, q, occupied))
+        return;
+      length += distance;
+      if (distance > longest) {
+        longest = distance;
+        labelPoint = { x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 };
+      }
+    }
+    const score = length + points.length * 3;
+    if (score >= cost)
+      return;
+    const d = buildRoundedPolylinePath(points, 5);
+    if (d) {
+      best = { d, labelPoint };
+      cost = score;
+    }
+  };
+  if (sameRow) {
+    for (const sign of branch % 2 ? [1, -1] : [-1, 1]) {
+      const sy = sign < 0 ? a.top : a.bottom;
+      const ty = sign < 0 ? b.top : b.bottom;
+      for (const height of [lift, 10]) {
+        const rail = (sign < 0 ? Math.min(sy, ty) : Math.max(sy, ty)) + sign * height;
+        consider([{ x: ax, y: sy + sign * 3 }, { x: ax, y: rail }, { x: bx, y: rail }, { x: bx, y: ty + sign * 3 }]);
+        if (best)
+          return best;
+      }
+    }
+  }
+  for (const side of [-1, 1]) {
+    const x = side < 0 ? Math.max(bounds.minSafeX, Math.min(bounds.contentLeft, a.left, b.left) - 16) : Math.min(bounds.maxSafeX, Math.max(bounds.contentRight, a.right, b.right) + 16);
+    const ports = (r, cx, cy) => [
+      [{ x: side < 0 ? r.left - 3 : r.right + 3, y: cy }, { x, y: cy }],
+      [{ x: cx, y: r.top - 3 }, { x: cx, y: r.top - lift }, { x, y: r.top - lift }],
+      [{ x: cx, y: r.bottom + 3 }, { x: cx, y: r.bottom + lift }, { x, y: r.bottom + lift }],
+      [{ x: cx, y: r.top - 3 }, { x: cx, y: r.top - 10 }, { x, y: r.top - 10 }],
+      [{ x: cx, y: r.bottom + 3 }, { x: cx, y: r.bottom + 10 }, { x, y: r.bottom + 10 }]
+    ].filter((ps) => (x - ps[0].x) * side >= 7 && ps.every((p, i) => !i || !crossesText(ps[i - 1], p, occupied)));
+    const starts = ports(a, ax, ay), ends = ports(b, bx, by);
+    for (const s of starts)
+      for (const t of ends) {
+        if (Math.abs(s[s.length - 1].y - t[t.length - 1].y) < 8)
+          continue;
+        consider([...s, ...t.slice().reverse()]);
+      }
+  }
+  return best;
+}
 function buildDiagonalArrowPath(input) {
   if (input.style === "straight") {
     return buildStraightArrowPath(input.startRect, input.endRect, input.startIsBox, input.endIsBox);
@@ -1049,7 +1166,7 @@ function buildDiagonalArrowPath(input) {
     }
     routeX = Math.min(input.maxSafeX, baseLane + multiIndex * laneStep);
   } else {
-    const baseLane = input.contentRight + Math.min(10, rightGutter * 0.5);
+    const baseLane = input.contentRight + Math.min(7, rightGutter * 0.5);
     routeX = Math.min(input.maxSafeX, Math.max(baseLane, minRouteX));
     const clearAnchorX = Math.max(input.startRect.right + 8, input.endRect.right + 8);
     if (clearAnchorX <= input.maxSafeX) {
@@ -1096,11 +1213,11 @@ function buildDiagonalArrowPath(input) {
     if (goDown) {
       edgeY = rect.bottom + edgePad;
       const rawGap = !hasWrappedBelow && lineRect !== null ? lineRect.bottom + 4 + multiOffset : rect.bottom + 4 + multiOffset;
-      gapY = Math.max(rawGap, edgeY + 3);
+      gapY = Math.max(rawGap, edgeY + (isStart ? 3 : 7));
     } else {
       edgeY = rect.top - edgePad;
       const rawGap = !hasWrappedAbove && lineRect !== null ? lineRect.top - 4 - multiOffset : rect.top - 4 - multiOffset;
-      gapY = Math.min(rawGap, edgeY - 3);
+      gapY = Math.min(rawGap, edgeY - (isStart ? 3 : 7));
     }
     const edgePt = { x: cx, y: edgeY };
     const cornerPt = { x: cx, y: gapY };
@@ -1249,6 +1366,57 @@ function resolveBoxAnchorRect(geometry, referenceY) {
     }
   }
   return best;
+}
+
+// src/visibleBoxRouting.ts
+function visibleBoxRouter(root, origin) {
+  let measured;
+  let remaining = 32768;
+  function measure() {
+    const doc = root?.ownerDocument;
+    if (!doc?.createTreeWalker || !doc.createRange)
+      return null;
+    const range = doc.createRange();
+    if (!range.getClientRects)
+      return null;
+    const walker = doc.createTreeWalker(root, 4);
+    const rows = [];
+    let nodes = 0;
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      if (++nodes > 3e3)
+        return null;
+      if (!n.parentElement || n.parentElement.closest("svg,style,script,.more-arrows-connect-pill,.more-arrows-connect-dock"))
+        continue;
+      range.selectNodeContents(n);
+      for (const r of Array.from(range.getClientRects())) {
+        if (r.width < 0.5 || r.height < 1)
+          continue;
+        if (rows.length >= 2048)
+          return null;
+        rows.push({
+          left: r.left - origin.left,
+          right: r.right - origin.left,
+          top: r.top - origin.top,
+          bottom: r.bottom - origin.top,
+          width: r.width,
+          height: r.height
+        });
+      }
+    }
+    return rows;
+  }
+  return (start, end, margin, branch) => {
+    const a = resolveBoxAnchorRect(start, (end.boundsRect.top + end.boundsRect.bottom) / 2);
+    const b = resolveBoxAnchorRect(end, (start.boundsRect.top + start.boundsRect.bottom) / 2);
+    if (margin && Math.abs(a.top - b.top) > Math.max(a.height, b.height))
+      return null;
+    if (measured === void 0)
+      measured = measure();
+    if (!measured || (remaining -= measured.length + 1) < 0)
+      return null;
+    const top = Math.min(a.top, b.top) - 32, bottom = Math.max(a.bottom, b.bottom) + 32;
+    return routeBoxPair(a, b, origin, measured.filter((r) => r.bottom >= top && r.top <= bottom), margin, branch);
+  };
 }
 
 // src/svgOverlayRenderer.ts
@@ -1402,6 +1570,7 @@ var SvgOverlayRenderer = class {
         }
       }
     };
+    this.observedLines = /* @__PURE__ */ new Set();
     this.svg = svg;
     this.arrows = /* @__PURE__ */ new Map();
     this.boxes = /* @__PURE__ */ new Map();
@@ -1771,6 +1940,11 @@ var SvgOverlayRenderer = class {
       target.delete(key);
     });
     if (!arrows) {
+      this.lineObserver?.disconnect();
+      this.observedLines.clear();
+      this.realign = void 0;
+      this.bracePath?.remove();
+      this.bracePath = void 0;
       this.removeAllBoxes();
       this.defs.replaceChildren();
       this.markerCache.clear();
@@ -1778,6 +1952,106 @@ var SvgOverlayRenderer = class {
         this.setFocusedArrow(null);
       }
     }
+  }
+  syncNoteBraces(host, origin, view, realign) {
+    const lines = /* @__PURE__ */ new Set();
+    this.realign = realign;
+    const bounds = /* @__PURE__ */ new Map();
+    for (const el of Array.from(host.querySelectorAll("span.ma-note-brace"))) {
+      const embed = el.closest(".cm-html-embed");
+      let key = el.dataset.maNoteGroup || el;
+      if (embed && view?.contentDOM?.contains(embed)) {
+        try {
+          key = String(view.posAtDOM(embed));
+        } catch {
+        }
+      }
+      for (const rect of Array.from(el.getClientRects())) {
+        if (rect.width < 1 || rect.height < 1)
+          continue;
+        const prev = parseFloat(el.style.getPropertyValue("--ma-group-x")) || 0;
+        const box = bounds.get(key) ?? { left: rect.left - prev, right: rect.right - prev, top: rect.top, bottom: rect.bottom, parts: /* @__PURE__ */ new Set() };
+        box.parts.add(el);
+        box.left = Math.min(box.left, rect.left - prev);
+        box.right = Math.max(box.right, rect.right - prev);
+        box.top = Math.min(box.top, rect.top);
+        box.bottom = Math.max(box.bottom, rect.bottom);
+        bounds.set(key, box);
+      }
+    }
+    const paths = [];
+    const controls = /* @__PURE__ */ new Map();
+    for (const el of Array.from(host.querySelectorAll(".ma-brace-control"))) {
+      controls.set(el.dataset.maFor, el);
+    }
+    for (const [key, b] of bounds) {
+      const label = typeof key === "string" ? controls.get(key) : key.nextElementSibling;
+      const first = Array.from(b.parts)[0];
+      const line = first.closest(".cm-line, p");
+      const factor = first.classList.contains("ma-align-center") ? 0.5 : first.classList.contains("ma-align-right") ? 1 : 0;
+      const hasLabel = label?.matches(".ma-brace-label,.ma-brace-add");
+      let offset = 0;
+      if (factor && line) {
+        lines.add(line);
+        const style = line.ownerDocument.defaultView.getComputedStyle(line);
+        const edge = Math.min(origin.left + origin.maxSafeX, line.getBoundingClientRect().right - (parseFloat(style.paddingRight) || 0));
+        const space = hasLabel && label ? 20 + label.getBoundingClientRect().width : 12;
+        offset = Math.floor(Math.max(0, edge - b.right - space) * factor);
+      }
+      for (const part of b.parts) {
+        const prev = parseFloat(part.style.getPropertyValue("--ma-group-x")) || 0;
+        if (prev !== offset)
+          part.style.setProperty("--ma-group-x", offset + "px");
+      }
+      b.right += offset;
+      if (label && hasLabel) {
+        const rect = label.getBoundingClientRect();
+        const left = rect.left - Number(label.dataset.maDx || 0);
+        const top = rect.top - Number(label.dataset.maDy || 0);
+        const dx = Math.round(b.right + 20 - left);
+        const dy = Math.round((b.top + b.bottom - rect.height) / 2 - top);
+        const fits = b.right + 20 + rect.width <= origin.left + origin.maxSafeX && rect.height <= b.bottom - b.top + 12 && top < b.bottom + 12 && !label.nextSibling?.textContent?.trim();
+        const tx = fits ? dx : 0, ty = fits ? dy : 0;
+        if (label.dataset.maDx !== String(tx) || label.dataset.maDy !== String(ty)) {
+          label.dataset.maDx = String(tx);
+          label.dataset.maDy = String(ty);
+          label.style.transform = "translate(" + tx + "px," + ty + "px)";
+        }
+      }
+      const x = Math.min(b.right - origin.left + 2, origin.maxSafeX - 11);
+      if (x < b.right - origin.left)
+        continue;
+      const path = buildNoteBrace(x, b.top - origin.top, b.bottom - origin.top);
+      if (path)
+        paths.push(path);
+    }
+    if (realign && lines.size && typeof ResizeObserver !== "undefined") {
+      this.lineObserver ??= new ResizeObserver(() => this.realign?.());
+    }
+    for (const el of this.observedLines)
+      if (!lines.has(el))
+        this.lineObserver?.unobserve(el);
+    for (const el of lines)
+      if (!this.observedLines.has(el))
+        this.lineObserver?.observe(el);
+    this.observedLines = lines;
+    if (!paths.length) {
+      this.bracePath?.remove();
+      this.bracePath = void 0;
+      return;
+    }
+    if (!this.bracePath) {
+      const path = host.ownerDocument.createElementNS(SVG_NS, "path");
+      path.setAttribute("class", "ma-brace-path");
+      path.setAttribute("fill", "none");
+      path.setAttribute("stroke", "var(--interactive-accent)");
+      path.setAttribute("stroke-width", "1.8");
+      path.setAttribute("stroke-linecap", "round");
+      path.setAttribute("pointer-events", "none");
+      this.svg.appendChild(path);
+      this.bracePath = path;
+    }
+    this.bracePath.setAttribute("d", paths.join(" "));
   }
   removeAllBoxes() {
     this.boxes.forEach((entry) => {
@@ -1902,6 +2176,8 @@ var SvgOverlayRenderer = class {
     if (isVertical) {
       if (hint?.maxRight !== void 0) {
         const upperCx = hint.maxRight - visualW / 2;
+        if (hint.preferRight !== void 0)
+          cx = hint.preferRight - visualW / 2;
         cx = minCx <= upperCx ? Math.max(minCx, Math.min(cx, upperCx)) : minCx;
       }
     } else if (hint?.preferRight !== void 0) {
@@ -1963,16 +2239,16 @@ var SvgOverlayRenderer = class {
       marker.appendChild(circle);
     } else {
       marker.setAttribute("viewBox", "0 0 12 12");
-      marker.setAttribute("markerWidth", "9");
+      marker.setAttribute("markerWidth", "10");
       marker.setAttribute("markerHeight", "9");
       marker.setAttribute("refY", "6");
       const head = document.createElementNS(SVG_NS, "path");
       if (kind === "arrow-end") {
         marker.setAttribute("refX", "8.2");
-        head.setAttribute("d", "M 2 2.2 Q 2 1.4 2.8 1.8 L 10.2 5.3 Q 11.1 6 10.2 6.7 L 2.8 10.2 Q 2 10.6 2 9.8 L 3.4 6 Z");
+        head.setAttribute("d", "M 0 5 H 3 L 1.4 2.6 Q 1 1.8 2 2.2 L 10.6 5.55 Q 11.4 6 10.6 6.45 L 2 9.8 Q 1 10.2 1.4 9.4 L 3 7 H 0 Z");
       } else {
         marker.setAttribute("refX", "3.8");
-        head.setAttribute("d", "M 10 2.2 Q 10 1.4 9.2 1.8 L 1.8 5.3 Q 0.9 6 1.8 6.7 L 9.2 10.2 Q 10 10.6 10 9.8 L 8.6 6 Z");
+        head.setAttribute("d", "M 12 5 H 9 L 10.6 2.6 Q 11 1.8 10 2.2 L 1.4 5.55 Q 0.6 6 1.4 6.45 L 10 9.8 Q 11 10.2 10.6 9.4 L 9 7 H 12 Z");
       }
       head.style.fill = color;
       marker.appendChild(head);
@@ -1997,6 +2273,7 @@ var ArrowsManager = class {
   drawArrows(arrowIdentifierCollections) {
     const origin = this.getHostOrigin();
     const config = getArrowConfigFromView(this.view);
+    const routeLiveBoxes = visibleBoxRouter(this.view.contentDOM, origin);
     const specs = [];
     const boxSpecs = [];
     const seenBoxEndpoints = /* @__PURE__ */ new Set();
@@ -2065,7 +2342,10 @@ var ArrowsManager = class {
         const showEndMarker = endOffscreen === 0;
         const startRefY = this.getEndpointMidY(start, startEl, startOffscreen, startBox?.geometry ?? null, false, origin);
         const endRefY = this.getEndpointMidY(end, endEl, endOffscreen, endBox?.geometry ?? null, true, origin);
-        if (arrowType === DIAGONAL || arrowType === STRAIGHT) {
+        const routed = startBox && endBox && (arrowType === MARGIN || arrowType === STRAIGHT) ? routeLiveBoxes(startBox.geometry, endBox.geometry, arrowType === MARGIN, endIndex) : null;
+        if (routed) {
+          generated = routed;
+        } else if (arrowType === DIAGONAL || arrowType === STRAIGHT) {
           const startRect = this.getElementOrOffscreenRect(start, startEl, startOffscreen, false, origin, startBox?.geometry ?? null, endRefY);
           const endRect = this.getElementOrOffscreenRect(end, endEl, endOffscreen, true, origin, endBox?.geometry ?? null, startRefY);
           if (!startRect || !endRect)
@@ -2174,9 +2454,10 @@ var ArrowsManager = class {
     if (pendingMargins.length > 0) {
       const availableGutter = Number.isFinite(minAnchorX) ? Math.max(0, minAnchorX - origin.minSafeX) : 0;
       const trackMap = assignMarginTracks(Array.from(marginTrackGroups.values()), availableGutter);
+      const branchTips = marginBranchTips(pendingMargins);
       for (const item of pendingMargins) {
         const resolvedTrack = trackMap.get(item.groupKey) ?? item.explicitTrack ?? 0;
-        const generated = buildMarginArrowPath(item.startPoint, item.endPoint, {
+        const generated = buildMarginArrowPath(item.startPoint, branchTips.get(item) ?? item.endPoint, {
           minSafeX: origin.minSafeX,
           track: resolvedTrack,
           startOffscreen: item.startOffscreen,
@@ -2205,6 +2486,8 @@ var ArrowsManager = class {
         });
       }
     }
+    const syncBraces = () => this.renderer.syncNoteBraces?.(this.svgHost, this.getHostOrigin(), this.view, syncBraces);
+    this.renderer.syncNoteBraces?.(this.svgHost, origin, this.view, syncBraces);
     this.renderer.syncBoxes(boxSpecs);
     this.renderer.syncArrows(specs, {
       minSafeX: origin.minSafeX,
@@ -2706,7 +2989,7 @@ function maskRangePreservingNewlines(text, start, end) {
   }
   return out;
 }
-function advanceColumns(text, cursor, limit, maxCols) {
+function advanceColumns(text, cursor, limit2, maxCols) {
   let pos = cursor.pos;
   let virtualSpaces = cursor.virtualSpaces;
   let cols = 0;
@@ -2715,7 +2998,7 @@ function advanceColumns(text, cursor, limit, maxCols) {
     virtualSpaces -= take;
     cols += take;
   }
-  while (pos < limit && cols < maxCols) {
+  while (pos < limit2 && cols < maxCols) {
     const ch = text[pos];
     if (ch === " ") {
       pos += 1;
@@ -2736,10 +3019,10 @@ function advanceColumns(text, cursor, limit, maxCols) {
   }
   return { cursor: { pos, virtualSpaces }, cols };
 }
-function peekIndentColumns(text, cursor, limit) {
+function peekIndentColumns(text, cursor, limit2) {
   let pos = cursor.pos;
   let cols = cursor.virtualSpaces;
-  while (pos < limit) {
+  while (pos < limit2) {
     const ch = text[pos];
     if (ch === " ") {
       cols += 1;
@@ -2753,8 +3036,8 @@ function peekIndentColumns(text, cursor, limit) {
   }
   return { pos, cols };
 }
-function isRestBlank(text, pos, limit) {
-  for (let p = pos; p < limit; p++) {
+function isRestBlank(text, pos, limit2) {
+  for (let p = pos; p < limit2; p++) {
     const ch = text[p];
     if (!isSpaceOrTab(ch) && ch !== "\r") {
       return false;
@@ -2976,10 +3259,10 @@ function findLineStartBounded(ctx, pos) {
 function isRestBlankUntilNewlineOrEofBounded(ctx, startPos) {
   const { docText, n, budget } = ctx;
   const maxSteps = Math.max(0, Math.floor(budget.availableNormalUnits() / 2));
-  const limit = Math.min(n, startPos + maxSteps);
+  const limit2 = Math.min(n, startPos + maxSteps);
   let p = startPos;
   let steps = 0;
-  while (p < limit) {
+  while (p < limit2) {
     const ch = docText[p];
     steps += 1;
     if (ch === "\n") {
@@ -3439,11 +3722,11 @@ function parseExcludedHtmlOpenTagBounded(ctx, openPos, inParagraph, containers, 
   }
   const allowInterrupt = isType1HtmlBlockTag(tag);
   const maxSteps = Math.max(0, Math.floor(budget.availableNormalUnits() / 2));
-  const limit = Math.min(n, nameEnd + maxSteps);
+  const limit2 = Math.min(n, nameEnd + maxSteps);
   let p = nameEnd;
   let quote = null;
   let steps = 0;
-  while (p < limit) {
+  while (p < limit2) {
     const ch = docText[p];
     steps += 1;
     if (ch === "\n" && !allowInterrupt) {
@@ -3513,10 +3796,10 @@ function parseExcludedHtmlCloseTagBounded(ctx, pos, expectedTag, allowInterrupt,
     return { end: -1, aborted: false };
   }
   const maxSteps = Math.max(0, Math.floor(budget.availableNormalUnits() / 2));
-  const limit = Math.min(n, prefixEnd + maxSteps);
+  const limit2 = Math.min(n, prefixEnd + maxSteps);
   let p = prefixEnd;
   let steps = 0;
-  while (p < limit && isWhitespace(docText[p])) {
+  while (p < limit2 && isWhitespace(docText[p])) {
     steps += 1;
     if (docText[p] === "\n" && !allowInterrupt) {
       if (!budget.charge("sourceText", steps) || !budget.charge("grammarState", steps)) {
@@ -3534,7 +3817,7 @@ function parseExcludedHtmlCloseTagBounded(ctx, pos, expectedTag, allowInterrupt,
   if (steps > 0 && (!budget.charge("sourceText", steps) || !budget.charge("grammarState", steps))) {
     return { end: -1, aborted: true };
   }
-  if (p < n && isWhitespace(docText[p]) && p >= limit) {
+  if (p < n && isWhitespace(docText[p]) && p >= limit2) {
     budget.markExhausted();
     return { end: -1, aborted: true };
   }
@@ -3938,10 +4221,10 @@ function findExcludedHtmlCommentRangeEnd(ctx, openPos, inParagraph, containers) 
   }
   const isBlockComment = blockRes.isBlock;
   const maxSteps = Math.max(0, Math.floor(budget.availableNormalUnits() / 2));
-  const limit = Math.min(n, openPos + 4 + maxSteps);
+  const limit2 = Math.min(n, openPos + 4 + maxSteps);
   let k = openPos + 4;
   let steps = 4;
-  while (k < limit) {
+  while (k < limit2) {
     steps += 1;
     if (docText[k] === "-" && docText[k + 1] === "-" && docText[k + 2] === ">") {
       if (!budget.charge("sourceText", steps) || !budget.charge("grammarState", steps)) {
@@ -4006,12 +4289,12 @@ function findExcludedHtmlTagRangeEnd(ctx, openPos, inParagraph, containers) {
   }
   const allowNesting = open.tag === "code" || open.tag === "pre";
   const maxSteps = Math.max(0, Math.floor(budget.availableNormalUnits() / 2));
-  const limit = Math.min(n, open.end + maxSteps);
+  const limit2 = Math.min(n, open.end + maxSteps);
   let k = open.end;
   let depth = 1;
   let steps = 0;
   let sawAnyCloseTag = false;
-  while (k < limit) {
+  while (k < limit2) {
     const ch = docText[k];
     steps += 1;
     if (ch === "\n") {
@@ -4103,11 +4386,11 @@ function scanInlineCodeSpanBounded(ctx, startPos, inParagraph, containers) {
     return { tickEnd, closeEnd: -1, aborted: false };
   }
   const maxSteps = Math.max(0, Math.floor((budget.availableNormalUnits() - 2) / 2));
-  const limit = Math.min(n, tickEnd + maxSteps);
+  const limit2 = Math.min(n, tickEnd + maxSteps);
   let k = tickEnd;
   let closeEnd = -1;
   let steps = 0;
-  while (k < limit) {
+  while (k < limit2) {
     steps += 1;
     if (docText[k] === "\n") {
       if (!inParagraph) {
@@ -4133,11 +4416,11 @@ function scanInlineCodeSpanBounded(ctx, startPos, inParagraph, containers) {
     }
     if (docText[k] === "`") {
       let runEnd = k;
-      while (runEnd < limit && docText[runEnd] === "`") {
+      while (runEnd < limit2 && docText[runEnd] === "`") {
         runEnd++;
       }
       steps += Math.max(0, runEnd - k - 1);
-      if (runEnd >= limit && runEnd < n && docText[runEnd] === "`") {
+      if (runEnd >= limit2 && runEnd < n && docText[runEnd] === "`") {
         budget.charge("sourceText", steps);
         budget.charge("grammarState", 1);
         budget.markExhausted();
@@ -4152,7 +4435,7 @@ function scanInlineCodeSpanBounded(ctx, startPos, inParagraph, containers) {
     }
     k++;
   }
-  if (closeEnd === -1 && k >= limit && k < n) {
+  if (closeEnd === -1 && k >= limit2 && k < n) {
     budget.charge("sourceText", steps);
     budget.charge("grammarState", 1);
     return { tickEnd, closeEnd: -1, aborted: true };
@@ -4310,11 +4593,11 @@ function resolveInlineMathBounded(ctx, openPos, inParagraph, containers, allowCu
   }
   const currencyOpener = allowCurrencyLookahead && isCurrencyDollarOpener(docText, openPos);
   const maxSteps = Math.max(0, Math.floor((budget.availableNormalUnits() - 4) / 2));
-  const limit = Math.min(n, openPos + 1 + maxSteps);
+  const limit2 = Math.min(n, openPos + 1 + maxSteps);
   let k = openPos + 1;
   let steps = 0;
   let sawAnyDollarOnLine = false;
-  while (k < limit && docText[k] !== "\n" && docText[k] !== "\r") {
+  while (k < limit2 && docText[k] !== "\n" && docText[k] !== "\r") {
     if (docText[k] === "\\") {
       if (k + 1 < n) {
         steps += 2;
@@ -4447,7 +4730,7 @@ function resolveInlineMathBounded(ctx, openPos, inParagraph, containers, allowCu
     }
     k += 1;
   }
-  if (k >= limit && k < n && docText[k] !== "\n" && docText[k] !== "\r") {
+  if (k >= limit2 && k < n && docText[k] !== "\n" && docText[k] !== "\r") {
     budget.charge("sourceText", steps);
     budget.charge("grammarState", 1);
     return { kind: "aborted" };
@@ -4614,7 +4897,7 @@ function resolveDisplayMathBounded(ctx, openPos, inParagraph, containers, arbitr
     return { valid: true, aborted: false };
   };
   const maxSteps = Math.max(0, Math.floor((budget.availableNormalUnits() - 4) / 2));
-  const limit = Math.min(n, openPos + 2 + maxSteps);
+  const limit2 = Math.min(n, openPos + 2 + maxSteps);
   let k = openPos + 2;
   let currentLineStart = curLineStart;
   let sawBlankLine = false;
@@ -4622,7 +4905,7 @@ function resolveDisplayMathBounded(ctx, openPos, inParagraph, containers, arbitr
   let abortedByContainer = false;
   let abortedAtBlank = false;
   let steps = 0;
-  while (k < limit) {
+  while (k < limit2) {
     if (docText[k] === "\\") {
       if (k + 1 < n) {
         steps += 2;
@@ -4798,7 +5081,7 @@ function resolveDisplayMathBounded(ctx, openPos, inParagraph, containers, arbitr
     }
     k += 1;
   }
-  if (k >= limit && k < n) {
+  if (k >= limit2 && k < n) {
     budget.charge("sourceText", steps);
     budget.charge("grammarState", 1);
     return { kind: "aborted" };
@@ -4822,23 +5105,23 @@ function resolveDisplayMathBounded(ctx, openPos, inParagraph, containers, arbitr
   }
   return { kind: "none" };
 }
-function findLineEndBounded(text, start, limit, budget, category) {
+function findLineEndBounded(text, start, limit2, budget, category) {
   const avail = budget.availableNormalUnits();
   if (avail <= 0) {
     budget.charge(category, 1);
     return { lineEnd: -1, aborted: true };
   }
-  if (limit === text.length && avail >= limit - start) {
+  if (limit2 === text.length && avail >= limit2 - start) {
     let nl = text.indexOf("\n", start);
-    if (nl === -1 || nl > limit)
-      nl = limit;
+    if (nl === -1 || nl > limit2)
+      nl = limit2;
     const cost = nl - start + 1;
     if (!budget.charge(category, cost)) {
       return { lineEnd: -1, aborted: true };
     }
     return { lineEnd: nl, aborted: false };
   }
-  const end = Math.min(limit, start + avail);
+  const end = Math.min(limit2, start + avail);
   let p = start;
   let steps = 0;
   while (p < end) {
@@ -4852,11 +5135,11 @@ function findLineEndBounded(text, start, limit, budget, category) {
     p += 1;
   }
   budget.charge(category, steps);
-  if (p < limit) {
+  if (p < limit2) {
     budget.charge(category, 1);
     return { lineEnd: -1, aborted: true };
   }
-  return { lineEnd: limit, aborted: false };
+  return { lineEnd: limit2, aborted: false };
 }
 function insertSortedRange(list, item, budget) {
   if (!budget.charge("rangesTokens", 2))
@@ -4980,31 +5263,31 @@ function scanDisjointUnsafeIds(rawDocText, merged, budget, uncertainArrowIds) {
 function extractSafePlainTokensFromMasked(masked, rawDocText, excludedRanges, suppressionRanges, ambiguousRanges, incompleteFrom, budget) {
   const tokens = [];
   const mLen = masked.length;
-  const limit = incompleteFrom !== null ? Math.min(mLen, incompleteFrom) : mLen;
+  const limit2 = incompleteFrom !== null ? Math.min(mLen, incompleteFrom) : mLen;
   let pos = 0;
   let exclIdx = 0;
   let supIdx = 0;
   let ambIdx = 0;
-  while (pos < limit) {
+  while (pos < limit2) {
     const avail = budget.availableNormalUnits();
     if (avail <= 0) {
       budget.charge("rangesTokens", 1);
       budget.markExhausted();
       return { tokens, ok: false };
     }
-    const open = limit === mLen && avail >= mLen - pos ? masked.indexOf("{", pos) : (() => {
-      const scanLimit = Math.min(limit, pos + avail);
+    const open = limit2 === mLen && avail >= mLen - pos ? masked.indexOf("{", pos) : (() => {
+      const scanLimit = Math.min(limit2, pos + avail);
       for (let q = pos; q < scanLimit; q++) {
         if (masked.charCodeAt(q) === 123)
           return q;
       }
       return -1;
     })();
-    if (open === -1 || open >= limit) {
-      if (!budget.charge("rangesTokens", Math.min(avail, limit - pos))) {
+    if (open === -1 || open >= limit2) {
+      if (!budget.charge("rangesTokens", Math.min(avail, limit2 - pos))) {
         return { tokens, ok: false };
       }
-      if (avail < limit - pos) {
+      if (avail < limit2 - pos) {
         budget.charge("rangesTokens", 1);
         budget.markExhausted();
         return { tokens, ok: false };
@@ -5025,7 +5308,7 @@ function extractSafePlainTokensFromMasked(masked, rawDocText, excludedRanges, su
       return { tokens, ok: false };
     }
     const maxSteps = Math.max(0, Math.floor((innerAvail - 8) / 10));
-    const innerCap = Math.min(limit, p + maxSteps);
+    const innerCap = Math.min(limit2, p + maxSteps);
     while (p < innerCap) {
       steps += 1;
       const code = masked.charCodeAt(p);
@@ -5093,11 +5376,11 @@ function extractSafePlainTokensFromMasked(masked, rawDocText, excludedRanges, su
     }
     if (!done) {
       budget.charge("rangesTokens", steps);
-      if (p < limit) {
+      if (p < limit2) {
         budget.charge("rangesTokens", 1);
         return { tokens, ok: false };
       }
-      pos = limit;
+      pos = limit2;
     }
   }
   return { tokens, ok: true };
@@ -6172,9 +6455,9 @@ function isSpanWhitespaceOnlyBounded(text, from, to, budget) {
       budget.markExhausted();
       return { empty: false, aborted: true };
     }
-    const limit = Math.min(to, p + avail);
+    const limit2 = Math.min(to, p + avail);
     let steps = 0;
-    while (p < limit) {
+    while (p < limit2) {
       steps += 1;
       if (!isWhitespace(text[p])) {
         if (!budget.charge("sourceText", steps)) {
@@ -6522,12 +6805,12 @@ function buildEditArrowChanges(docText, oldId, updatedStart, newId, defaultOrien
       });
     }
   }
-  for (const closing of boxClosings) {
+  for (const closing2 of boxClosings) {
     const insert = newIsBox ? closeTag : "";
-    if (insert !== closing.raw) {
+    if (insert !== closing2.raw) {
       changes.push({
-        from: closing.from,
-        to: closing.to,
+        from: closing2.from,
+        to: closing2.to,
         insert
       });
     }
@@ -7207,20 +7490,20 @@ function buildBoundedDiagnosticsReport(tokens, docText, info, budget, precompute
       message: `Line ${line}: Box opening "${open.raw}" is missing "{/${id}}" in this block.`
     });
   }
-  for (const closing of pairing.strayClosings) {
-    const id = closing.data.identifier;
+  for (const closing2 of pairing.strayClosings) {
+    const id = closing2.data.identifier;
     idsWithBoxError.add(id);
-    const line = getTokenLine(closing);
-    pushDiagForToken(closing, {
-      id: `stray-box-closing:${id}:${closing.from}`,
+    const line = getTokenLine(closing2);
+    pushDiagForToken(closing2, {
+      id: `stray-box-closing:${id}:${closing2.from}`,
       code: "stray-box-closing",
       arrowId: id,
       severity: "error",
       line,
-      from: closing.from,
-      to: closing.to,
-      tokens: [toTokenAnchorSnapshot(closing)],
-      message: `Line ${line}: Unmatched closing tag "${closing.raw}".`
+      from: closing2.from,
+      to: closing2.to,
+      tokens: [toTokenAnchorSnapshot(closing2)],
+      message: `Line ${line}: Unmatched closing tag "${closing2.raw}".`
     });
   }
   for (const pair of pairing.emptyBoxPairs) {
@@ -8421,6 +8704,145 @@ function buildGuidedRepairChanges(docText, action, precomputedSnapshot) {
 }
 
 // src/arrowsViewPlugin.ts
+var import_obsidian3 = require("obsidian");
+
+// src/standaloneAnnotations.ts
+var opening = { box: '<span class="ma-note-box">', brace: '<span class="ma-note-brace">' };
+var closing = "</span>";
+var limit = 4096;
+var labelOpen = '<span class="ma-brace-label">';
+var braceTags = {
+  left: opening.brace,
+  center: '<span class="ma-note-brace ma-align-center">',
+  right: '<span class="ma-note-brace ma-align-right">'
+};
+function plain(text, kind) {
+  if (!text.trim() || text.length > limit || /[<>{}\r]/.test(text))
+    return false;
+  if (!text.includes("\n"))
+    return true;
+  return kind === "brace" && text.split("\n").every((line) => line.trim() && !/^(?:\t| {4}|\s*(?:#|[-+*]\s|\d+[.)]\s|\||={2,}|-{2,}))/.test(line));
+}
+function readAnnotations(doc, snapshot = analyzeDocumentSnapshot(doc)) {
+  const result = [];
+  if (snapshot.analysisIncomplete || doc.length !== snapshot.docLength)
+    return result;
+  let pos = 0;
+  while ((pos = doc.indexOf("<span ", pos)) !== -1) {
+    const from = pos;
+    pos += 6;
+    const align = doc.startsWith(braceTags.center, from) ? "center" : doc.startsWith(braceTags.right, from) ? "right" : "left";
+    const kind = doc.startsWith(opening.box, from) ? "box" : doc.startsWith(braceTags[align], from) ? "brace" : null;
+    if (!kind)
+      continue;
+    const start = from + (kind === "brace" ? braceTags[align] : opening.box).length;
+    let end = start;
+    while (end < doc.length && end - start <= limit && doc[end] !== "<")
+      end++;
+    if (!doc.startsWith(closing, end) || !plain(doc.slice(start, end), kind))
+      continue;
+    const to = end + closing.length;
+    pos = to;
+    if (isRangeInUnsafeMarkdown(doc, from, to, snapshot))
+      continue;
+    const item = { kind, from, to, start, end, align };
+    if (kind === "brace" && doc.startsWith(labelOpen, to)) {
+      const at = to + labelOpen.length;
+      const raw = doc.slice(at, at + 1024);
+      const len = raw.indexOf(closing);
+      const value = raw.slice(0, len).replace(/&#10;/g, "\n");
+      const finish = at + len + closing.length;
+      if (len < 1 || !validLabel(value) || isRangeInUnsafeMarkdown(doc, to, finish, snapshot))
+        continue;
+      item.label = { kind: "text", value, to: finish };
+      pos = finish;
+    }
+    result.push(item);
+  }
+  return result;
+}
+function planAnnotation(doc, from, to, kind) {
+  if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || to > doc.length || from >= to || to - from > limit + 64)
+    return null;
+  const snapshot = analyzeDocumentSnapshot(doc);
+  if (snapshot.analysisIncomplete || isRangeInUnsafeMarkdown(doc, from, to, snapshot))
+    return null;
+  let text = doc.slice(from, to);
+  let remove = false;
+  for (const item of readAnnotations(doc, snapshot)) {
+    if ((item.label?.to ?? item.to) <= from || item.from >= to)
+      continue;
+    if (item.label)
+      return null;
+    if ((from !== item.start || to !== item.end) && (from !== item.from || to !== item.to))
+      return null;
+    text = doc.slice(item.start, item.end);
+    from = item.from;
+    to = item.to;
+    remove = item.kind === kind;
+    break;
+  }
+  if (!plain(text, kind))
+    return null;
+  if (!remove && /[\[\]|\x60]/.test(text))
+    return null;
+  const lineStart = doc.lastIndexOf("\n", from - 1) + 1;
+  const lineEnd = doc.indexOf("\n", to);
+  const left = doc.slice(lineStart, from);
+  const right = doc.slice(to, lineEnd < 0 ? doc.length : lineEnd);
+  if (left.lastIndexOf("<") > left.lastIndexOf(">") || /\]\([^)]*$/.test(left) || /[\\\ud800-\udbff]$/.test(left) || /^[\udc00-\udfff]/.test(right))
+    return null;
+  if (!remove && (left.lastIndexOf("[") > left.lastIndexOf("]") || !left && /^(?:#{1,6} |[-+*] |\d+[.)] |---$)/.test(text)))
+    return null;
+  const insert = remove ? text : opening[kind] + text + closing;
+  return { from, to, insert };
+}
+function validLabel(s) {
+  return s.length <= 160 && !!s.trim() && !/[<>{}\[\]\x60*$~\\|\r]|&(?:#|\w+;)/.test(s) && s.split("\n").every((line) => !!line.trim());
+}
+function ownBraceLine(doc, item) {
+  const end = item.label?.to ?? item.to;
+  return (!item.from || doc[item.from - 1] === "\n") && (end === doc.length || doc[end] === "\n");
+}
+function planBraceLabel(doc, at, input, align) {
+  const snapshot = analyzeDocumentSnapshot(doc);
+  const items = readAnnotations(doc, snapshot);
+  const item = items.find((a) => a.kind === "brace" && a.from === at);
+  if (!item)
+    return null;
+  const changes = [];
+  if (align && align !== item.align) {
+    if (!ownBraceLine(doc, item) || !["left", "center", "right"].includes(align))
+      return null;
+    changes.push({ from: item.from, to: item.start, insert: braceTags[align] });
+  }
+  if (input === null)
+    return changes;
+  let value;
+  if (typeof input === "string")
+    value = input.trim();
+  else {
+    const { from, to } = input;
+    if (item.label || !Number.isInteger(from) || !Number.isInteger(to) || from < 0 || to > doc.length || from >= to || to - from > 160 || isRangeInUnsafeMarkdown(doc, from, to, snapshot) || items.some((a) => from < (a.label?.to ?? a.to) && to > a.from))
+      return null;
+    const end = doc.indexOf("\n", to);
+    const line = doc.slice(doc.lastIndexOf("\n", from - 1) + 1, end < 0 ? doc.length : end);
+    if (/[<>{}\[\]\x60*$~\\|_#]|^\s*(?:[-+] |\d+[.)] )/m.test(line) || /[\ud800-\udbff]/.test(doc.charAt(from - 1)) || /[\udc00-\udfff]/.test(doc.charAt(to)))
+      return null;
+    value = doc.slice(from, to);
+    if (!value.trim())
+      return null;
+    changes.push({ from, to, insert: "" });
+  }
+  if (value && !validLabel(value))
+    return null;
+  const insert = value ? labelOpen + value.replace(/\n/g, "&#10;") + closing : "";
+  changes.push({ from: item.to, to: item.label?.to ?? item.to, insert });
+  return changes.sort((a, b) => a.from - b.from);
+}
+
+// src/arrowsViewPlugin.ts
+var noteAnnotations = /* @__PURE__ */ new WeakMap();
 var refreshAllArrows = import_state2.StateEffect.define();
 var GLOBAL_SCAN_CACHE_KEY = "__maLivePreviewScanCache";
 var livePreviewScanCache = globalThis[GLOBAL_SCAN_CACHE_KEY] ?? (globalThis[GLOBAL_SCAN_CACHE_KEY] = /* @__PURE__ */ new WeakMap());
@@ -8670,6 +9092,28 @@ var ArrowsViewPlugin = class {
     const decos = [];
     const docText = view.state.doc.toString();
     const cachedScan = getCachedLivePreviewScan(view.state);
+    if (cachedScan && view.state.field?.(import_obsidian3.editorLivePreviewField, false)) {
+      let spans = noteAnnotations.get(view.state.doc);
+      if (!spans) {
+        spans = readAnnotations(docText, cachedScan.snapshot);
+        noteAnnotations.set(view.state.doc, spans);
+      }
+      for (const item of spans) {
+        const sel = view.state.selection.main;
+        const editingTag = sel.from > item.from && sel.from < item.start || sel.to > item.end && sel.to < item.to;
+        if (editingTag || item.label && sel.to >= item.to && sel.to < item.label.to)
+          continue;
+        decos.push(import_view2.Decoration.replace({ inclusive: false }).range(item.from, item.start));
+        decos.push(import_view2.Decoration.mark({ class: "ma-note-" + item.kind + (item.align === "left" ? "" : " ma-align-" + item.align), attributes: { "data-ma-note-group": String(item.from) } }).range(item.start, item.end));
+        const widget = item.kind === "brace" ? new BraceControl(item.from, item.label?.value ?? "", view.state.doc) : void 0;
+        decos.push(import_view2.Decoration.replace({ inclusive: false }).range(item.end, item.to));
+        if (widget) {
+          if (item.label)
+            decos.push(import_view2.Decoration.replace({ inclusive: false }).range(item.to, item.label.to));
+          decos.push(import_view2.Decoration.widget({ widget, side: 1 }).range(item.label?.to ?? item.to));
+        }
+      }
+    }
     const blockInfo = cachedScan?.blockInfo;
     let snapshotGroupById = null;
     if (cachedScan?.snapshot?.diagnosticsReport) {
@@ -8878,6 +9322,43 @@ var arrowsViewPlugin = import_view2.ViewPlugin.fromClass(ArrowsViewPlugin, {
     }
   }
 });
+var BraceControl = class extends import_view2.WidgetType {
+  constructor(at, label, doc) {
+    super();
+    this.at = at;
+    this.label = label;
+    this.doc = doc;
+  }
+  eq(other) {
+    return this.at === other.at && this.label === other.label && this.doc === other.doc;
+  }
+  toDOM(view) {
+    const el = view.dom.ownerDocument.createElement("span");
+    el.className = "ma-brace-control" + (this.label ? " ma-brace-label" : " ma-brace-add");
+    el.dataset.maFor = String(this.at);
+    el.setAttribute("role", "button");
+    el.setAttribute("aria-label", this.label ? "Edit label " + this.label : "Add brace label");
+    el.tabIndex = 0;
+    el.textContent = this.label || "\u2295";
+    const open = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (view.state.doc !== this.doc || !el.isConnected)
+        return;
+      view.dom.dispatchEvent(new CustomEvent("ma-brace-edit", {
+        bubbles: true,
+        detail: { view, at: this.at }
+      }));
+    };
+    el.onmousedown = (e) => e.preventDefault();
+    el.onclick = open;
+    el.onkeydown = (e) => {
+      if (e.key === "Enter" || e.key === " ")
+        open(e);
+    };
+    return el;
+  }
+};
 var PrettifiedCircle = class extends import_view2.WidgetType {
   constructor(color, arrowIdentifierData, pos, role = "end", branchAttr = "0") {
     super();
@@ -8952,7 +9433,7 @@ var InvisibleCircle = class extends import_view2.WidgetType {
 };
 
 // src/readingViewArrows.ts
-var import_obsidian3 = require("obsidian");
+var import_obsidian4 = require("obsidian");
 var SVG_NS2 = "http://www.w3.org/2000/svg";
 var EXCLUDED_ANCESTOR_SELECTOR = [
   "code",
@@ -8967,7 +9448,7 @@ var EXCLUDED_ANCESTOR_SELECTOR = [
   `.${RV_TOKEN_CLASS}`,
   `.${RV_BOX_CLASS}`
 ].join(", ");
-var ArrowPreviewRenderChild = class extends import_obsidian3.MarkdownRenderChild {
+var ArrowPreviewRenderChild = class extends import_obsidian4.MarkdownRenderChild {
   constructor(containerEl, onMount) {
     super(containerEl);
     this.onMount = onMount;
@@ -9106,6 +9587,9 @@ var ReadingViewInstance = class {
         this.clearCache();
         this.scheduleRender();
       }, 60);
+    };
+    this.syncBraceLayout = () => {
+      this.renderer.syncNoteBraces?.(this.svgHost, this.getHostOrigin(), void 0, this.syncBraceLayout);
     };
     this.previewView = previewView;
     this.getSettings = getSettings;
@@ -9350,6 +9834,9 @@ var ReadingViewInstance = class {
       if (this.docState.awaitingFreshDom || this.docState.docMetaResolved && this.docState.docArrowMeta.size === 0) {
         this.docState.anchorCache.clear();
         this.renderer.removeAllArrows();
+        if (!this.docState.awaitingFreshDom && this.svgHost.querySelector("span.ma-note-brace")) {
+          this.syncBraceLayout();
+        }
         this.lastSpecsCount = 0;
         this.lastDomAnchorCount = 0;
         return;
@@ -9360,6 +9847,7 @@ var ReadingViewInstance = class {
       const visibleTop = previewRect.top - origin.top;
       const visibleBottom = previewRect.bottom - origin.top;
       const hostHeight = this.svgHost.scrollHeight;
+      const routeLiveBoxes = visibleBoxRouter(this.svgHost, origin);
       const specs = [];
       const boxSpecs = [];
       const pendingMargins = [];
@@ -9546,8 +10034,8 @@ var ReadingViewInstance = class {
               };
             }
           });
-          for (const closing of domCol.closings) {
-            closing.el.style.display = "none";
+          for (const closing2 of domCol.closings) {
+            closing2.el.style.display = "none";
           }
           const opacityStr = effectiveStartData.opacity.toString();
           if (domCol.start?.isBoxElement && liveStartBoxGeom) {
@@ -9686,7 +10174,10 @@ var ReadingViewInstance = class {
           const { startMarker, endMarker } = getStartEndMarkers(effectiveStartData.arrowArrowhead, endArrowData.arrowArrowhead);
           let generated = null;
           let labelHint;
-          if (arrowType === STRAIGHT) {
+          const routed = startIsLive && endIsLive && liveStartBoxGeom && liveEnd?.boxGeom && (arrowType === MARGIN || arrowType === STRAIGHT) ? routeLiveBoxes(liveStartBoxGeom, liveEnd.boxGeom, arrowType === MARGIN, endIndex) : null;
+          if (routed) {
+            generated = routed;
+          } else if (arrowType === STRAIGHT) {
             const startRefY = edgeEndRect ? (edgeEndRect.top + edgeEndRect.bottom) / 2 : null;
             const endRefY = edgeStartRect ? (edgeStartRect.top + edgeStartRect.bottom) / 2 : null;
             const resolvedStartRect = startIsLive && liveStartBoxGeom ? resolveBoxAnchorRect(liveStartBoxGeom, startRefY) : edgeStartRect;
@@ -9806,9 +10297,10 @@ var ReadingViewInstance = class {
       if (pendingMargins.length > 0) {
         const availableGutter = Number.isFinite(minAnchorX) ? Math.max(0, minAnchorX - origin.minSafeX) : 0;
         const trackMap = assignMarginTracks(Array.from(marginTrackGroups.values()), availableGutter);
+        const branchTips = marginBranchTips(pendingMargins);
         for (const item of pendingMargins) {
           const resolvedTrack = trackMap.get(item.groupKey) ?? item.explicitTrack ?? 0;
-          const generated = buildMarginArrowPath(item.startPoint, item.endPoint, {
+          const generated = buildMarginArrowPath(item.startPoint, branchTips.get(item) ?? item.endPoint, {
             minSafeX: origin.minSafeX,
             track: resolvedTrack,
             startOffscreen: item.startOffscreen,
@@ -9836,6 +10328,7 @@ var ReadingViewInstance = class {
           });
         }
       }
+      this.renderer.syncNoteBraces?.(this.svgHost, origin, void 0, this.syncBraceLayout);
       this.renderer.syncBoxes(boxSpecs);
       this.renderer.syncArrows(specs, {
         minSafeX: origin.minSafeX,
@@ -10145,7 +10638,7 @@ var ReadingViewArrowsManager = class {
   handleFileOpen() {
     this.pruneDisconnected();
     this.workspace.iterateAllLeaves((leaf) => {
-      if (!(leaf.view instanceof import_obsidian3.MarkdownView))
+      if (!(leaf.view instanceof import_obsidian4.MarkdownView))
         return;
       const view = leaf.view;
       const previewView = view.containerEl.querySelector(".markdown-preview-view");
@@ -10222,7 +10715,7 @@ var ReadingViewArrowsManager = class {
   refreshAll(allowCachedDomRelease = false) {
     this.pruneDisconnected();
     this.workspace.iterateAllLeaves((leaf) => {
-      if (!(leaf.view instanceof import_obsidian3.MarkdownView))
+      if (!(leaf.view instanceof import_obsidian4.MarkdownView))
         return;
       const view = leaf.view;
       const previewView = view.containerEl.querySelector(".markdown-preview-view");
@@ -10404,7 +10897,7 @@ var ReadingViewArrowsManager = class {
 };
 
 // src/quickInsertModal.ts
-var import_obsidian4 = require("obsidian");
+var import_obsidian5 = require("obsidian");
 var import_state3 = require("@codemirror/state");
 var import_commands = require("@codemirror/commands");
 var import_view3 = require("@codemirror/view");
@@ -10565,7 +11058,7 @@ function insertMatchingArrowEnd(editor, plugin, capturedRevision) {
   const rev = capturedRevision ?? captureAuthoritativeEditorRevision(editor);
   const currentCheck = isCapturedRevisionCurrent(editor, rev, true);
   if (!currentCheck.ok) {
-    new import_obsidian4.Notice(currentCheck.reason === "ime-composing" ? "Finish IME composition before inserting arrow end." : "Note changed before inserting matching arrow end; cancelled cleanly.");
+    new import_obsidian5.Notice(currentCheck.reason === "ime-composing" ? "Finish IME composition before inserting arrow end." : "Note changed before inserting matching arrow end; cancelled cleanly.");
     return false;
   }
   const cm = rev.cm;
@@ -10578,7 +11071,7 @@ function insertMatchingArrowEnd(editor, plugin, capturedRevision) {
     precomputedSnapshot: preSnapshot
   });
   if (!built.ok) {
-    new import_obsidian4.Notice(built.message);
+    new import_obsidian5.Notice(built.message);
     return false;
   }
   const outcome = applyAtomicTextChangesWithOutcome(editor, built.changes, {
@@ -10591,15 +11084,15 @@ function insertMatchingArrowEnd(editor, plugin, capturedRevision) {
     selectionAfterDispatch: built.selectionAfterDispatch
   });
   if (outcome.status === "INDETERMINATE") {
-    new import_obsidian4.Notice(`Insert matching end outcome for "${built.arrowId}" could not be verified; please review the note without retrying.`);
+    new import_obsidian5.Notice(`Insert matching end outcome for "${built.arrowId}" could not be verified; please review the note without retrying.`);
     return false;
   }
   if (outcome.status !== "COMMITTED") {
-    new import_obsidian4.Notice(outcome.reason === "stale-revision" || outcome.reason === "authoritative-identity-changed" ? "Note changed before inserting matching arrow end; cancelled cleanly." : `Cannot insert matching arrow end "${built.arrowId}": atomic editor transaction unavailable.`);
+    new import_obsidian5.Notice(outcome.reason === "stale-revision" || outcome.reason === "authoritative-identity-changed" ? "Note changed before inserting matching arrow end; cancelled cleanly." : `Cannot insert matching arrow end "${built.arrowId}": atomic editor transaction unavailable.`);
     return false;
   }
   plugin.lastInsertedArrow = { id: built.arrowId, isBox: built.isBox };
-  new import_obsidian4.Notice(`Inserted arrow end: ${built.arrowId}`);
+  new import_obsidian5.Notice(`Inserted arrow end: ${built.arrowId}`);
   return true;
 }
 function applyAtomicTextChangesWithOutcome(editor, changes, identityCheck) {
@@ -10978,12 +11471,12 @@ function executeDeleteArrow(editor, targetId, capturedRevision, precomputedSnaps
   const rev = capturedRevision ?? captureAuthoritativeEditorRevision(editor);
   const currentCheck = isCapturedRevisionCurrent(editor, rev, false);
   if (!currentCheck.ok) {
-    new import_obsidian4.Notice(currentCheck.reason === "ime-composing" ? "Finish IME composition before deleting arrow." : `Note changed before deleting arrow "${targetId}"; cancelled without changes.`);
+    new import_obsidian5.Notice(currentCheck.reason === "ime-composing" ? "Finish IME composition before deleting arrow." : `Note changed before deleting arrow "${targetId}"; cancelled without changes.`);
     return false;
   }
   const changes = buildDeleteArrowChanges(rev.docText, targetId, precomputedSnapshot ? { precomputedSnapshot } : void 0);
   if (changes.length === 0) {
-    new import_obsidian4.Notice(`Cannot delete arrow "${targetId}" safely (no eligible tags or unverified region).`);
+    new import_obsidian5.Notice(`Cannot delete arrow "${targetId}" safely (no eligible tags or unverified region).`);
     return false;
   }
   const outcome = applyAtomicTextChangesWithOutcome(editor, changes, {
@@ -10995,17 +11488,17 @@ function executeDeleteArrow(editor, targetId, capturedRevision, precomputedSnaps
     requireNotComposing: true
   });
   if (outcome.status === "INDETERMINATE") {
-    new import_obsidian4.Notice(`Delete outcome for arrow "${targetId}" could not be verified; please review the note without retrying.`);
+    new import_obsidian5.Notice(`Delete outcome for arrow "${targetId}" could not be verified; please review the note without retrying.`);
     return false;
   }
   if (outcome.status !== "COMMITTED") {
-    new import_obsidian4.Notice(outcome.reason === "stale-revision" || outcome.reason === "authoritative-identity-changed" ? `Note changed before deleting arrow "${targetId}"; cancelled without changes.` : `Cannot delete arrow "${targetId}": atomic editor transaction unavailable.`);
+    new import_obsidian5.Notice(outcome.reason === "stale-revision" || outcome.reason === "authoritative-identity-changed" ? `Note changed before deleting arrow "${targetId}"; cancelled without changes.` : `Cannot delete arrow "${targetId}": atomic editor transaction unavailable.`);
     return false;
   }
-  new import_obsidian4.Notice(`Deleted arrow: ${targetId}`);
+  new import_obsidian5.Notice(`Deleted arrow: ${targetId}`);
   return true;
 }
-var QuickInsertArrowModal = class extends import_obsidian4.Modal {
+var QuickInsertArrowModal = class extends import_obsidian5.Modal {
   constructor(app, editor, plugin, presetMode = "auto", editTargetId, capturedRevision) {
     super(app);
     this.editTargetId = null;
@@ -11081,7 +11574,7 @@ var QuickInsertArrowModal = class extends import_obsidian4.Modal {
   }
   onOpen() {
     if (this.isEditMode && this.editNotFound) {
-      new import_obsidian4.Notice(`Arrow start tag not found for "${this.editTargetId ?? ""}".`);
+      new import_obsidian5.Notice(`Arrow start tag not found for "${this.editTargetId ?? ""}".`);
       this.close();
       return;
     }
@@ -11129,7 +11622,7 @@ var QuickInsertArrowModal = class extends import_obsidian4.Modal {
       }
     }
     if (!this.isEditMode) {
-      new import_obsidian4.Setting(contentEl).setName("Role").setDesc("Insert an arrow start tag or a matching end tag.").addDropdown((dd) => dd.addOption("start", "Start (\u0E15\u0E49\u0E19\u0E17\u0E32\u0E07)").addOption("end", "End (\u0E1B\u0E25\u0E32\u0E22\u0E17\u0E32\u0E07)").setValue(this.role).onChange((val) => {
+      new import_obsidian5.Setting(contentEl).setName("Role").setDesc("Insert an arrow start tag or a matching end tag.").addDropdown((dd) => dd.addOption("start", "Start (\u0E15\u0E49\u0E19\u0E17\u0E32\u0E07)").addOption("end", "End (\u0E1B\u0E25\u0E32\u0E22\u0E17\u0E32\u0E07)").setValue(this.role).onChange((val) => {
         this.role = val === "end" ? "end" : "start";
         if (this.role === "end") {
           const preferred = this.scanned.pendingStartIds[this.scanned.pendingStartIds.length - 1] || this.plugin.lastInsertedArrow?.id || this.scanned.allStartIds[this.scanned.allStartIds.length - 1];
@@ -11143,7 +11636,7 @@ var QuickInsertArrowModal = class extends import_obsidian4.Modal {
         this.renderForm();
       }));
       if (this.role === "end" && this.scanned.allStartIds.length > 0) {
-        new import_obsidian4.Setting(contentEl).setName("Existing Arrow ID").setDesc("Quickly pick a start ID already in this note.").addDropdown((dd) => {
+        new import_obsidian5.Setting(contentEl).setName("Existing Arrow ID").setDesc("Quickly pick a start ID already in this note.").addDropdown((dd) => {
           for (const id of this.scanned.allStartIds) {
             const isPending = this.scanned.pendingStartIds.includes(id);
             const isBox = this.scanned.starts.get(id)?.isBox;
@@ -11161,11 +11654,11 @@ var QuickInsertArrowModal = class extends import_obsidian4.Modal {
         });
       }
     }
-    new import_obsidian4.Setting(contentEl).setName("Arrow ID").setDesc(this.isEditMode ? `Rename ID to update start and ${this.editEndCount} matching end(s).` : "Unique name linking start and end (e.g. a1, flow1).").addText((text) => text.setPlaceholder("a1").setValue(this.arrowId).onChange((val) => {
+    new import_obsidian5.Setting(contentEl).setName("Arrow ID").setDesc(this.isEditMode ? `Rename ID to update start and ${this.editEndCount} matching end(s).` : "Unique name linking start and end (e.g. a1, flow1).").addText((text) => text.setPlaceholder("a1").setValue(this.arrowId).onChange((val) => {
       this.arrowId = val.replace(/[{}|]/g, "").trim();
     }));
     if (showStartFields) {
-      new import_obsidian4.Setting(contentEl).setName("Arrow Type").addDropdown((dd) => dd.addOption("margin", "margin (\u0E02\u0E2D\u0E1A\u0E0B\u0E49\u0E32\u0E22)").addOption("diagonal", "diagonal (\u0E40\u0E2A\u0E49\u0E19\u0E42\u0E04\u0E49\u0E07\u0E17\u0E41\u0E22\u0E07)").addOption("straight", "straight (\u0E40\u0E2A\u0E49\u0E19\u0E15\u0E23\u0E07)").addOption("straight,box", "straight,box (\u0E01\u0E25\u0E48\u0E2D\u0E07 + \u0E40\u0E2A\u0E49\u0E19\u0E15\u0E23\u0E07)").addOption("diagonal,box", "diagonal,box (\u0E01\u0E25\u0E48\u0E2D\u0E07 + \u0E40\u0E2A\u0E49\u0E19\u0E42\u0E04\u0E49\u0E07)").addOption("box", "margin,box (\u0E01\u0E25\u0E48\u0E2D\u0E07 + \u0E02\u0E2D\u0E1A\u0E0B\u0E49\u0E32\u0E22)").setValue(this.arrowType).onChange((val) => {
+      new import_obsidian5.Setting(contentEl).setName("Arrow Type").addDropdown((dd) => dd.addOption("margin", "margin (\u0E02\u0E2D\u0E1A\u0E0B\u0E49\u0E32\u0E22)").addOption("diagonal", "diagonal (\u0E40\u0E2A\u0E49\u0E19\u0E42\u0E04\u0E49\u0E07\u0E17\u0E41\u0E22\u0E07)").addOption("straight", "straight (\u0E40\u0E2A\u0E49\u0E19\u0E15\u0E23\u0E07)").addOption("straight,box", "straight,box (\u0E01\u0E25\u0E48\u0E2D\u0E07 + \u0E40\u0E2A\u0E49\u0E19\u0E15\u0E23\u0E07)").addOption("diagonal,box", "diagonal,box (\u0E01\u0E25\u0E48\u0E2D\u0E07 + \u0E40\u0E2A\u0E49\u0E19\u0E42\u0E04\u0E49\u0E07)").addOption("box", "margin,box (\u0E01\u0E25\u0E48\u0E2D\u0E07 + \u0E02\u0E2D\u0E1A\u0E0B\u0E49\u0E32\u0E22)").setValue(this.arrowType).onChange((val) => {
         this.arrowType = val;
         this.activePresetId = null;
         if (!this.labelOrientationTouched) {
@@ -11173,7 +11666,7 @@ var QuickInsertArrowModal = class extends import_obsidian4.Modal {
         }
         this.renderForm();
       }));
-      const lineStyleSetting = new import_obsidian4.Setting(contentEl).setName("Line Style").setDesc("Stroke pattern of the arrow line.");
+      const lineStyleSetting = new import_obsidian5.Setting(contentEl).setName("Line Style").setDesc("Stroke pattern of the arrow line.");
       const lineStyleGroup = lineStyleSetting.controlEl.createDiv({
         cls: "more-arrows-segmented",
         attr: {
@@ -11213,7 +11706,7 @@ var QuickInsertArrowModal = class extends import_obsidian4.Modal {
           syncLineStyleActive();
         };
       }
-      const colorSetting = new import_obsidian4.Setting(contentEl).setName("Color").setDesc("Pick a preset swatch or type any CSS color.");
+      const colorSetting = new import_obsidian5.Setting(contentEl).setName("Color").setDesc("Pick a preset swatch or type any CSS color.");
       const swatchBar = colorSetting.controlEl.createDiv({
         cls: "more-arrows-color-swatches"
       });
@@ -11236,22 +11729,22 @@ var QuickInsertArrowModal = class extends import_obsidian4.Modal {
           this.renderForm();
         };
       }
-      new import_obsidian4.Setting(contentEl).setName("Custom Color").addText((text) => text.setPlaceholder("#1e90ff").setValue(this.color).onChange((val) => {
+      new import_obsidian5.Setting(contentEl).setName("Custom Color").addText((text) => text.setPlaceholder("#1e90ff").setValue(this.color).onChange((val) => {
         this.color = val.replace(/[{}|]/g, "").trim();
       }));
       if (this.arrowType.includes("box")) {
-        new import_obsidian4.Setting(contentEl).setName("Box Border Color (Optional)").setDesc("Leave empty to reuse the arrow color.").addText((text) => text.setPlaceholder("#60a5fa").setValue(this.boxColor).onChange((val) => {
+        new import_obsidian5.Setting(contentEl).setName("Box Border Color (Optional)").setDesc("Leave empty to reuse the arrow color.").addText((text) => text.setPlaceholder("#60a5fa").setValue(this.boxColor).onChange((val) => {
           this.boxColor = val.replace(/[{}|]/g, "").trim();
         }));
       }
       let orientationSettingEl = null;
-      new import_obsidian4.Setting(contentEl).setName("Label (Optional)").setDesc("Short text shown on the arrow line (e.g. \u0E16\u0E49\u0E32\u0E44\u0E1F\u0E14\u0E31\u0E1A, 24V DC).").addText((text) => text.setPlaceholder("\u0E40\u0E0A\u0E48\u0E19 \u0E16\u0E49\u0E32\u0E44\u0E1F\u0E14\u0E31\u0E1A \u0E2B\u0E23\u0E37\u0E2D 24V DC").setValue(this.label).onChange((val) => {
+      new import_obsidian5.Setting(contentEl).setName("Label (Optional)").setDesc("Short text shown on the arrow line (e.g. \u0E16\u0E49\u0E32\u0E44\u0E1F\u0E14\u0E31\u0E1A, 24V DC).").addText((text) => text.setPlaceholder("\u0E40\u0E0A\u0E48\u0E19 \u0E16\u0E49\u0E32\u0E44\u0E1F\u0E14\u0E31\u0E1A \u0E2B\u0E23\u0E37\u0E2D 24V DC").setValue(this.label).onChange((val) => {
         this.label = val.replace(/[{}|]/g, "");
         if (orientationSettingEl) {
           orientationSettingEl.toggleClass("is-hidden", this.label.trim().length === 0);
         }
       }));
-      const orientationSetting = new import_obsidian4.Setting(contentEl).setName("Label Orientation").setDesc("\u0E41\u0E19\u0E27\u0E02\u0E49\u0E2D\u0E04\u0E27\u0E32\u0E21\u0E02\u0E2D\u0E07\u0E1B\u0E49\u0E32\u0E22\u0E01\u0E33\u0E01\u0E31\u0E1A\u0E1A\u0E19\u0E40\u0E2A\u0E49\u0E19\u0E25\u0E39\u0E01\u0E28\u0E23");
+      const orientationSetting = new import_obsidian5.Setting(contentEl).setName("Label Orientation").setDesc("\u0E41\u0E19\u0E27\u0E02\u0E49\u0E2D\u0E04\u0E27\u0E32\u0E21\u0E02\u0E2D\u0E07\u0E1B\u0E49\u0E32\u0E22\u0E01\u0E33\u0E01\u0E31\u0E1A\u0E1A\u0E19\u0E40\u0E2A\u0E49\u0E19\u0E25\u0E39\u0E01\u0E28\u0E23");
       orientationSettingEl = orientationSetting.settingEl;
       orientationSettingEl.toggleClass("is-hidden", this.label.trim().length === 0);
       const segmentedGroup = orientationSetting.controlEl.createDiv({
@@ -11290,22 +11783,22 @@ var QuickInsertArrowModal = class extends import_obsidian4.Modal {
         syncSegmentedActive();
       };
       if (this.arrowType === "margin" || this.arrowType === "box") {
-        new import_obsidian4.Setting(contentEl).setName("Margin Track (0\u201330, Optional)").setDesc("Horizontal lane offset for parallel margin arrows (leave empty for Auto-Track).").addText((text) => text.setPlaceholder("Auto").setValue(this.track).onChange((val) => {
+        new import_obsidian5.Setting(contentEl).setName("Margin Track (0\u201330, Optional)").setDesc("Horizontal lane offset for parallel margin arrows (leave empty for Auto-Track).").addText((text) => text.setPlaceholder("Auto").setValue(this.track).onChange((val) => {
           this.track = val.replace(/[^0-9]/g, "");
         }));
       }
-      new import_obsidian4.Setting(contentEl).setName("Start Arrowhead").addDropdown((dd) => dd.addOption("default", "Default (no head at start)").addOption("double", "Arrow at start (double-headed)").setValue(this.arrowhead === "double" ? "double" : "default").onChange((val) => {
+      new import_obsidian5.Setting(contentEl).setName("Start Arrowhead").addDropdown((dd) => dd.addOption("default", "Default (no head at start)").addOption("double", "Arrow at start (double-headed)").setValue(this.arrowhead === "double" ? "double" : "default").onChange((val) => {
         this.arrowhead = val === "double" ? "double" : "default";
       }));
     } else {
-      new import_obsidian4.Setting(contentEl).setName("Box Target").setDesc("Wrap target text in a box ({id|box}...{/id}).").addToggle((toggle) => toggle.setValue(this.endIsBox).onChange((val) => {
+      new import_obsidian5.Setting(contentEl).setName("Box Target").setDesc("Wrap target text in a box ({id|box}...{/id}).").addToggle((toggle) => toggle.setValue(this.endIsBox).onChange((val) => {
         this.endIsBox = val;
       }));
-      new import_obsidian4.Setting(contentEl).setName("End Arrowhead").addDropdown((dd) => dd.addOption("default", "Default (with arrowhead)").addOption("no-arrow", "No arrowhead (no-arrow)").setValue(this.arrowhead === "no-arrow" ? "no-arrow" : "default").onChange((val) => {
+      new import_obsidian5.Setting(contentEl).setName("End Arrowhead").addDropdown((dd) => dd.addOption("default", "Default (with arrowhead)").addOption("no-arrow", "No arrowhead (no-arrow)").setValue(this.arrowhead === "no-arrow" ? "no-arrow" : "default").onChange((val) => {
         this.arrowhead = val === "no-arrow" ? "no-arrow" : "default";
       }));
     }
-    new import_obsidian4.Setting(contentEl).addButton((btn) => btn.setButtonText(this.isEditMode ? "Save Changes" : "Insert").setCta().onClick(() => this.submit())).addButton((btn) => btn.setButtonText("Cancel").onClick(() => this.close()));
+    new import_obsidian5.Setting(contentEl).addButton((btn) => btn.setButtonText(this.isEditMode ? "Save Changes" : "Insert").setCta().onClick(() => this.submit())).addButton((btn) => btn.setButtonText("Cancel").onClick(() => this.close()));
   }
   buildStartTagInput(id) {
     const effectiveColor = this.color.trim() || this.plugin.settings.defaultArrowColor || "#1e90ff";
@@ -11335,32 +11828,32 @@ var QuickInsertArrowModal = class extends import_obsidian4.Modal {
   submit() {
     const revCheck = isCapturedRevisionCurrent(this.editor, this.capturedRev, !this.isEditMode);
     if (!revCheck.ok) {
-      new import_obsidian4.Notice(revCheck.reason === "ime-composing" ? "Finish IME composition before applying changes." : "Note or selection changed since modal opened; cancelled without changes.");
+      new import_obsidian5.Notice(revCheck.reason === "ime-composing" ? "Finish IME composition before applying changes." : "Note or selection changed since modal opened; cancelled without changes.");
       this.close();
       return;
     }
     if (this.isEditMode && this.editTargetId) {
       const newId = this.arrowId.trim() || this.editTargetId;
       if (newId !== this.editTargetId && this.scanned.allIds.has(newId)) {
-        new import_obsidian4.Notice(`Arrow ID "${newId}" already exists in this note. Please choose a different ID.`);
+        new import_obsidian5.Notice(`Arrow ID "${newId}" already exists in this note. Please choose a different ID.`);
         return;
       }
       const { input, isBox: isBox2 } = this.buildStartTagInput(newId);
       const result = executeEditArrow(this.editor, this.editTargetId, input, newId, this.getDefaultLabelOrientationForType(this.arrowType), this.capturedRev, this.initialSnapshot);
       if (result === "no-changes") {
-        new import_obsidian4.Notice(`No changes made to arrow: ${this.editTargetId}`);
+        new import_obsidian5.Notice(`No changes made to arrow: ${this.editTargetId}`);
       } else if (result === "stale") {
-        new import_obsidian4.Notice(`Note changed while editing "${this.editTargetId}"; cancelled without changes.`);
+        new import_obsidian5.Notice(`Note changed while editing "${this.editTargetId}"; cancelled without changes.`);
       } else if (result === "unavailable") {
-        new import_obsidian4.Notice(`Cannot update arrow "${this.editTargetId}": atomic editor transaction unavailable.`);
+        new import_obsidian5.Notice(`Cannot update arrow "${this.editTargetId}": atomic editor transaction unavailable.`);
       } else if (result === "indeterminate") {
-        new import_obsidian4.Notice(`Edit outcome for arrow "${this.editTargetId}" could not be verified; please review the note.`);
+        new import_obsidian5.Notice(`Edit outcome for arrow "${this.editTargetId}" could not be verified; please review the note.`);
       } else {
         this.plugin.lastInsertedArrow = { id: newId, isBox: isBox2 };
         if (newId !== this.editTargetId) {
-          new import_obsidian4.Notice(`Updated arrow: ${this.editTargetId} \u2192 ${newId}`);
+          new import_obsidian5.Notice(`Updated arrow: ${this.editTargetId} \u2192 ${newId}`);
         } else {
-          new import_obsidian4.Notice(`Updated arrow: ${newId}`);
+          new import_obsidian5.Notice(`Updated arrow: ${newId}`);
         }
       }
       this.close();
@@ -11382,7 +11875,7 @@ var QuickInsertArrowModal = class extends import_obsidian4.Modal {
       precomputedSnapshot: this.initialSnapshot
     });
     if (!built.ok) {
-      new import_obsidian4.Notice(built.message);
+      new import_obsidian5.Notice(built.message);
       return;
     }
     const outcome = applyAtomicTextChangesWithOutcome(this.editor, built.changes, {
@@ -11395,21 +11888,21 @@ var QuickInsertArrowModal = class extends import_obsidian4.Modal {
       selectionAfterDispatch: built.selectionAfterDispatch
     });
     if (outcome.status === "INDETERMINATE") {
-      new import_obsidian4.Notice(`Insert outcome for arrow "${built.arrowId}" could not be verified; please review the note without retrying.`);
+      new import_obsidian5.Notice(`Insert outcome for arrow "${built.arrowId}" could not be verified; please review the note without retrying.`);
       this.close();
       return;
     }
     if (outcome.status !== "COMMITTED") {
-      new import_obsidian4.Notice(outcome.reason === "stale-revision" || outcome.reason === "authoritative-identity-changed" ? "Note changed since modal opened; cancelled without changes." : `Cannot insert arrow "${built.arrowId}": atomic editor transaction unavailable.`);
+      new import_obsidian5.Notice(outcome.reason === "stale-revision" || outcome.reason === "authoritative-identity-changed" ? "Note changed since modal opened; cancelled without changes." : `Cannot insert arrow "${built.arrowId}": atomic editor transaction unavailable.`);
       this.close();
       return;
     }
     this.plugin.lastInsertedArrow = { id: built.arrowId, isBox: built.isBox };
-    new import_obsidian4.Notice(this.role === "start" ? `Inserted arrow start: ${built.arrowId}` : `Inserted arrow end: ${built.arrowId}`);
+    new import_obsidian5.Notice(this.role === "start" ? `Inserted arrow start: ${built.arrowId}` : `Inserted arrow end: ${built.arrowId}`);
     this.close();
   }
 };
-var ArrowPickerModal = class extends import_obsidian4.Modal {
+var ArrowPickerModal = class extends import_obsidian5.Modal {
   constructor(app, editor, plugin, action, onSelect) {
     super(app);
     this.editor = editor;
@@ -11455,13 +11948,13 @@ var ArrowPickerModal = class extends import_obsidian4.Modal {
   onOpen() {
     const check = isCapturedRevisionCurrent(this.editor, this.capturedRev, false);
     if (!check.ok) {
-      new import_obsidian4.Notice("Note changed before arrow picker opened; cancelled cleanly.");
+      new import_obsidian5.Notice("Note changed before arrow picker opened; cancelled cleanly.");
       this.close();
       return;
     }
     const entries = this.collectArrows();
     if (entries.length === 0) {
-      new import_obsidian4.Notice(this.action === "edit" ? "No editable arrows found in this note." : "No arrows found in this note.");
+      new import_obsidian5.Notice(this.action === "edit" ? "No editable arrows found in this note." : "No arrows found in this note.");
       this.close();
       return;
     }
@@ -11480,7 +11973,7 @@ var ArrowPickerModal = class extends import_obsidian4.Modal {
         descParts.push(`"${item.label}"`);
       }
       descParts.push(`${item.endCount} end${item.endCount === 1 ? "" : "s"}`);
-      const rowSetting = new import_obsidian4.Setting(contentEl).setDesc(descParts.join(" \xB7 ")).addButton((btn) => {
+      const rowSetting = new import_obsidian5.Setting(contentEl).setDesc(descParts.join(" \xB7 ")).addButton((btn) => {
         btn.setButtonText(this.action === "edit" ? "Edit" : "Delete");
         if (this.action === "edit") {
           btn.setCta();
@@ -11491,7 +11984,7 @@ var ArrowPickerModal = class extends import_obsidian4.Modal {
           const check2 = isCapturedRevisionCurrent(this.editor, this.capturedRev, false);
           this.close();
           if (!check2.ok) {
-            new import_obsidian4.Notice(check2.reason === "ime-composing" ? "Finish IME composition before modifying arrow." : "Note changed since arrow picker opened; cancelled without changes.");
+            new import_obsidian5.Notice(check2.reason === "ime-composing" ? "Finish IME composition before modifying arrow." : "Note changed since arrow picker opened; cancelled without changes.");
             return;
           }
           this.onSelect(item.id, this.capturedRev);
@@ -11503,13 +11996,13 @@ var ArrowPickerModal = class extends import_obsidian4.Modal {
       dot.style.backgroundColor = item.color;
       titleRow.createSpan({ text: item.id });
     }
-    new import_obsidian4.Setting(contentEl).addButton((btn) => btn.setButtonText("Cancel").onClick(() => this.close()));
+    new import_obsidian5.Setting(contentEl).addButton((btn) => btn.setButtonText("Cancel").onClick(() => this.close()));
   }
   onClose() {
     this.contentEl.empty();
   }
 };
-var ConnectionManagerModal = class extends import_obsidian4.Modal {
+var ConnectionManagerModal = class extends import_obsidian5.Modal {
   constructor(app, markdownView, plugin, initialTab = "connections") {
     super(app);
     this.filterQuery = "";
@@ -11539,7 +12032,7 @@ var ConnectionManagerModal = class extends import_obsidian4.Modal {
     this.tabDiagBtn.type = "button";
     this.tabDiagBtn.addEventListener("click", () => this.switchTab("diagnostics"));
     this.connPanelEl = contentEl.createDiv({ cls: "more-arrows-manager-panel" });
-    const filterSetting = new import_obsidian4.Setting(this.connPanelEl).setName("Filter connections").addText((text) => text.setPlaceholder("ID, label, or type\u2026").setValue(this.filterQuery).onChange((val) => {
+    const filterSetting = new import_obsidian5.Setting(this.connPanelEl).setName("Filter connections").addText((text) => text.setPlaceholder("ID, label, or type\u2026").setValue(this.filterQuery).onChange((val) => {
       this.filterQuery = val.trim().toLowerCase();
       this.renderConnectionsList();
     }));
@@ -11589,7 +12082,7 @@ var ConnectionManagerModal = class extends import_obsidian4.Modal {
   assertModalRevisionCurrent(snap, actionLabel) {
     const check = isCapturedRevisionCurrent(this.markdownView.editor, snap.capturedRev, false);
     if (!check.ok) {
-      new import_obsidian4.Notice(check.reason === "ime-composing" ? `Finish IME composition before ${actionLabel}.` : `Note changed since manager loaded; ${actionLabel} cancelled cleanly.`);
+      new import_obsidian5.Notice(check.reason === "ime-composing" ? `Finish IME composition before ${actionLabel}.` : `Note changed since manager loaded; ${actionLabel} cancelled cleanly.`);
       this.close();
       return false;
     }
@@ -11679,7 +12172,7 @@ var ConnectionManagerModal = class extends import_obsidian4.Modal {
     descParts.push(`${group.ends.length} target${group.ends.length === 1 ? "" : "s"}`);
     if (group.hasErrors)
       descParts.push("has diagnostics");
-    const row = new import_obsidian4.Setting(this.connListEl).setDesc(descParts.join(" \xB7 "));
+    const row = new import_obsidian5.Setting(this.connListEl).setDesc(descParts.join(" \xB7 "));
     row.nameEl.empty();
     const titleRow = row.nameEl.createDiv({ cls: "more-arrows-preset-row" });
     const dot = titleRow.createSpan({ cls: "more-arrows-preset-chip-dot" });
@@ -11712,7 +12205,7 @@ var ConnectionManagerModal = class extends import_obsidian4.Modal {
         if (!this.assertModalRevisionCurrent(snap, `reconnecting "${group.arrowId}"`)) {
           return;
         }
-        const menu = new import_obsidian4.Menu();
+        const menu = new import_obsidian5.Menu();
         menu.addItem((item) => item.setTitle(group.ends.length > 1 ? `Move Shared Source (all ${group.ends.length} targets)` : "Move Source").onClick(() => {
           if (!this.assertModalRevisionCurrent(snap, `moving source of "${group.arrowId}"`)) {
             return;
@@ -11750,23 +12243,23 @@ var ConnectionManagerModal = class extends import_obsidian4.Modal {
             precomputedSnapshot: analysisSnap
           });
           if (changes.length === 0) {
-            new import_obsidian4.Notice(`Cannot delete arrow "${group.arrowId}": unverified or missing tags.`);
+            new import_obsidian5.Notice(`Cannot delete arrow "${group.arrowId}": unverified or missing tags.`);
             return;
           }
           const outcome = applyAtomicTextChangesWithOutcome(this.markdownView.editor, changes, this.buildIdentityCheckFromRevision(snap.capturedRev));
           if (outcome.status === "COMMITTED") {
             this.plugin.connectionController.refreshActiveDiagnosticsNow();
-            new import_obsidian4.Notice(`Deleted arrow: ${group.arrowId}`);
+            new import_obsidian5.Notice(`Deleted arrow: ${group.arrowId}`);
             this.refreshData();
           } else if (outcome.status === "INDETERMINATE") {
             this.plugin.connectionController.refreshActiveDiagnosticsNow();
-            new import_obsidian4.Notice(`Delete outcome for "${group.arrowId}" could not be verified; please review the note.`);
+            new import_obsidian5.Notice(`Delete outcome for "${group.arrowId}" could not be verified; please review the note.`);
             this.refreshData();
           } else if (outcome.reason === "stale-revision" || outcome.reason === "authoritative-identity-changed" || outcome.reason === "ime-composing") {
-            new import_obsidian4.Notice(`Note changed since manager loaded; delete of "${group.arrowId}" cancelled cleanly.`);
+            new import_obsidian5.Notice(`Note changed since manager loaded; delete of "${group.arrowId}" cancelled cleanly.`);
             this.close();
           } else {
-            new import_obsidian4.Notice(`Cannot delete arrow "${group.arrowId}": atomic editor transaction unavailable.`);
+            new import_obsidian5.Notice(`Cannot delete arrow "${group.arrowId}": atomic editor transaction unavailable.`);
           }
           return;
         }
@@ -11775,7 +12268,7 @@ var ConnectionManagerModal = class extends import_obsidian4.Modal {
           blockInfo: analysisSnap.blockInfo,
           snapshot: analysisSnap
         });
-        const menu = new import_obsidian4.Menu();
+        const menu = new import_obsidian5.Menu();
         resolved.branches.forEach((b, idx) => {
           const line = getLineNumberAtOffset(snap.docText, b.endOpen.from, analysisSnap.blockInfo);
           menu.addItem((item) => item.setTitle(`Delete Target ${idx + 1} (Line ${line})`).onClick(() => {
@@ -11787,20 +12280,20 @@ var ConnectionManagerModal = class extends import_obsidian4.Modal {
               const outcome = applyAtomicTextChangesWithOutcome(this.markdownView.editor, built.changes, this.buildIdentityCheckFromRevision(snap.capturedRev));
               if (outcome.status === "COMMITTED") {
                 this.plugin.connectionController.refreshActiveDiagnosticsNow();
-                new import_obsidian4.Notice(`Deleted Target ${idx + 1} of "${group.arrowId}"`);
+                new import_obsidian5.Notice(`Deleted Target ${idx + 1} of "${group.arrowId}"`);
                 this.refreshData();
               } else if (outcome.status === "INDETERMINATE") {
                 this.plugin.connectionController.refreshActiveDiagnosticsNow();
-                new import_obsidian4.Notice(`Branch delete outcome for "${group.arrowId}" could not be verified; please review the note.`);
+                new import_obsidian5.Notice(`Branch delete outcome for "${group.arrowId}" could not be verified; please review the note.`);
                 this.refreshData();
               } else if (outcome.reason === "stale-revision" || outcome.reason === "authoritative-identity-changed" || outcome.reason === "ime-composing") {
-                new import_obsidian4.Notice(`Note changed since manager loaded; branch delete of "${group.arrowId}" cancelled cleanly.`);
+                new import_obsidian5.Notice(`Note changed since manager loaded; branch delete of "${group.arrowId}" cancelled cleanly.`);
                 this.close();
               } else {
-                new import_obsidian4.Notice("Cannot delete branch: atomic editor transaction unavailable.");
+                new import_obsidian5.Notice("Cannot delete branch: atomic editor transaction unavailable.");
               }
             } else {
-              new import_obsidian4.Notice(built.message ?? "Cannot delete branch.");
+              new import_obsidian5.Notice(built.message ?? "Cannot delete branch.");
             }
           }));
         });
@@ -11813,23 +12306,23 @@ var ConnectionManagerModal = class extends import_obsidian4.Modal {
             precomputedSnapshot: analysisSnap
           });
           if (changes.length === 0) {
-            new import_obsidian4.Notice(`Cannot delete arrow group "${group.arrowId}": unverified or missing tags.`);
+            new import_obsidian5.Notice(`Cannot delete arrow group "${group.arrowId}": unverified or missing tags.`);
             return;
           }
           const outcome = applyAtomicTextChangesWithOutcome(this.markdownView.editor, changes, this.buildIdentityCheckFromRevision(snap.capturedRev));
           if (outcome.status === "COMMITTED") {
             this.plugin.connectionController.refreshActiveDiagnosticsNow();
-            new import_obsidian4.Notice(`Deleted arrow group: ${group.arrowId}`);
+            new import_obsidian5.Notice(`Deleted arrow group: ${group.arrowId}`);
             this.refreshData();
           } else if (outcome.status === "INDETERMINATE") {
             this.plugin.connectionController.refreshActiveDiagnosticsNow();
-            new import_obsidian4.Notice(`Delete outcome for "${group.arrowId}" could not be verified; please review the note.`);
+            new import_obsidian5.Notice(`Delete outcome for "${group.arrowId}" could not be verified; please review the note.`);
             this.refreshData();
           } else if (outcome.reason === "stale-revision" || outcome.reason === "authoritative-identity-changed" || outcome.reason === "ime-composing") {
-            new import_obsidian4.Notice(`Note changed since manager loaded; delete of "${group.arrowId}" cancelled cleanly.`);
+            new import_obsidian5.Notice(`Note changed since manager loaded; delete of "${group.arrowId}" cancelled cleanly.`);
             this.close();
           } else {
-            new import_obsidian4.Notice(`Cannot delete arrow group "${group.arrowId}": atomic editor transaction unavailable.`);
+            new import_obsidian5.Notice(`Cannot delete arrow group "${group.arrowId}": atomic editor transaction unavailable.`);
           }
         }));
         menu.showAtMouseEvent(ev);
@@ -11876,12 +12369,12 @@ var ConnectionManagerModal = class extends import_obsidian4.Modal {
         return;
       const revCheck = isCapturedRevisionCurrent(this.markdownView.editor, pending.capturedRev, false);
       if (!revCheck.ok) {
-        new import_obsidian4.Notice(revCheck.reason === "ime-composing" ? "Finish IME composition before applying repair." : "Note changed before repair confirmation; cancelled cleanly.");
+        new import_obsidian5.Notice(revCheck.reason === "ime-composing" ? "Finish IME composition before applying repair." : "Note changed before repair confirmation; cancelled cleanly.");
         this.close();
         return;
       }
       const res = this.plugin.connectionController.handleDiagnosticsRepairCommit(this.markdownView.editor, pending.action, pending.capturedRev, pending.analysisSnap);
-      new import_obsidian4.Notice(res.message);
+      new import_obsidian5.Notice(res.message);
       if (!res.ok) {
         this.close();
         return;
@@ -11901,7 +12394,7 @@ var ConnectionManagerModal = class extends import_obsidian4.Modal {
     }
     const previewResult = buildGuidedRepairChanges(snap.docText, action, analysisSnap);
     if (!previewResult.ok || !previewResult.changes) {
-      new import_obsidian4.Notice(previewResult.message ?? "Cannot repair this diagnostic automatically.");
+      new import_obsidian5.Notice(previewResult.message ?? "Cannot repair this diagnostic automatically.");
       return;
     }
     if (previewResult.requiresConfirmation) {
@@ -11915,7 +12408,7 @@ var ConnectionManagerModal = class extends import_obsidian4.Modal {
       return;
     }
     const res = this.plugin.connectionController.handleDiagnosticsRepairCommit(this.markdownView.editor, action, snap.capturedRev, analysisSnap);
-    new import_obsidian4.Notice(res.message);
+    new import_obsidian5.Notice(res.message);
     if (!res.ok) {
       this.close();
       return;
@@ -12088,7 +12581,7 @@ var ConnectionManagerModal = class extends import_obsidian4.Modal {
             precomputedSnapshot: analysisSnap
           });
           if (changes.length === 0) {
-            new import_obsidian4.Notice(`Cannot delete arrow "${diag.arrowId}": unverified or missing tags.`);
+            new import_obsidian5.Notice(`Cannot delete arrow "${diag.arrowId}": unverified or missing tags.`);
             return;
           }
           const outcome = applyAtomicTextChangesWithOutcome(this.markdownView.editor, changes, this.buildIdentityCheckFromRevision(snap.capturedRev));
@@ -12097,13 +12590,13 @@ var ConnectionManagerModal = class extends import_obsidian4.Modal {
             this.refreshData();
           } else if (outcome.status === "INDETERMINATE") {
             this.plugin.connectionController.refreshActiveDiagnosticsNow();
-            new import_obsidian4.Notice(`Delete outcome for "${diag.arrowId}" could not be verified; please review the note.`);
+            new import_obsidian5.Notice(`Delete outcome for "${diag.arrowId}" could not be verified; please review the note.`);
             this.refreshData();
           } else if (outcome.reason === "stale-revision" || outcome.reason === "authoritative-identity-changed" || outcome.reason === "ime-composing") {
-            new import_obsidian4.Notice(`Note changed since manager loaded; delete of "${diag.arrowId}" cancelled cleanly.`);
+            new import_obsidian5.Notice(`Note changed since manager loaded; delete of "${diag.arrowId}" cancelled cleanly.`);
             this.close();
           } else {
-            new import_obsidian4.Notice(`Cannot delete arrow "${diag.arrowId}": atomic editor transaction unavailable.`);
+            new import_obsidian5.Notice(`Cannot delete arrow "${diag.arrowId}": atomic editor transaction unavailable.`);
           }
         }, "mod-warning");
         break;
@@ -12181,7 +12674,7 @@ function executeAmbiguousDollarQuickFix(editor, params) {
     postSnapshot
   };
 }
-var AmbiguousDollarQuickFixModal = class extends import_obsidian4.Modal {
+var AmbiguousDollarQuickFixModal = class extends import_obsidian5.Modal {
   constructor(app, editor, plugin) {
     super(app);
     this.editor = editor;
@@ -12209,7 +12702,7 @@ var AmbiguousDollarQuickFixModal = class extends import_obsidian4.Modal {
       text: "Confirm escaping a literal '$' with a backslash (\\$) to resolve math-vs-code delimiter ambiguity:"
     });
     for (const target of targets) {
-      const row = new import_obsidian4.Setting(contentEl).setName(`Line ${target.line} (offset ${target.offset})`).setDesc(target.snippet);
+      const row = new import_obsidian5.Setting(contentEl).setName(`Line ${target.line} (offset ${target.offset})`).setDesc(target.snippet);
       row.addButton((btn) => btn.setButtonText("Escape literal '$' (\\$)").setCta().onClick(() => {
         const res = executeAmbiguousDollarQuickFix(this.editor, {
           targetOffset: target.offset,
@@ -12222,16 +12715,16 @@ var AmbiguousDollarQuickFixModal = class extends import_obsidian4.Modal {
           precomputedSnapshot: snapshot
         });
         if (res.applied) {
-          new import_obsidian4.Notice(`Escaped literal '$' at Line ${target.line}.`);
+          new import_obsidian5.Notice(`Escaped literal '$' at Line ${target.line}.`);
           this.plugin.connectionController.refreshActiveDiagnosticsNow();
           this.close();
         } else {
-          new import_obsidian4.Notice(`Quick Fix aborted safely (${res.reason ?? "unknown"}).`);
+          new import_obsidian5.Notice(`Quick Fix aborted safely (${res.reason ?? "unknown"}).`);
           this.close();
         }
       }));
     }
-    new import_obsidian4.Setting(contentEl).addButton((btn) => btn.setButtonText("Cancel").onClick(() => this.close()));
+    new import_obsidian5.Setting(contentEl).addButton((btn) => btn.setButtonText("Cancel").onClick(() => this.close()));
   }
   onClose() {
     this.contentEl.empty();
@@ -12239,7 +12732,7 @@ var AmbiguousDollarQuickFixModal = class extends import_obsidian4.Modal {
 };
 
 // src/connectionController.ts
-var import_obsidian5 = require("obsidian");
+var import_obsidian6 = require("obsidian");
 var import_state4 = require("@codemirror/state");
 var import_view4 = require("@codemirror/view");
 var moreArrowsOwnershipFacet = import_state4.Facet.define({
@@ -14117,6 +14610,7 @@ function elementHasExcludedOverlayClass(el) {
 }
 var FloatingConnectToolbar = class {
   constructor(hostEl, view, callbacks) {
+    this.annotationTarget = null;
     this.presetButtons = /* @__PURE__ */ new Map();
     this.latestPresetsById = /* @__PURE__ */ new Map();
     this.lastPresetsSignature = "";
@@ -14151,10 +14645,32 @@ var FloatingConnectToolbar = class {
       ev.preventDefault();
       ev.stopPropagation();
       if (this.currentView) {
+        this.presetsRowEl.classList.remove("ma-expanded");
         this.callbacks.onStartConnect(this.currentView);
       }
     });
     this.pillEl.appendChild(this.pillBtn);
+    for (const kind of ["box", "brace"]) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "more-arrows-connect-btn more-arrows-box-btn more-arrows-annotation-" + kind;
+      if (kind === "box")
+        this.boxBtn = btn;
+      btn.textContent = kind === "box" ? "Box" : "Brace";
+      btn.setAttribute("aria-label", "Toggle standalone " + kind);
+      btn.addEventListener("pointerdown", this.preventFocusLoss);
+      btn.addEventListener("mousedown", this.preventFocusLoss);
+      btn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const v = this.currentView;
+        const shown = this.annotationTarget;
+        if (!v || !shown || this.pillEl.classList.contains("is-hidden") || v.state.doc !== shown.doc || v.state.selection.main.from !== shown.from || v.state.selection.main.to !== shown.to)
+          return;
+        this.callbacks.onAnnotate?.(v, kind);
+      });
+      this.pillEl.appendChild(btn);
+    }
     this.dockEl = document.createElement("div");
     this.dockEl.className = "more-arrows-connect-dock is-hidden";
     this.dockEl.setAttribute("role", "region");
@@ -14263,7 +14779,7 @@ var FloatingConnectToolbar = class {
       vv.addEventListener("resize", this.handleViewportChange);
       vv.addEventListener("scroll", this.handleViewportChange);
     }
-    if (import_obsidian5.Platform.isMobile && typeof window !== "undefined") {
+    if (import_obsidian6.Platform.isMobile && typeof window !== "undefined") {
       window.addEventListener("resize", this.handleViewportChange);
       window.addEventListener("orientationchange", this.handleViewportChange);
       if (typeof ResizeObserver !== "undefined") {
@@ -14307,7 +14823,7 @@ var FloatingConnectToolbar = class {
     this.settledRafId = null;
   }
   scheduleSettledMobileDockUpdate() {
-    if (this.isDestroyed || !import_obsidian5.Platform.isMobile)
+    if (this.isDestroyed || !import_obsidian6.Platform.isMobile)
       return;
     this.updateMobileDockPosition();
     if (this.pillEl.classList.contains("is-hidden") && this.dockEl.classList.contains("is-hidden")) {
@@ -14333,6 +14849,8 @@ var FloatingConnectToolbar = class {
     }
   }
   hideAll() {
+    this.annotationTarget = null;
+    this.presetsRowEl.classList.remove("ma-expanded");
     this.cancelSettledUpdates();
     this.pillEl.classList.add("is-hidden");
     this.dockEl.classList.add("is-hidden");
@@ -14344,7 +14862,7 @@ var FloatingConnectToolbar = class {
     return this.lastMobileLayoutSnapshot;
   }
   updateMobileDockPosition() {
-    if (this.isDestroyed || !import_obsidian5.Platform.isMobile) {
+    if (this.isDestroyed || !import_obsidian6.Platform.isMobile) {
       this.pillEl.style.bottom = "";
       this.dockEl.style.bottom = "";
       return;
@@ -14489,11 +15007,15 @@ var FloatingConnectToolbar = class {
     }
     return { pillHidden, dockHidden, pillRect };
   }
-  showIdlePill(view, from, to) {
+  showIdlePill(view, from, to, multiline = false, canConnect = true) {
+    if (this.boxBtn)
+      this.boxBtn.hidden = multiline;
+    this.pillBtn.hidden = !canConnect;
+    this.annotationTarget = { doc: view.state.doc, from, to };
     this.dockEl.classList.add("is-hidden");
     this.routeHintEl.classList.add("is-hidden");
     this.dockEl.style.bottom = "";
-    if (import_obsidian5.Platform.isMobile) {
+    if (import_obsidian6.Platform.isMobile) {
       this.pillEl.classList.add("is-mobile-dock");
       this.pillEl.style.left = "";
       this.pillEl.style.top = "";
@@ -14534,11 +15056,11 @@ var FloatingConnectToolbar = class {
     this.pillEl.classList.add("is-hidden");
     this.pillEl.style.bottom = "";
     this.dockEl.classList.remove("is-hidden");
-    this.dockEl.classList.toggle("is-mobile-dock", Boolean(import_obsidian5.Platform.isMobile));
+    this.dockEl.classList.toggle("is-mobile-dock", Boolean(import_obsidian6.Platform.isMobile));
     this.actionsEl.classList.remove("is-hidden");
     this.selectedActionsEl.classList.add("is-hidden");
     this.sourceEl.textContent = `From: "${session.sourcePreview}"`;
-    this.hintEl.textContent = session.targetMessage ?? "Select destination text";
+    this.hintEl.textContent = session.targetMessage === "Select destination text, then choose Connect Here." ? "Select destination text" : session.targetMessage ?? "Select destination text";
     this.hintEl.classList.toggle("is-ready", session.targetValid);
     this.commitBtn.textContent = "Connect Here";
     this.commitBtn.disabled = !session.targetValid;
@@ -14556,7 +15078,7 @@ var FloatingConnectToolbar = class {
     this.pillEl.classList.add("is-hidden");
     this.pillEl.style.bottom = "";
     this.dockEl.classList.remove("is-hidden");
-    this.dockEl.classList.toggle("is-mobile-dock", Boolean(import_obsidian5.Platform.isMobile));
+    this.dockEl.classList.toggle("is-mobile-dock", Boolean(import_obsidian6.Platform.isMobile));
     this.presetsRowEl.classList.add("is-hidden");
     this.fallbackBadgeEl.classList.add("is-hidden");
     this.routeHintEl.classList.add("is-hidden");
@@ -14582,7 +15104,7 @@ var FloatingConnectToolbar = class {
     this.pillEl.classList.add("is-hidden");
     this.pillEl.style.bottom = "";
     this.dockEl.classList.remove("is-hidden");
-    this.dockEl.classList.toggle("is-mobile-dock", Boolean(import_obsidian5.Platform.isMobile));
+    this.dockEl.classList.toggle("is-mobile-dock", Boolean(import_obsidian6.Platform.isMobile));
     this.presetsRowEl.classList.add("is-hidden");
     this.fallbackBadgeEl.classList.add("is-hidden");
     this.routeHintEl.classList.add("is-hidden");
@@ -14642,6 +15164,14 @@ var FloatingConnectToolbar = class {
         chip.addEventListener("click", (ev) => {
           ev.preventDefault();
           ev.stopPropagation();
+          if (this.presetsRowEl.classList.contains("ma-compact") && chip.classList.contains("is-active")) {
+            const open = !this.presetsRowEl.classList.contains("ma-expanded");
+            this.presetsRowEl.classList.toggle("ma-expanded", open);
+            chip.setAttribute("aria-expanded", String(open));
+            this.scheduleSettledMobileDockUpdate();
+            return;
+          }
+          this.presetsRowEl.classList.remove("ma-expanded");
           const latest = this.latestPresetsById.get(presetId);
           if (latest) {
             this.callbacks.onSelectPreset(latest);
@@ -14651,7 +15181,13 @@ var FloatingConnectToolbar = class {
         this.presetButtons.set(presetId, chip);
       }
     }
+    const compact = this.presetButtons.size > 1 && !!activePresetId && this.presetButtons.has(activePresetId);
+    this.presetsRowEl.classList.toggle("ma-compact", compact);
     for (const [id, btn] of this.presetButtons.entries()) {
+      if (compact && id === activePresetId)
+        btn.setAttribute("aria-expanded", String(this.presetsRowEl.classList.contains("ma-expanded")));
+      else
+        btn.removeAttribute?.("aria-expanded");
       const isActive = id === activePresetId;
       btn.classList.toggle("is-active", isActive);
       btn.setAttribute("aria-pressed", String(isActive));
@@ -14828,7 +15364,7 @@ var ConnectionController = class {
         return;
       this.diagCounters.lastEvent = "doc:selectionchange";
       const targetView = this.getDiagnosticTargetView();
-      if (import_obsidian5.Platform.isMobile && targetView && targetView.dom.isConnected) {
+      if (import_obsidian6.Platform.isMobile && targetView && targetView.dom.isConnected) {
         const cmSel = targetView.state?.selection?.main;
         let hasNativeSel = false;
         try {
@@ -14945,7 +15481,7 @@ var ConnectionController = class {
           if (this.machine.getState().status === "idle") {
             this.clearDebounceTimerForView(view);
             const related = event?.relatedTarget ?? null;
-            const tapInToolbar = Boolean(toolbar?.containsTarget(related)) || Boolean(import_obsidian5.Platform.isMobile) && Date.now() - this.lastToolbarPointerDownAt < 250;
+            const tapInToolbar = Boolean(toolbar?.containsTarget(related)) || Boolean(import_obsidian6.Platform.isMobile) && Date.now() - this.lastToolbarPointerDownAt < 250;
             if (tapInToolbar) {
               this.clearBlurTimerForView(view);
               const timerId = window.setTimeout(() => {
@@ -14987,12 +15523,12 @@ var ConnectionController = class {
     const cm = editor.cm;
     this.recordDiagnosticEvent("command:connect", cm ?? void 0);
     if (!cm) {
-      new import_obsidian5.Notice("Connect Mode is only available inside Live Preview.");
+      new import_obsidian6.Notice("Connect Mode is only available inside Live Preview.");
       return;
     }
     const info = this.resolveViewInfo(cm);
     if (!info.markdownView || !info.documentId || !info.isLivePreview) {
-      new import_obsidian5.Notice("Switch to Live Preview mode to use Connect Mode.");
+      new import_obsidian6.Notice("Switch to Live Preview mode to use Connect Mode.");
       return;
     }
     const state = this.machine.getState();
@@ -15016,7 +15552,7 @@ var ConnectionController = class {
     this.commitOnActiveView(true);
   }
   getInteractionMode(mdView) {
-    const target = mdView ?? this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    const target = mdView ?? this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
     if (!target)
       return "normal";
     return this.leafModes.get(target)?.mode ?? "normal";
@@ -15084,7 +15620,7 @@ var ConnectionController = class {
     };
   }
   getEffectiveOwnership(mdView) {
-    const target = mdView ?? this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    const target = mdView ?? this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
     if (!target)
       return "normal";
     const entry = this.leafModes.get(target);
@@ -15102,7 +15638,7 @@ var ConnectionController = class {
     return deriveEffectiveOwnership("normal", state.status, ownsOperation);
   }
   getHeaderModeToggleState(mdView) {
-    const target = mdView ?? this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    const target = mdView ?? this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
     if (!target) {
       return {
         mode: "normal",
@@ -15159,7 +15695,7 @@ var ConnectionController = class {
     const isRv = typeof mdView.getMode === "function" && mdView.getMode() === "preview";
     const isLp = !isRv && cm ? this.resolveViewInfo(cm).isLivePreview : false;
     if (enabled && !isRv && !isLp) {
-      new import_obsidian5.Notice("Connection Mode is available in Live Preview or Reading View.");
+      new import_obsidian6.Notice("Connection Mode is available in Live Preview or Reading View.");
       return this.getInteractionMode(mdView);
     }
     let entry = this.leafModes.get(mdView);
@@ -15197,18 +15733,18 @@ var ConnectionController = class {
       this.hideAllToolbars();
     } else if (!transition.ok) {
       if (enabled) {
-        new import_obsidian5.Notice("Could not enter Connection Mode: editor ownership could not be verified.");
+        new import_obsidian6.Notice("Could not enter Connection Mode: editor ownership could not be verified.");
       } else if (transition.connected) {
-        new import_obsidian5.Notice("Could not exit Connection Mode cleanly; editor protection remains tracked for recovery.");
+        new import_obsidian6.Notice("Could not exit Connection Mode cleanly; editor protection remains tracked for recovery.");
       }
     }
     this.controllerCallbacks.onInteractionModeChanged?.();
     return this.getInteractionMode(mdView);
   }
   toggleConnectionMode(mdView) {
-    const target = mdView ?? this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    const target = mdView ?? this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
     if (!target) {
-      new import_obsidian5.Notice("Open a Markdown note first.");
+      new import_obsidian6.Notice("Open a Markdown note first.");
       return "normal";
     }
     const headerState = this.getHeaderModeToggleState(target);
@@ -15686,7 +16222,7 @@ var ConnectionController = class {
   pruneAndSyncLeafModes(reason) {
     const openViews = /* @__PURE__ */ new Set();
     this.app.workspace.iterateAllLeaves((leaf) => {
-      if (leaf?.view instanceof import_obsidian5.MarkdownView) {
+      if (leaf?.view instanceof import_obsidian6.MarkdownView) {
         openViews.add(leaf.view);
       }
     });
@@ -15703,7 +16239,7 @@ var ConnectionController = class {
         }
       }
     }
-    const activeMd = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    const activeMd = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
     let handledActiveCm = null;
     if (activeMd && openViews.has(activeMd)) {
       const prevEntry = this.leafModes.get(activeMd);
@@ -15738,8 +16274,8 @@ var ConnectionController = class {
       this.refreshActiveDiagnosticsNow();
     }
     if (state.status === "selected") {
-      const targetMdView = this.activeSelectedMarkdownView ?? this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
-      const activeMdView = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+      const targetMdView = this.activeSelectedMarkdownView ?? this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
+      const activeMdView = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
       const currentDocId = targetMdView ? this.getMarkdownDocId(targetMdView) : null;
       const modeIsRv = targetMdView?.getMode() === "preview";
       if (!targetMdView || currentDocId !== state.documentId || reason === "active-leaf-change" && activeMdView !== targetMdView || modeIsRv !== state.isReadingView) {
@@ -15759,7 +16295,7 @@ var ConnectionController = class {
       return;
     }
     const info = this.resolveViewInfo(this.activeView);
-    const activeMarkdown = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    const activeMarkdown = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
     if (!info.markdownView || !info.isLivePreview || info.documentId !== state.documentId || reason === "active-leaf-change" && activeMarkdown !== info.markdownView) {
       this.cancel(info.documentId !== state.documentId ? "document-switch" : "left-live-preview", false);
       return;
@@ -15830,7 +16366,7 @@ var ConnectionController = class {
     if (this.isDestroyed)
       return;
     this.structuralCacheByDoc.delete(filePath);
-    const activeMd = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    const activeMd = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
     if (activeMd && (activeMd.file?.path ?? null) === filePath) {
       this.refreshActiveDiagnosticsNow();
     }
@@ -16137,19 +16673,19 @@ var ConnectionController = class {
     if (transition && !transition.ok && transition.connected) {
       const label = prevState.status === "reconnecting" ? "Reconnect" : "Connect Mode";
       if (notify) {
-        new import_obsidian5.Notice(`${label} cancelled, but editor protection release is pending recovery.`);
+        new import_obsidian6.Notice(`${label} cancelled, but editor protection release is pending recovery.`);
       }
       return;
     }
     if (cancelled && notify && prevState.status !== "selected") {
       const prefix = prevState.status === "reconnecting" ? "Reconnect" : "Connect Mode";
       const msg = reason === "command" || reason === "escape-key" || reason === "user-cancel" ? `${prefix} cancelled.` : reason === "document-switch" ? `${prefix} cancelled after switching notes.` : `${prefix} cancelled.`;
-      new import_obsidian5.Notice(msg);
+      new import_obsidian6.Notice(msg);
     }
   }
   getDebugSnapshot() {
     const state = this.machine.getState();
-    const activeMd = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    const activeMd = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
     const targetMd = this.activeOperationMarkdownView ?? this.activeSelectedMarkdownView ?? activeMd;
     const entry = targetMd ? this.leafModes.get(targetMd) : void 0;
     const interactionMode = entry?.mode ?? "normal";
@@ -16186,12 +16722,12 @@ var ConnectionController = class {
     return base;
   }
   getDiagnosticTargetView() {
-    const activeMarkdown = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    const activeMarkdown = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
     return activeMarkdown?.editor?.cm ?? this.activeView ?? null;
   }
   buildDiagnosticPointSnapshot(viewOverride) {
     const state = this.machine.getState();
-    const activeMarkdown = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    const activeMarkdown = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
     const view = viewOverride !== void 0 ? viewOverride : activeMarkdown?.editor?.cm ?? this.activeView ?? null;
     const info = view ? this.resolveViewInfo(view) : { markdownView: activeMarkdown ?? null, documentId: activeMarkdown?.file?.path ?? null, isLivePreview: false };
     let domHasSelection = false;
@@ -16284,7 +16820,7 @@ var ConnectionController = class {
     const effectiveOwnership = targetMd ? this.getEffectiveOwnership(targetMd) : cmInspection ? cmInspection.installedOwnership : "normal";
     const effectiveEditable = cmInspection ? cmInspection.effectiveEditable : null;
     let mobileLayout = toolbar?.getMobileLayoutSnapshot() ?? null;
-    if (import_obsidian5.Platform.isMobile && !mobileLayout && host) {
+    if (import_obsidian6.Platform.isMobile && !mobileLayout && host) {
       const hostRect = typeof host.getBoundingClientRect === "function" ? toMobileLayoutRectSnapshot(host.getBoundingClientRect()) : null;
       const winInnerH = typeof window !== "undefined" && typeof window.innerHeight === "number" ? Math.round(window.innerHeight) : null;
       mobileLayout = {
@@ -16323,7 +16859,7 @@ var ConnectionController = class {
         cmMatchesDomLength: sanitizeDiagnosticBoolean(cmMatchesDomLength)
       },
       stage3ToolbarEligibility: {
-        platformIsMobile: Boolean(import_obsidian5.Platform.isMobile),
+        platformIsMobile: Boolean(import_obsidian6.Platform.isMobile),
         documentId: info.documentId,
         viewMode: info.markdownView ? info.markdownView.getMode() : null,
         isLivePreview: info.isLivePreview,
@@ -16368,7 +16904,7 @@ var ConnectionController = class {
         lastTransitionOk: leafEntry?.lastTransitionOk ?? null,
         lastFailureReason: leafEntry?.lastFailureReason ?? null
       },
-      mobileLayout: import_obsidian5.Platform.isMobile ? mobileLayout : null
+      mobileLayout: import_obsidian6.Platform.isMobile ? mobileLayout : null
     };
   }
   buildMutationDiagnosticMeta(outcome, operation, sessionId) {
@@ -16498,7 +17034,7 @@ var ConnectionController = class {
     if (update.selectionSet) {
       this.diagCounters.selectionUpdateCount += 1;
       this.diagCounters.lastEvent = "selectionSet";
-      if (import_obsidian5.Platform.isMobile && !update.state.selection.main.empty && this.draggingViews.has(view) && this.diagCounters.lastPointerType === "touch") {
+      if (import_obsidian6.Platform.isMobile && !update.state.selection.main.empty && this.draggingViews.has(view) && this.diagCounters.lastPointerType === "touch") {
         this.draggingViews.delete(view);
         this.activeDragViews.delete(view);
       }
@@ -16536,7 +17072,7 @@ var ConnectionController = class {
             this.syncLeafOwnership(opMdView);
             this.controllerCallbacks.onInteractionModeChanged?.();
           }
-          new import_obsidian5.Notice(mapped.message);
+          new import_obsidian6.Notice(mapped.message);
           return;
         }
         if (mapped.session.status === "source_selected") {
@@ -16703,7 +17239,7 @@ var ConnectionController = class {
     }
     const host = this.findHostForView(view);
     const existingToolbar = host ? this.toolbarsByHost.get(host) : void 0;
-    const activeMarkdown = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    const activeMarkdown = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
     const sel = view.state.selection.main;
     if (info.markdownView && this.getInteractionMode(info.markdownView) !== "normal" || !shouldShowIdleToolbar({
       hasDocument: Boolean(info.markdownView && info.documentId),
@@ -16721,8 +17257,9 @@ var ConnectionController = class {
     }
     const defaultStyle = resolveDefaultConnectStyle(this.getSettings());
     const docText = view.state.doc.toString();
+    const multiline = docText.slice(sel.from, sel.to).includes("\n");
     const check = validateConnectRange(docText, { from: sel.from, to: sel.to }, {
-      isBox: isBoxStyle(defaultStyle),
+      isBox: !multiline && isBoxStyle(defaultStyle),
       extraExcluded: rangeWithinExcludedContext(sel.from, sel.to, view.state)
     });
     if (!check.ok) {
@@ -16731,7 +17268,7 @@ var ConnectionController = class {
       return;
     }
     const toolbar = this.ensureToolbarForView(view);
-    toolbar?.showIdlePill(view, sel.from, sel.to);
+    toolbar?.showIdlePill(view, sel.from, sel.to, multiline, !multiline || !isBoxStyle(defaultStyle));
     this.recordDiagnosticEvent("syncToolbar:shown", view);
   }
   startFromView(view, documentId, docText, from, to, notifyOnFailure) {
@@ -16751,7 +17288,7 @@ var ConnectionController = class {
     });
     if (!res.ok) {
       if (notifyOnFailure) {
-        new import_obsidian5.Notice(res.message);
+        new import_obsidian6.Notice(res.message);
       }
       return;
     }
@@ -16764,7 +17301,7 @@ var ConnectionController = class {
         this.applyOwnershipToEditorView(view, "normal");
       }
       this.controllerCallbacks.onInteractionModeChanged?.();
-      new import_obsidian5.Notice("Could not start Connect Mode: editor protection could not be verified.");
+      new import_obsidian6.Notice("Could not start Connect Mode: editor protection could not be verified.");
       return;
     }
     this.clearBlurTimerForView(view);
@@ -16783,7 +17320,7 @@ var ConnectionController = class {
       });
     } catch {
       this.cancel("ownership-failed", false);
-      new import_obsidian5.Notice("Could not start Connect Mode: selection update failed.");
+      new import_obsidian6.Notice("Could not start Connect Mode: selection update failed.");
       return;
     }
     if (info.markdownView) {
@@ -16800,7 +17337,7 @@ var ConnectionController = class {
     this.recordDiagnosticEvent("toolbar:start", view);
     const info = this.resolveViewInfo(view);
     if (!info.markdownView || !info.documentId || !info.isLivePreview) {
-      new import_obsidian5.Notice("Connect Mode only works in Live Preview mode.");
+      new import_obsidian6.Notice("Connect Mode only works in Live Preview mode.");
       return;
     }
     const sel = view.state.selection.main;
@@ -16829,7 +17366,7 @@ var ConnectionController = class {
     });
     const res = this.machine.selectStyle(presetToConnectStyle(preset), docText, (f, t) => rangeWithinExcludedContext(f, t, view.state));
     if (!res.ok) {
-      new import_obsidian5.Notice(res.message);
+      new import_obsidian6.Notice(res.message);
       return;
     }
     const presets = this.getSettings().presets ?? [];
@@ -16862,7 +17399,7 @@ var ConnectionController = class {
     const presets = this.getSettings().presets ?? [];
     const res = this.machine.applyMarginBoxRecommendation(docText, presets, (f, t) => rangeWithinExcludedContext(f, t, view.state));
     if (!res.ok) {
-      new import_obsidian5.Notice(res.message);
+      new import_obsidian6.Notice(res.message);
       return;
     }
     const toolbar = this.ensureToolbarForView(view);
@@ -16966,7 +17503,7 @@ var ConnectionController = class {
         }
         this.syncToolbarForView(view);
       }
-      new import_obsidian5.Notice(result.message);
+      new import_obsidian6.Notice(result.message);
       return;
     }
     if (result.mutationOutcome?.threw) {
@@ -16983,11 +17520,11 @@ var ConnectionController = class {
     this.onArrowInserted({ id: result.arrowId, isBox: result.isBox });
     this.evaluateDiagnosticsForEditor(view);
     if (!transition.ok && transition.connected) {
-      new import_obsidian5.Notice(`Connected arrow: ${result.arrowId} (note updated; editor mode restore pending recovery)`);
+      new import_obsidian6.Notice(`Connected arrow: ${result.arrowId} (note updated; editor mode restore pending recovery)`);
     } else if (result.mutationOutcome?.threw) {
-      new import_obsidian5.Notice(`Connected arrow: ${result.arrowId} (note updated; host dispatch reported an error)`);
+      new import_obsidian6.Notice(`Connected arrow: ${result.arrowId} (note updated; host dispatch reported an error)`);
     } else if (notifySuccess) {
-      new import_obsidian5.Notice(`Connected arrow: ${result.arrowId}`);
+      new import_obsidian6.Notice(`Connected arrow: ${result.arrowId}`);
     }
   }
   commitReconnectOnActiveView(notifySuccess, fromPendingReadWait = false) {
@@ -17106,7 +17643,7 @@ var ConnectionController = class {
         }
         this.syncToolbarForView(view);
       }
-      new import_obsidian5.Notice(result.message);
+      new import_obsidian6.Notice(result.message);
       return;
     }
     if (result.mutationOutcome?.threw) {
@@ -17124,13 +17661,13 @@ var ConnectionController = class {
     this.controllerCallbacks.onInteractionModeChanged?.();
     if (!transition.ok && transition.connected) {
       const actionLabel = result.mode === "attach-missing" ? `Attached endpoint for "${result.arrowId}"` : result.mode === "reselect-unclosed-box" ? `Repaired box "${result.arrowId}"` : `Reconnected ${result.role} of "${result.arrowId}"`;
-      new import_obsidian5.Notice(`${actionLabel} (note updated; editor mode restore pending recovery)`);
+      new import_obsidian6.Notice(`${actionLabel} (note updated; editor mode restore pending recovery)`);
     } else if (result.mutationOutcome?.threw) {
       const actionLabel = result.mode === "attach-missing" ? `Attached endpoint for "${result.arrowId}"` : result.mode === "reselect-unclosed-box" ? `Repaired box "${result.arrowId}"` : `Reconnected ${result.role} of "${result.arrowId}"`;
-      new import_obsidian5.Notice(`${actionLabel} (note updated; host dispatch reported an error)`);
+      new import_obsidian6.Notice(`${actionLabel} (note updated; host dispatch reported an error)`);
     } else if (notifySuccess) {
       const msg = result.mode === "attach-missing" ? `Attached endpoint for "${result.arrowId}"` : result.mode === "reselect-unclosed-box" ? `Repaired box "${result.arrowId}"` : `Reconnected ${result.role} of "${result.arrowId}"`;
-      new import_obsidian5.Notice(msg);
+      new import_obsidian6.Notice(msg);
     }
   }
   clearSelectionState() {
@@ -17152,7 +17689,7 @@ var ConnectionController = class {
     if (state.status === "source_selected" || state.status === "reconnecting") {
       return;
     }
-    const mdView = viewOverride ?? this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    const mdView = viewOverride ?? this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
     if (!mdView || this.getEffectiveOwnership(mdView) !== "connection_browse")
       return;
     const applyPick = (pick) => {
@@ -17168,7 +17705,7 @@ var ConnectionController = class {
     }
     const docText = this.getMarkdownViewText(mdView);
     const report = this.resolveSnapshotForMdView(mdView, docText).diagnosticsReport;
-    const menu = new import_obsidian5.Menu();
+    const menu = new import_obsidian6.Menu();
     for (const candidate of matches) {
       const group = report.groups.find((g) => g.arrowId === candidate.arrowId);
       const endCount = group?.ends.length ?? 0;
@@ -17190,7 +17727,7 @@ var ConnectionController = class {
     if (state.status === "source_selected" || state.status === "reconnecting") {
       return;
     }
-    const mdView = viewOverride ?? this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    const mdView = viewOverride ?? this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
     if (!mdView || this.getEffectiveOwnership(mdView) !== "connection_browse")
       return;
     if (state.status === "selected" && state.arrowId === detail.arrowId && state.branchOrdinal === detail.branchOrdinal) {
@@ -17211,7 +17748,7 @@ var ConnectionController = class {
       isReadingView
     });
     if (!res.ok) {
-      new import_obsidian5.Notice(res.message);
+      new import_obsidian6.Notice(res.message);
       return false;
     }
     this.activeSelectedMarkdownView = mdView;
@@ -17225,7 +17762,7 @@ var ConnectionController = class {
     return true;
   }
   handleSelectAtCursorCommand(editor) {
-    const mdView = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    const mdView = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
     if (!mdView)
       return;
     const docText = editor.getValue();
@@ -17234,14 +17771,14 @@ var ConnectionController = class {
     const cachedSnap = cm?.state && cm.state.doc.toString() === docText ? getCachedLivePreviewScan(cm.state)?.snapshot : void 0;
     const ids = findAllArrowIdsAtOffset(docText, offset, cachedSnap);
     if (ids.length === 0) {
-      new import_obsidian5.Notice("No arrow found at cursor.");
+      new import_obsidian6.Notice("No arrow found at cursor.");
       return;
     }
     if (ids.length === 1) {
       this.selectConnectionInView(mdView, ids[0], null);
       return;
     }
-    const menu = new import_obsidian5.Menu();
+    const menu = new import_obsidian6.Menu();
     for (const id of ids) {
       menu.addItem((item) => {
         item.setTitle(`Select arrow: ${id}`).onClick(() => {
@@ -17253,10 +17790,10 @@ var ConnectionController = class {
     menu.showAtPosition({ x: coords?.left ?? 160, y: coords?.bottom ?? 160 });
   }
   handleReconnectCommand(editor, role) {
-    const mdView = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    const mdView = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
     const cm = editor.cm;
     if (!mdView || !cm) {
-      new import_obsidian5.Notice("Reconnect is only available in Live Preview.");
+      new import_obsidian6.Notice("Reconnect is only available in Live Preview.");
       return;
     }
     const state = this.machine.getState();
@@ -17273,7 +17810,7 @@ var ConnectionController = class {
     const cachedSnap = cm.state && cm.state.doc.toString() === docText ? getCachedLivePreviewScan(cm.state)?.snapshot : void 0;
     const ids = findAllArrowIdsAtOffset(docText, offset, cachedSnap);
     if (ids.length === 0) {
-      new import_obsidian5.Notice("Place cursor inside or select an arrow first.");
+      new import_obsidian6.Notice("Place cursor inside or select an arrow first.");
       return;
     }
     if (ids.length === 1) {
@@ -17286,7 +17823,7 @@ var ConnectionController = class {
       }
       return;
     }
-    const menu = new import_obsidian5.Menu();
+    const menu = new import_obsidian6.Menu();
     for (const id of ids) {
       menu.addItem((item) => {
         item.setTitle(`Reconnect ${role}: ${id}`).onClick(() => {
@@ -17310,7 +17847,7 @@ var ConnectionController = class {
     const offset = this.machine.nextJumpOffset();
     if (offset === null)
       return;
-    const mdView = this.activeSelectedMarkdownView ?? this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    const mdView = this.activeSelectedMarkdownView ?? this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
     if (!mdView)
       return;
     if (state.isReadingView) {
@@ -17346,7 +17883,7 @@ var ConnectionController = class {
     const state = this.machine.getState();
     if (state.status !== "selected")
       return;
-    const mdView = this.activeSelectedMarkdownView ?? this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    const mdView = this.activeSelectedMarkdownView ?? this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
     if (!mdView)
       return;
     const docText = this.getMarkdownViewText(mdView);
@@ -17358,7 +17895,7 @@ var ConnectionController = class {
       snapshot: liveSnap
     });
     if (!resolved.group || !resolved.valid || resolved.branches.length === 0) {
-      new import_obsidian5.Notice(`Cannot move target: repair "${state.arrowId}" structure first.`);
+      new import_obsidian6.Notice(`Cannot move target: repair "${state.arrowId}" structure first.`);
       return;
     }
     if (state.branchOrdinal !== null) {
@@ -17368,7 +17905,7 @@ var ConnectionController = class {
         blockInfo: liveSnap.blockInfo,
         snapshot: liveSnap
       }).valid) {
-        new import_obsidian5.Notice("Selected branch is stale; re-select the target.");
+        new import_obsidian6.Notice("Selected branch is stale; re-select the target.");
         this.selectConnectionInView(mdView, state.arrowId, null);
         return;
       }
@@ -17379,7 +17916,7 @@ var ConnectionController = class {
       this.enterReconnectFlow(state.arrowId, "target", 0);
       return;
     }
-    const menu = new import_obsidian5.Menu();
+    const menu = new import_obsidian6.Menu();
     resolved.branches.forEach((b, idx) => {
       const snippet = this.describeBranchSnippet(docText, b);
       menu.addItem((item) => {
@@ -17391,15 +17928,15 @@ var ConnectionController = class {
     menu.showAtPosition({ x: 180, y: 180 });
   }
   enterReconnectFlow(arrowId, role, branchOrdinal, mode = "reconnect-endpoint", unclosedToken = null) {
-    const mdView = this.activeSelectedMarkdownView ?? this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    const mdView = this.activeSelectedMarkdownView ?? this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
     const cm = mdView?.editor?.cm;
     if (!mdView || !cm) {
-      new import_obsidian5.Notice("Switch to Live Preview mode to reconnect endpoints.");
+      new import_obsidian6.Notice("Switch to Live Preview mode to reconnect endpoints.");
       return false;
     }
     const info = this.resolveViewInfo(cm);
     if (!info.isLivePreview || !info.documentId) {
-      new import_obsidian5.Notice("Switch to Live Preview mode to reconnect endpoints.");
+      new import_obsidian6.Notice("Switch to Live Preview mode to reconnect endpoints.");
       return false;
     }
     const docText = cm.state.doc.toString();
@@ -17416,7 +17953,7 @@ var ConnectionController = class {
       originMode
     });
     if (!started.ok) {
-      new import_obsidian5.Notice(started.message);
+      new import_obsidian6.Notice(started.message);
       return false;
     }
     const ownRes = this.applyOwnershipToEditorView(cm, "anchor_select");
@@ -17424,7 +17961,7 @@ var ConnectionController = class {
       this.machine.cancel("ownership-failed");
       this.syncLeafOwnership(mdView, { desiredMode: originMode });
       this.controllerCallbacks.onInteractionModeChanged?.();
-      new import_obsidian5.Notice("Could not start Reconnect: editor protection could not be verified.");
+      new import_obsidian6.Notice("Could not start Reconnect: editor protection could not be verified.");
       return false;
     }
     this.activeView = cm;
@@ -17445,9 +17982,9 @@ var ConnectionController = class {
     const state = this.machine.getState();
     if (state.status !== "selected")
       return;
-    const mdView = this.activeSelectedMarkdownView ?? this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    const mdView = this.activeSelectedMarkdownView ?? this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
     if (!mdView || mdView.getMode() !== "source") {
-      new import_obsidian5.Notice("Switch to Live Preview mode to edit arrows.");
+      new import_obsidian6.Notice("Switch to Live Preview mode to edit arrows.");
       return;
     }
     const arrowId = state.arrowId;
@@ -17458,9 +17995,9 @@ var ConnectionController = class {
     const state = this.machine.getState();
     if (state.status !== "selected")
       return;
-    const mdView = this.activeSelectedMarkdownView ?? this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    const mdView = this.activeSelectedMarkdownView ?? this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
     if (!mdView || mdView.getMode() !== "source") {
-      new import_obsidian5.Notice("Switch to Live Preview mode to delete arrows.");
+      new import_obsidian6.Notice("Switch to Live Preview mode to delete arrows.");
       return;
     }
     const capturedRev = captureAuthoritativeEditorRevision(mdView.editor, mdView);
@@ -17514,21 +18051,21 @@ var ConnectionController = class {
           }
           this.clearSelectionState();
           this.refreshActiveDiagnosticsNow();
-          new import_obsidian5.Notice(`Deleted arrow group: ${state.arrowId}`);
+          new import_obsidian6.Notice(`Deleted arrow group: ${state.arrowId}`);
         } else if (outcome.status === "INDETERMINATE") {
           this.recordDiagnosticEvent("delete-arrow:indeterminate", cmView, buildDeleteMeta(outcome));
           this.clearSelectionState();
           this.refreshActiveDiagnosticsNow();
-          new import_obsidian5.Notice(`Delete outcome for "${state.arrowId}" could not be verified; please review the note.`);
+          new import_obsidian6.Notice(`Delete outcome for "${state.arrowId}" could not be verified; please review the note.`);
         } else if (outcome.reason === "stale-revision" || outcome.reason === "authoritative-identity-changed" || outcome.reason === "ime-composing") {
           this.recordDiagnosticEvent("delete-arrow:not-committed", cmView, buildDeleteMeta(outcome));
           if (outcome.reason !== "ime-composing") {
             this.clearSelectionState();
           }
-          new import_obsidian5.Notice(outcome.reason === "ime-composing" ? "Finish IME composition before deleting arrow." : `Note changed before deleting arrow "${state.arrowId}"; cancelled cleanly.`);
+          new import_obsidian6.Notice(outcome.reason === "ime-composing" ? "Finish IME composition before deleting arrow." : `Note changed before deleting arrow "${state.arrowId}"; cancelled cleanly.`);
         } else {
           this.recordDiagnosticEvent("delete-arrow:not-committed", cmView, buildDeleteMeta(outcome));
-          new import_obsidian5.Notice(`Cannot delete arrow "${state.arrowId}": atomic editor transaction unavailable.`);
+          new import_obsidian6.Notice(`Cannot delete arrow "${state.arrowId}": atomic editor transaction unavailable.`);
         }
       }
       return;
@@ -17539,12 +18076,12 @@ var ConnectionController = class {
         if (revCheck.reason !== "ime-composing") {
           this.clearSelectionState();
         }
-        new import_obsidian5.Notice(revCheck.reason === "ime-composing" ? "Finish IME composition before deleting branch." : `Note changed while delete menu was open; branch delete of "${ref.arrowId}" cancelled cleanly.`);
+        new import_obsidian6.Notice(revCheck.reason === "ime-composing" ? "Finish IME composition before deleting branch." : `Note changed while delete menu was open; branch delete of "${ref.arrowId}" cancelled cleanly.`);
         return;
       }
       const built = buildDeleteBranchChanges(docText, ref, liveSnap);
       if (!built.ok || !built.changes) {
-        new import_obsidian5.Notice(built.message ?? "Cannot delete branch: selection is stale.");
+        new import_obsidian6.Notice(built.message ?? "Cannot delete branch: selection is stale.");
         this.clearSelectionState();
         return;
       }
@@ -17556,25 +18093,25 @@ var ConnectionController = class {
         this.refreshActiveDiagnosticsNow();
         if (built.scope === "group") {
           this.clearSelectionState();
-          new import_obsidian5.Notice(`Deleted arrow group: ${ref.arrowId}`);
+          new import_obsidian6.Notice(`Deleted arrow group: ${ref.arrowId}`);
         } else {
           this.selectConnectionInView(mdView, ref.arrowId, null);
-          new import_obsidian5.Notice(`Deleted Target ${ref.branchOrdinal + 1} of "${ref.arrowId}"`);
+          new import_obsidian6.Notice(`Deleted Target ${ref.branchOrdinal + 1} of "${ref.arrowId}"`);
         }
       } else if (outcome.status === "INDETERMINATE") {
         this.recordDiagnosticEvent("delete-branch:indeterminate", cmView, buildDeleteMeta(outcome));
         this.clearSelectionState();
         this.refreshActiveDiagnosticsNow();
-        new import_obsidian5.Notice(`Branch delete outcome for "${ref.arrowId}" could not be verified; please review the note.`);
+        new import_obsidian6.Notice(`Branch delete outcome for "${ref.arrowId}" could not be verified; please review the note.`);
       } else if (outcome.reason === "stale-revision" || outcome.reason === "authoritative-identity-changed" || outcome.reason === "ime-composing") {
         this.recordDiagnosticEvent("delete-branch:not-committed", cmView, buildDeleteMeta(outcome));
         if (outcome.reason !== "ime-composing") {
           this.clearSelectionState();
         }
-        new import_obsidian5.Notice(outcome.reason === "ime-composing" ? "Finish IME composition before deleting branch." : `Note changed before deleting branch of "${ref.arrowId}"; cancelled cleanly.`);
+        new import_obsidian6.Notice(outcome.reason === "ime-composing" ? "Finish IME composition before deleting branch." : `Note changed before deleting branch of "${ref.arrowId}"; cancelled cleanly.`);
       } else {
         this.recordDiagnosticEvent("delete-branch:not-committed", cmView, buildDeleteMeta(outcome));
-        new import_obsidian5.Notice("Cannot delete branch: atomic editor transaction unavailable.");
+        new import_obsidian6.Notice("Cannot delete branch: atomic editor transaction unavailable.");
       }
     };
     const performDeleteGroup = () => {
@@ -17583,7 +18120,7 @@ var ConnectionController = class {
         if (revCheck.reason !== "ime-composing") {
           this.clearSelectionState();
         }
-        new import_obsidian5.Notice(revCheck.reason === "ime-composing" ? "Finish IME composition before deleting arrow group." : `Note changed while delete menu was open; delete of "${state.arrowId}" cancelled cleanly.`);
+        new import_obsidian6.Notice(revCheck.reason === "ime-composing" ? "Finish IME composition before deleting arrow group." : `Note changed while delete menu was open; delete of "${state.arrowId}" cancelled cleanly.`);
         return;
       }
       const changes = buildDeleteArrowChanges(docText, state.arrowId, {
@@ -17597,25 +18134,25 @@ var ConnectionController = class {
           }
           this.clearSelectionState();
           this.refreshActiveDiagnosticsNow();
-          new import_obsidian5.Notice(`Deleted entire arrow group: ${state.arrowId}`);
+          new import_obsidian6.Notice(`Deleted entire arrow group: ${state.arrowId}`);
         } else if (outcome.status === "INDETERMINATE") {
           this.recordDiagnosticEvent("delete-arrow:indeterminate", cmView, buildDeleteMeta(outcome));
           this.clearSelectionState();
           this.refreshActiveDiagnosticsNow();
-          new import_obsidian5.Notice(`Delete outcome for "${state.arrowId}" could not be verified; please review the note.`);
+          new import_obsidian6.Notice(`Delete outcome for "${state.arrowId}" could not be verified; please review the note.`);
         } else if (outcome.reason === "stale-revision" || outcome.reason === "authoritative-identity-changed" || outcome.reason === "ime-composing") {
           this.recordDiagnosticEvent("delete-arrow:not-committed", cmView, buildDeleteMeta(outcome));
           if (outcome.reason !== "ime-composing") {
             this.clearSelectionState();
           }
-          new import_obsidian5.Notice(outcome.reason === "ime-composing" ? "Finish IME composition before deleting arrow group." : `Note changed before deleting arrow group "${state.arrowId}"; cancelled cleanly.`);
+          new import_obsidian6.Notice(outcome.reason === "ime-composing" ? "Finish IME composition before deleting arrow group." : `Note changed before deleting arrow group "${state.arrowId}"; cancelled cleanly.`);
         } else {
           this.recordDiagnosticEvent("delete-arrow:not-committed", cmView, buildDeleteMeta(outcome));
-          new import_obsidian5.Notice(`Cannot delete arrow group "${state.arrowId}": atomic editor transaction unavailable.`);
+          new import_obsidian6.Notice(`Cannot delete arrow group "${state.arrowId}": atomic editor transaction unavailable.`);
         }
       }
     };
-    const menu = new import_obsidian5.Menu();
+    const menu = new import_obsidian6.Menu();
     if (state.branchOrdinal !== null && state.branchOrdinal < resolved.branches.length) {
       const ref = state.branchRef ?? resolved.branches[state.branchOrdinal];
       if (!ref || !validateBranchRefAgainstDoc(docText, ref, {
@@ -17623,7 +18160,7 @@ var ConnectionController = class {
         blockInfo: liveSnap.blockInfo,
         snapshot: liveSnap
       }).valid) {
-        new import_obsidian5.Notice("Selected branch changed; re-select before deleting.");
+        new import_obsidian6.Notice("Selected branch changed; re-select before deleting.");
         this.selectConnectionInView(mdView, state.arrowId, null);
         return;
       }
@@ -17812,7 +18349,7 @@ var ConnectionController = class {
   refreshActiveDiagnosticsNow() {
     if (this.isDestroyed)
       return;
-    const mdView = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    const mdView = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
     if (!mdView) {
       this.activeDocumentDiagnosticsKey = null;
       this.currentStructuralReport = null;
@@ -17857,12 +18394,12 @@ var ConnectionController = class {
       this.app.workspace.iterateAllLeaves((leaf) => {
         if (matched)
           return;
-        if (leaf?.view instanceof import_obsidian5.MarkdownView && leaf.view.containerEl.contains(target)) {
+        if (leaf?.view instanceof import_obsidian6.MarkdownView && leaf.view.containerEl.contains(target)) {
           matched = leaf.view;
         }
       });
     }
-    return matched ?? this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    return matched ?? this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
   }
   getMarkdownDocId(mdView) {
     const leafId = mdView.leaf?.id ?? "leaf";
@@ -17893,16 +18430,16 @@ var ConnectionController = class {
     return analyzeDocumentSnapshot(docText);
   }
   resolveViewInfo(editorView) {
-    const cmLivePreview = Boolean(editorView?.state && typeof editorView.state.field === "function" ? editorView.state.field(import_obsidian5.editorLivePreviewField, false) : false);
+    const cmLivePreview = Boolean(editorView?.state && typeof editorView.state.field === "function" ? editorView.state.field(import_obsidian6.editorLivePreviewField, false) : false);
     let matchedView = null;
-    const active = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    const active = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
     if (active && active.editor?.cm === editorView) {
       matchedView = active;
     } else {
       this.app.workspace.iterateAllLeaves((leaf) => {
         if (matchedView)
           return;
-        if (leaf?.view instanceof import_obsidian5.MarkdownView) {
+        if (leaf?.view instanceof import_obsidian6.MarkdownView) {
           const cm = leaf.view.editor?.cm;
           if (cm === editorView) {
             matchedView = leaf.view;
@@ -17948,6 +18485,14 @@ var ConnectionController = class {
     if (!toolbar) {
       toolbar = new FloatingConnectToolbar(host, view, {
         onStartConnect: (targetView) => this.handleStartFromToolbar(targetView),
+        onAnnotate: (target, kind) => {
+          const info = this.resolveViewInfo(target);
+          if (this.machine.getState().status !== "idle" || !info.isLivePreview || !info.markdownView || !info.documentId || target.state.selection.main.empty)
+            return;
+          if (info.markdownView !== this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView) || this.getInteractionMode(info.markdownView) !== "normal")
+            return;
+          this.controllerCallbacks.onAnnotate?.(info.markdownView.editor, target, kind);
+        },
         onSelectPreset: (preset) => this.handlePresetSelect(preset),
         onUseMarginBox: () => this.handleUseMarginBox(),
         onCommitConnect: () => {
@@ -18009,7 +18554,7 @@ var ConnectionController = class {
 };
 
 // src/main.ts
-var ConnectDiagnosticsModal = class extends import_obsidian6.Modal {
+var ConnectDiagnosticsModal = class extends import_obsidian7.Modal {
   constructor(app, reportText) {
     super(app);
     this.reportText = reportText;
@@ -18026,10 +18571,10 @@ var ConnectDiagnosticsModal = class extends import_obsidian6.Modal {
       text: this.reportText,
       cls: "more-arrows-diagnostics-pre"
     });
-    new import_obsidian6.Setting(contentEl).addButton((btn) => btn.setButtonText("Copy Report").setCta().onClick(async () => {
+    new import_obsidian7.Setting(contentEl).addButton((btn) => btn.setButtonText("Copy Report").setCta().onClick(async () => {
       if (navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(this.reportText);
-        new import_obsidian6.Notice("Diagnostics copied to clipboard.");
+        new import_obsidian7.Notice("Diagnostics copied to clipboard.");
       }
     })).addButton((btn) => btn.setButtonText("Close").onClick(() => this.close()));
   }
@@ -18037,7 +18582,7 @@ var ConnectDiagnosticsModal = class extends import_obsidian6.Modal {
     this.contentEl.empty();
   }
 };
-var ArrowsPlugin = class extends import_obsidian6.Plugin {
+var ArrowsPlugin = class extends import_obsidian7.Plugin {
   constructor() {
     super(...arguments);
     this.lastInsertedArrow = null;
@@ -18052,6 +18597,96 @@ var ArrowsPlugin = class extends import_obsidian6.Plugin {
   }
   async onload() {
     await this.loadSettings();
+    const onBrace = (event) => {
+      const { view, at } = event.detail;
+      const active = this.app.workspace.getActiveViewOfType(import_obsidian7.MarkdownView);
+      if (!active || view.dom !== event.target || view.composing || view.state.readOnly || view.state.selection.ranges.length !== 1)
+        return;
+      const editor = active.editor;
+      const rev = captureAuthoritativeEditorRevision(editor, active);
+      if (rev.cm !== view || rev.docRef !== view.state.doc)
+        return;
+      const item = readAnnotations(rev.docText).find((a) => a.from === at && a.kind === "brace");
+      if (!item)
+        return;
+      const { from, to } = view.state.selection.main;
+      const modal = new import_obsidian7.Modal(this.app);
+      modal.titleEl.setText("Brace Label");
+      const root = modal.contentEl;
+      const field = root.createEl("textarea");
+      field.style.width = "100%";
+      field.rows = 3;
+      field.maxLength = 160;
+      field.placeholder = "\u0E1E\u0E34\u0E21\u0E1E\u0E4C\u0E02\u0E49\u0E2D\u0E04\u0E27\u0E32\u0E21\u0E01\u0E33\u0E01\u0E31\u0E1A";
+      field.value = item.label?.value ?? "";
+      let align = item.align;
+      if (ownBraceLine(rev.docText, item)) {
+        let refresh = function() {
+          buttons.forEach((el, side) => {
+            el.classList.toggle("mod-cta", side === align);
+            el.setAttribute("aria-pressed", String(side === align));
+          });
+        };
+        const setting = new import_obsidian7.Setting(root).setName("\u0E08\u0E31\u0E14\u0E41\u0E19\u0E27\u0E17\u0E31\u0E49\u0E07\u0E01\u0E25\u0E38\u0E48\u0E21");
+        const options = [["left", "\u0E0B\u0E49\u0E32\u0E22"], ["center", "\u0E01\u0E25\u0E32\u0E07"], ["right", "\u0E02\u0E27\u0E32"]];
+        const buttons = /* @__PURE__ */ new Map();
+        for (const [side, name] of options)
+          setting.addButton((b) => {
+            buttons.set(side, b.buttonEl);
+            b.setButtonText(name).onClick(() => {
+              align = side;
+              refresh();
+            });
+          });
+        refresh();
+      }
+      const save = (input) => {
+        if (this.app.workspace.getActiveViewOfType(import_obsidian7.MarkdownView) !== active || active.editor !== editor || view.state.doc !== rev.docRef || view.state.readOnly || view.composing) {
+          modal.close();
+          new import_obsidian7.Notice("\u0E42\u0E19\u0E49\u0E15\u0E40\u0E1B\u0E25\u0E35\u0E48\u0E22\u0E19\u0E41\u0E25\u0E49\u0E27 \u0E01\u0E23\u0E38\u0E13\u0E32\u0E40\u0E25\u0E37\u0E2D\u0E01\u0E43\u0E2B\u0E21\u0E48");
+          return;
+        }
+        const changes = planBraceLabel(rev.docText, at, input, align);
+        if (!changes)
+          return new import_obsidian7.Notice("\u0E43\u0E0A\u0E49\u0E02\u0E49\u0E2D\u0E04\u0E27\u0E32\u0E21\u0E18\u0E23\u0E23\u0E21\u0E14\u0E32\u0E44\u0E21\u0E48\u0E40\u0E01\u0E34\u0E19 160 \u0E15\u0E31\u0E27\u0E2D\u0E31\u0E01\u0E29\u0E23");
+        if (!changes.length) {
+          modal.close();
+          return;
+        }
+        const outcome = applyAtomicTextChangesWithOutcome(editor, changes, {
+          expectedCm: view,
+          expectedDocumentId: rev.documentId,
+          getDocumentId: rev.getDocumentId,
+          expectedDocRef: rev.docRef,
+          expectedDocText: rev.docText,
+          requireNotComposing: true
+        });
+        modal.close();
+        if (outcome.status !== "COMMITTED")
+          new import_obsidian7.Notice("\u0E15\u0E23\u0E27\u0E08\u0E2A\u0E2D\u0E1A\u0E42\u0E19\u0E49\u0E15\u0E01\u0E48\u0E2D\u0E19\u0E25\u0E2D\u0E07\u0E2D\u0E35\u0E01\u0E04\u0E23\u0E31\u0E49\u0E07");
+      };
+      if (!item.label) {
+        if (from < to && !rangeWithinExcludedContext(from, to, view.state) && planBraceLabel(rev.docText, at, { from, to })) {
+          new import_obsidian7.Setting(root).setName(rev.docText.slice(from, to)).setDesc("\u0E02\u0E49\u0E2D\u0E04\u0E27\u0E32\u0E21\u0E08\u0E30\u0E16\u0E39\u0E01\u0E22\u0E49\u0E32\u0E22\u0E2D\u0E2D\u0E01\u0E08\u0E32\u0E01\u0E15\u0E33\u0E41\u0E2B\u0E19\u0E48\u0E07\u0E40\u0E14\u0E34\u0E21").addButton((b) => b.setButtonText("\u0E22\u0E49\u0E32\u0E22\u0E21\u0E32\u0E40\u0E1B\u0E47\u0E19 Label").onClick(() => {
+            save({ from, to });
+          }));
+        } else
+          root.createEl("p", { text: "\u0E2B\u0E32\u0E01\u0E15\u0E49\u0E2D\u0E07\u0E01\u0E32\u0E23\u0E22\u0E49\u0E32\u0E22\u0E02\u0E49\u0E2D\u0E04\u0E27\u0E32\u0E21 \u0E43\u0E2B\u0E49\u0E40\u0E25\u0E37\u0E2D\u0E01\u0E02\u0E49\u0E2D\u0E04\u0E27\u0E32\u0E21\u0E18\u0E23\u0E23\u0E21\u0E14\u0E32\u0E43\u0E19\u0E1A\u0E23\u0E23\u0E17\u0E31\u0E14\u0E2D\u0E37\u0E48\u0E19\u0E01\u0E48\u0E2D\u0E19 \u0E41\u0E25\u0E49\u0E27\u0E41\u0E15\u0E30 \u2295" });
+      }
+      const actions = new import_obsidian7.Setting(root);
+      if (item.label)
+        actions.addButton((b) => b.setButtonText("\u0E25\u0E1A\u0E1B\u0E49\u0E32\u0E22").onClick(() => {
+          save("");
+        }));
+      actions.addButton((b) => b.setButtonText("\u0E22\u0E01\u0E40\u0E25\u0E34\u0E01").onClick(() => modal.close())).addButton((b) => b.setButtonText("\u0E1A\u0E31\u0E19\u0E17\u0E36\u0E01").setCta().onClick(() => {
+        save(field.value.trim() && field.value !== item.label?.value ? field.value : null);
+      }));
+      modal.open();
+      if (from === to || item.label)
+        field.focus();
+    };
+    document.addEventListener("ma-brace-edit", onBrace);
+    this.register(() => document.removeEventListener("ma-brace-edit", onBrace));
     this.addSettingTab(new ArrowsSettingTab(this.app, this));
     this.connectionController = new ConnectionController(this.app, () => this.settings, (info) => {
       this.lastInsertedArrow = info;
@@ -18059,6 +18694,27 @@ var ArrowsPlugin = class extends import_obsidian6.Plugin {
       onDiagnosticsChanged: (visible) => {
         this.latestVisibleDiagnostics = visible;
         this.updatePassiveDiagnosticsIndicators();
+      },
+      onAnnotate: (editor, view, kind) => {
+        const rev = captureAuthoritativeEditorRevision(editor, this.app.workspace.getActiveViewOfType(import_obsidian7.MarkdownView));
+        const { from, to } = view.state.selection.main;
+        if (rev.cm !== view || view.state.doc !== rev.docRef || view.composing || view.state.readOnly || view.state.selection.ranges.length !== 1)
+          return;
+        const change = rangeWithinExcludedContext(from, to, view.state) ? null : planAnnotation(rev.docText, from, to, kind);
+        if (!change) {
+          new import_obsidian7.Notice("Select plain text in one paragraph. Box needs a single line.");
+          return;
+        }
+        const outcome = applyAtomicTextChangesWithOutcome(editor, [change], {
+          expectedCm: view,
+          expectedDocumentId: rev.documentId,
+          getDocumentId: rev.getDocumentId,
+          expectedDocRef: rev.docRef,
+          expectedDocText: rev.docText,
+          requireNotComposing: true
+        });
+        if (outcome.status !== "COMMITTED")
+          new import_obsidian7.Notice(outcome.status === "INDETERMINATE" ? "Check the note before retrying." : "Annotation cancelled. Select the text again.");
       },
       onOpenManager: (tab) => {
         this.openConnectionManager(tab);
@@ -18071,7 +18727,7 @@ var ArrowsPlugin = class extends import_obsidian6.Plugin {
         if (getArrowEditInitialState(rev.docText, arrowId, snap)) {
           new QuickInsertArrowModal(this.app, editor, this, "edit", arrowId, rev).open();
         } else {
-          new import_obsidian6.Notice(`Cannot edit "${arrowId}": missing start tag.`);
+          new import_obsidian7.Notice(`Cannot edit "${arrowId}": missing start tag.`);
         }
       },
       onSetExternalSelection: (arrowId) => {
@@ -18088,7 +18744,7 @@ var ArrowsPlugin = class extends import_obsidian6.Plugin {
     ];
     this.registerEditorExtension(this.extensions);
     this.readingViewManager = new ReadingViewArrowsManager(this.app.workspace, () => this.settings);
-    if (!import_obsidian6.Platform.isMobile && typeof this.addStatusBarItem === "function") {
+    if (!import_obsidian7.Platform.isMobile && typeof this.addStatusBarItem === "function") {
       this.statusBarEl = this.addStatusBarItem();
       this.statusBarEl.classList.add("more-arrows-status-bar", "is-hidden");
       this.statusBarEl.addEventListener("click", this.handleStatusBarClick);
@@ -18213,7 +18869,7 @@ var ArrowsPlugin = class extends import_obsidian6.Plugin {
       id: "manage-connections-diagnostics",
       name: "Manage connections & diagnostics",
       checkCallback: (checking) => {
-        const mdView = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
+        const mdView = this.app.workspace.getActiveViewOfType(import_obsidian7.MarkdownView);
         if (!mdView)
           return false;
         if (!checking) {
@@ -18248,7 +18904,7 @@ var ArrowsPlugin = class extends import_obsidian6.Plugin {
       id: "toggle-connection-mode",
       name: "Toggle Connection Mode",
       checkCallback: (checking) => {
-        const mdView = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
+        const mdView = this.app.workspace.getActiveViewOfType(import_obsidian7.MarkdownView);
         if (!mdView)
           return false;
         if (!checking) {
@@ -18300,9 +18956,9 @@ var ArrowsPlugin = class extends import_obsidian6.Plugin {
     }
   }
   openConnectionManager(tab, viewOverride) {
-    const mdView = viewOverride ?? this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
+    const mdView = viewOverride ?? this.app.workspace.getActiveViewOfType(import_obsidian7.MarkdownView);
     if (!mdView) {
-      new import_obsidian6.Notice("Open a Markdown note first.");
+      new import_obsidian7.Notice("Open a Markdown note first.");
       return;
     }
     const initialTab = tab ?? (this.latestVisibleDiagnostics.length > 0 ? "diagnostics" : "connections");
@@ -18317,7 +18973,7 @@ var ArrowsPlugin = class extends import_obsidian6.Plugin {
   refreshHeaderModeToggles() {
     const openMarkdownViews = /* @__PURE__ */ new Set();
     this.app.workspace.iterateAllLeaves((leaf) => {
-      if (leaf?.view instanceof import_obsidian6.MarkdownView) {
+      if (leaf?.view instanceof import_obsidian7.MarkdownView) {
         openMarkdownViews.add(leaf.view);
       }
     });
@@ -18368,7 +19024,7 @@ var ArrowsPlugin = class extends import_obsidian6.Plugin {
     }
     const openMarkdownViews = /* @__PURE__ */ new Set();
     this.app.workspace.iterateAllLeaves((leaf) => {
-      if (leaf?.view instanceof import_obsidian6.MarkdownView) {
+      if (leaf?.view instanceof import_obsidian7.MarkdownView) {
         openMarkdownViews.add(leaf.view);
       }
     });
@@ -18407,7 +19063,7 @@ var ArrowsPlugin = class extends import_obsidian6.Plugin {
     }
   }
   updatePassiveDiagnosticsIndicators() {
-    const mdView = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
+    const mdView = this.app.workspace.getActiveViewOfType(import_obsidian7.MarkdownView);
     const issueCount = this.latestVisibleDiagnostics.length;
     if (this.statusBarEl) {
       if (!mdView || issueCount === 0) {

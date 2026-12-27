@@ -29,6 +29,51 @@ export interface MarginPathOptions {
 	endOffscreen: OffscreenPosition;
 }
 
+/** One bracket spanning all visible fragments of a note annotation. */
+export function buildNoteBrace(x: number, top: number, bottom: number): string | null {
+	if (![x, top, bottom].every(Number.isFinite) || bottom - top < 6) return null;
+	const mid = (top + bottom) / 2;
+	const r = Math.min(5, (bottom - top) / 4);
+	return [
+		`M ${fmt(x)} ${fmt(top)} q ${r} 0 ${r} ${r}`,
+		`V ${fmt(mid - r)} q 0 ${r} ${r} ${r}`,
+		`q -${r} 0 -${r} ${r} V ${fmt(bottom - r)} q 0 ${r} -${r} ${r}`
+	].join(" ");
+}
+
+interface MarginBranch {
+	groupKey: string;
+	startPoint: Point;
+	endPoint: Point;
+	startOffscreen: OffscreenPosition;
+	endOffscreen: OffscreenPosition;
+}
+
+// Branches sharing a visual row would otherwise draw identical paths and hitboxes.
+// Retain the source trunk and each branch's identity; fan tips only within that row.
+export function marginBranchTips(items: MarginBranch[]): Map<MarginBranch, Point> {
+	const rows = new Map<string, MarginBranch[]>();
+	for (const item of items) {
+		if (item.startOffscreen || item.endOffscreen) continue;
+		const key = JSON.stringify([item.groupKey, Math.round(item.startPoint.y), Math.round(item.endPoint.y)]);
+		const group = rows.get(key) ?? [];
+		group.push(item);
+		rows.set(key, group);
+	}
+	const tips = new Map<MarginBranch, Point>();
+	for (const group of rows.values()) {
+		if (group.length < 2) continue;
+		const first = group[0];
+		const dy = first.endPoint.y - first.startPoint.y;
+		if (Math.abs(dy) < 12) continue;
+		group.forEach((item, i) => {
+			const shift = Math.sign(dy) * (i / (group.length - 1) - 0.5) * 9;
+			tips.set(item, { x: item.endPoint.x, y: item.endPoint.y + shift });
+		});
+	}
+	return tips;
+}
+
 export interface MarginTrackItem {
 	key: string;
 	minY: number;
@@ -250,7 +295,7 @@ export function buildMarginArrowPath(
 	if (availableGutter >= 60) {
 		desiredDepth = 18 + clampedTrack * 3.5;
 	} else {
-		const minDepth = Math.min(9, availableGutter * 0.42);
+		const minDepth = Math.min(14, availableGutter * 0.55);
 		desiredDepth = minDepth + (clampedTrack / 30) * Math.max(0, availableGutter - minDepth);
 	}
 
@@ -417,6 +462,92 @@ export function buildStraightArrowPath(
 	};
 }
 
+export interface RoutingBounds {
+	contentLeft: number;
+	contentRight: number;
+	minSafeX: number;
+	maxSafeX: number;
+}
+
+// Parametric segment clipping. Include clearance for the stroke and rounded bends.
+function crossesText(a: Point, b: Point, rows: readonly Rect[]): boolean {
+	for (const r of rows) {
+		const l = r.left - 2, h = r.right + 2, top = r.top - 2, bottom = r.bottom + 2;
+		if (Math.max(a.x,b.x) < l || Math.min(a.x,b.x) > h ||
+			Math.max(a.y,b.y) < top || Math.min(a.y,b.y) > bottom) continue;
+		if (a.x === b.x || a.y === b.y) return true;
+		const x1 = (l-a.x)/(b.x-a.x), x2 = (h-a.x)/(b.x-a.x);
+		const y1 = (top-a.y)/(b.y-a.y), y2 = (bottom-a.y)/(b.y-a.y);
+		if (Math.max(0, Math.min(x1,x2), Math.min(y1,y2)) <=
+			Math.min(1, Math.max(x1,x2), Math.max(y1,y2))) return true;
+	}
+	return false;
+}
+
+/** A null result retains the host's existing direct/track path. Never change endpoint order. */
+export function routeBoxPair(
+	a: Rect, b: Rect, bounds: RoutingBounds, rows: readonly Rect[], margin: boolean, branch = 0
+): GeneratedArrowPath | null {
+	const ax = (a.left+a.right)/2, bx = (b.left+b.right)/2;
+	const ay = (a.top+a.bottom)/2, by = (b.top+b.bottom)/2;
+	const sameRow = Math.abs(ay-by) < Math.min(a.height,b.height) * 0.55;
+	if (margin && !sameRow) return null;
+	const direct = computeTrimmedStraightEndpoints(a,b,true,true);
+	if (!margin && direct && !crossesText(direct.start,direct.end,rows)) return null;
+	const occupied = [a,b,...rows];
+	const lift = 13 + Math.min(branch,3)*4;
+	let best: GeneratedArrowPath | null = null;
+	let cost = Infinity;
+	const consider = (points: Point[]) => {
+		let length = 0, longest = 0;
+		let labelPoint = points[0];
+		for (let i=1; i<points.length; i++) {
+			const p = points[i-1], q = points[i];
+			const distance = Math.hypot(q.x-p.x,q.y-p.y);
+			if (distance < 1 || Math.min(p.x,q.x) < bounds.minSafeX ||
+				Math.max(p.x,q.x) > bounds.maxSafeX || crossesText(p,q,occupied)) return;
+			length += distance;
+			if (distance > longest) {
+				longest = distance;
+				labelPoint = { x: (p.x+q.x)/2, y: (p.y+q.y)/2 };
+			}
+		}
+		const score = length + points.length*3;
+		if (score >= cost) return;
+		const d = buildRoundedPolylinePath(points, 5);
+		if (d) { best = {d,labelPoint}; cost = score; }
+	};
+	if (sameRow) {
+		for (const sign of branch % 2 ? [1,-1] : [-1,1]) {
+			const sy = sign < 0 ? a.top : a.bottom;
+			const ty = sign < 0 ? b.top : b.bottom;
+			for (const height of [lift, 10]) {
+				const rail = (sign < 0 ? Math.min(sy,ty) : Math.max(sy,ty)) + sign*height;
+				consider([{x:ax,y:sy+sign*3},{x:ax,y:rail},{x:bx,y:rail},{x:bx,y:ty+sign*3}]);
+				if (best) return best;
+			}
+		}
+	}
+	// Each endpoint may leave sideways or via the free space above/below its visual row.
+	for (const side of [-1,1]) {
+		const x = side < 0 ? Math.max(bounds.minSafeX,Math.min(bounds.contentLeft,a.left,b.left)-16) :
+			Math.min(bounds.maxSafeX,Math.max(bounds.contentRight,a.right,b.right)+16);
+		const ports = (r: Rect, cx: number, cy: number) => [
+			[{x:side < 0 ? r.left-3 : r.right+3,y:cy},{x,y:cy}],
+			[{x:cx,y:r.top-3},{x:cx,y:r.top-lift},{x,y:r.top-lift}],
+			[{x:cx,y:r.bottom+3},{x:cx,y:r.bottom+lift},{x,y:r.bottom+lift}],
+			[{x:cx,y:r.top-3},{x:cx,y:r.top-10},{x,y:r.top-10}],
+			[{x:cx,y:r.bottom+3},{x:cx,y:r.bottom+10},{x,y:r.bottom+10}]
+		].filter(ps => (x-ps[0].x)*side >= 7 && ps.every((p,i) => !i || !crossesText(ps[i-1],p,occupied)));
+		const starts = ports(a,ax,ay), ends = ports(b,bx,by);
+		for (const s of starts) for (const t of ends) {
+			if (Math.abs(s[s.length-1].y-t[t.length-1].y) < 8) continue;
+			consider([...s,...t.slice().reverse()]);
+		}
+	}
+	return best;
+}
+
 /**
  * Build a diagonal arrow SVG path that attaches cleanly to element perimeters,
  * confines short-hop curves to the inter-paragraph gap, and routes multi-line jumps
@@ -559,7 +690,7 @@ export function buildDiagonalArrowPath(input: DiagonalRouteInput): GeneratedArro
 		}
 		routeX = Math.min(input.maxSafeX, baseLane + multiIndex * laneStep);
 	} else {
-		const baseLane = input.contentRight + Math.min(10, rightGutter * 0.5);
+		const baseLane = input.contentRight + Math.min(7, rightGutter * 0.5);
 		routeX = Math.min(input.maxSafeX, Math.max(baseLane, minRouteX));
 		const clearAnchorX = Math.max(input.startRect.right + 8, input.endRect.right + 8);
 		if (clearAnchorX <= input.maxSafeX) {
@@ -622,13 +753,13 @@ export function buildDiagonalArrowPath(input: DiagonalRouteInput): GeneratedArro
 			const rawGap = !hasWrappedBelow && lineRect !== null
 				? lineRect.bottom + 4 + multiOffset
 				: rect.bottom + 4 + multiOffset;
-			gapY = Math.max(rawGap, edgeY + 3);
+			gapY = Math.max(rawGap, edgeY + (isStart ? 3 : 7));
 		} else {
 			edgeY = rect.top - edgePad;
 			const rawGap = !hasWrappedAbove && lineRect !== null
 				? lineRect.top - 4 - multiOffset
 				: rect.top - 4 - multiOffset;
-			gapY = Math.min(rawGap, edgeY - 3);
+			gapY = Math.min(rawGap, edgeY - (isStart ? 3 : 7));
 		}
 
 		const edgePt: Point = { x: cx, y: edgeY };

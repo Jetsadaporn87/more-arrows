@@ -635,3 +635,154 @@ body.is-mobile .more-arrows-selected-btn {
     justify-content: flex-end;
     gap: 8px;
 }
+
+/* Portable inline annotations. Keep the opening/closing syntax editable in source mode. */
+.ma-note-box {
+    outline: 1.5px solid var(--interactive-accent);
+    outline-offset: 1px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--interactive-accent) 8%, transparent);
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+}
+.cm-html-embed .ma-note-brace {
+    white-space: pre-line;
+}
+
+.more-arrows-connect-presets.ma-compact:not(.ma-expanded) .more-arrows-preset-chip:not(.is-active) {
+    display: none;
+}
+.more-arrows-connect-presets.ma-compact .more-arrows-preset-chip.is-active::after {
+    content: "▾";
+}
+.more-arrows-connect-presets.ma-expanded .more-arrows-preset-chip.is-active::after {
+    content: "▴";
+}
+
+.ma-note-brace {
+    margin-inline-end: 15px;
+    background: color-mix(in srgb, var(--interactive-accent) 6%, transparent);
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+}
+
+/* Floating controls size independently of the status line. */
+.more-arrows-connect-dock,
+.more-arrows-connect-dock.is-mobile-dock {
+    width: max-content;
+    box-sizing: border-box;
+    flex-flow: row wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+}
+
+.more-arrows-connect-dock > * {
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+}
+
+.more-arrows-connect-dock .more-arrows-connect-status {
+    flex: 1 0 100%;
+    justify-content: center;
+    gap: 3px 8px;
+    overflow-wrap: anywhere;
+}
+
+.more-arrows-connect-status > span:not(:empty),
+.more-arrows-connect-dock :is(.more-arrows-connect-actions, .more-arrows-selected-actions, .more-arrows-connect-presets),
+.more-arrows-connect-pill {
+    background: var(--background-primary);
+    background: linear-gradient(165deg, #ffffff12, transparent 70%), color-mix(in srgb, var(--background-primary) 87%, transparent);
+    backdrop-filter: blur(22px) saturate(155%);
+    -webkit-backdrop-filter: blur(22px) saturate(155%);
+    border: 1px solid var(--background-modifier-border-hover);
+    box-shadow: inset 0 1px #ffffff26, 0 4px 16px #0002;
+    border-radius: 24px;
+}
+
+.more-arrows-connect-status > span:not(:empty) {
+    padding: 4px 12px;
+    max-width: min(100%, 42ch);
+    box-sizing: border-box;
+    text-align: center;
+    font-size: var(--font-ui-smaller);
+}
+
+.more-arrows-connect-dock :is(.more-arrows-connect-actions, .more-arrows-selected-actions, .more-arrows-connect-presets) {
+    flex: 0 1 auto;
+    width: max-content;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 3px;
+    padding: 4px;
+}
+
+.more-arrows-connect-dock :is(button, .more-arrows-preset-chip) {
+    border-radius: 999px;
+    min-height: 34px;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    white-space: normal;
+    height: auto;
+}
+
+body.is-mobile .more-arrows-connect-dock :is(button, .more-arrows-preset-chip),
+body.is-mobile .more-arrows-connect-pill .more-arrows-connect-btn {
+    min-height: 44px;
+    min-width: 44px;
+}
+
+.more-arrows-connect-pill {
+    gap: 4px;
+}
+
+.more-arrows-connect-pill button[hidden] {
+    display: none !important;
+}
+
+.more-arrows-connect-pill .more-arrows-box-btn {
+    background: var(--background-modifier-hover);
+    color: var(--text-normal);
+}
+
+/* iPhone QA: reserve the accessory row while the editor has focus. */
+@supports (-webkit-touch-callout: none) {
+    body.is-mobile:has(.cm-content:focus) :is(.more-arrows-connect-pill, .more-arrows-connect-dock).is-mobile-dock {
+        margin-bottom: 56px;
+    }
+}
+
+.ma-brace-control, .ma-brace-label {
+    display: inline-block;
+    vertical-align: middle;
+    margin-inline-start: 5px;
+    color: var(--interactive-accent);
+    font-size: .94em;
+    line-height: 1.35;
+    max-width: 45%;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+}
+.ma-brace-control { cursor: pointer; user-select: none; touch-action: manipulation; }
+.ma-brace-add { width: 26px; text-align: center; font-size: 19px; line-height: 24px; }
+.ma-brace-control:hover, .ma-brace-control:focus-visible {
+    background: var(--background-modifier-hover);
+    border-radius: 6px;
+}
+
+/* Obsidian may render its own HTML widget ahead of our editable label. */
+.cm-line .cm-html-embed:has(> .ma-brace-label):has(+ .cm-widgetBuffer + .cm-widgetBuffer + .ma-brace-control),
+.cm-line .cm-html-embed:has(> .ma-brace-label):has(+ .ma-brace-control) {
+    display: none;
+}
+
+.ma-note-brace:is(.ma-align-center, .ma-align-right) {
+    position: relative;
+    left: var(--ma-group-x, 0px);
+}
