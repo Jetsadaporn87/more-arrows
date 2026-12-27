@@ -87,7 +87,7 @@ export class ArrowsManager {
 	drawArrows(arrowIdentifierCollections: ArrowIdentifierCollection[]) {
 		const origin = this.getHostOrigin();
 		const config = getArrowConfigFromView(this.view);
-		const routeLiveBoxes = visibleBoxRouter(this.view.contentDOM, origin);
+		const routeLiveBoxes = visibleBoxRouter(this.view.contentDOM, origin, config.incrementalRouting !== false);
 		const specs: ArrowRenderSpec[] = [];
 		const boxSpecs: BoxRenderSpec[] = [];
 		const seenBoxEndpoints = new Set<string>();
@@ -197,7 +197,7 @@ export class ArrowsManager {
 
 				const routed = startBox && endBox &&
 					(arrowType === constants.MARGIN || arrowType === constants.STRAIGHT)
-					? routeLiveBoxes(startBox.geometry, endBox.geometry, arrowType === constants.MARGIN, endIndex)
+					? routeLiveBoxes(startBox.geometry, endBox.geometry, arrowType === constants.MARGIN, endIndex, `${collection.identifier}::${endIndex}`)
 					: null;
 				if (routed) {
 					generated = routed;
@@ -258,7 +258,10 @@ export class ArrowsManager {
 									endBox ? origin : undefined
 								)
 							: undefined;
-						generated = buildDiagonalArrowPath({
+						if (showStartMarker && showEndMarker && !start.arrowData.isBox && !end.arrowData.isBox && config.diagonalArrowStyle === "fluid") {
+							routeLiveBoxes.queue(`${collection.identifier}::${endIndex}`, startRect, endRect);
+						}
+						generated = routeLiveBoxes.diagonal(`${collection.identifier}::${endIndex}`, () => buildDiagonalArrowPath({
 							startRect,
 							endRect,
 							startLineRect,
@@ -273,7 +276,7 @@ export class ArrowsManager {
 							hasInterveningLine,
 							startHasTextToRight,
 							endHasTextToRight
-						});
+						}));
 					}
 				} else {
 					const anchors = this.resolveMarginAnchors(
@@ -407,6 +410,7 @@ export class ArrowsManager {
 
 		const syncBraces = (): void => this.renderer.syncNoteBraces?.(this.svgHost, this.getHostOrigin(), this.view, syncBraces);
 		this.renderer.syncNoteBraces?.(this.svgHost, origin, this.view, syncBraces);
+		routeLiveBoxes.finish(specs, boxSpecs);
 		this.renderer.syncBoxes(boxSpecs);
 		this.renderer.syncArrows(specs, {
 			minSafeX: origin.minSafeX,

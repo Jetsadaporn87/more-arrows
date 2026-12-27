@@ -16,6 +16,7 @@ export interface Rect {
 }
 
 export interface GeneratedArrowPath {
+	routePoints?: readonly Point[];
 	d: string;
 	labelPoint: Point;
 	segmentDx?: number;
@@ -515,7 +516,7 @@ export function routeBoxPair(
 		const score = length + points.length*3;
 		if (score >= cost) return;
 		const d = buildRoundedPolylinePath(points, 5);
-		if (d) { best = {d,labelPoint}; cost = score; }
+		if (d) { best = {d,labelPoint,routePoints:points}; cost = score; }
 	};
 	if (sameRow) {
 		for (const sign of branch % 2 ? [1,-1] : [-1,1]) {

@@ -638,7 +638,7 @@ export class ReadingViewInstance {
 			const visibleTop = previewRect.top - origin.top;
 			const visibleBottom = previewRect.bottom - origin.top;
 			const hostHeight = this.svgHost.scrollHeight;
-			const routeLiveBoxes = visibleBoxRouter(this.svgHost, origin);
+			const routeLiveBoxes = visibleBoxRouter(this.svgHost, origin, settings.incrementalRouting !== false);
 			const specs: ArrowRenderSpec[] = [];
 			const boxSpecs: BoxRenderSpec[] = [];
 			const pendingMargins: PendingRvMarginDraw[] = [];
@@ -1059,7 +1059,7 @@ export class ReadingViewInstance {
 
 					const routed = startIsLive && endIsLive && liveStartBoxGeom && liveEnd?.boxGeom &&
 						(arrowType === constants.MARGIN || arrowType === constants.STRAIGHT)
-						? routeLiveBoxes(liveStartBoxGeom, liveEnd.boxGeom, arrowType === constants.MARGIN, endIndex)
+						? routeLiveBoxes(liveStartBoxGeom, liveEnd.boxGeom, arrowType === constants.MARGIN, endIndex, `rv::${id}::${endIndex}`)
 						: null;
 					if (routed) {
 						generated = routed;
@@ -1111,7 +1111,10 @@ export class ReadingViewInstance {
 									endIsLive && liveEnd?.boxGeom ? origin : undefined
 								)
 							: undefined;
-						generated = buildDiagonalArrowPath({
+						if (startIsLive && endIsLive && !effectiveStartData.isBox && !endArrowData.isBox && settings.diagonalArrowStyle === "fluid") {
+								routeLiveBoxes.queue(`rv::${id}::${endIndex}`, resolvedStartRect, resolvedEndRect);
+							}
+							generated = routeLiveBoxes.diagonal(`rv::${id}::${endIndex}`, () => buildDiagonalArrowPath({
 							startRect: resolvedStartRect,
 							endRect: resolvedEndRect,
 							startLineRect,
@@ -1126,7 +1129,7 @@ export class ReadingViewInstance {
 							hasInterveningLine,
 							startHasTextToRight,
 							endHasTextToRight
-						});
+						}));
 					} else {
 						let textLeft = cached?.textLeft ?? origin.contentLeft;
 						textLeft = Math.min(textLeft, origin.contentLeft);
@@ -1259,6 +1262,7 @@ export class ReadingViewInstance {
 			}
 
 			this.renderer.syncNoteBraces?.(this.svgHost, origin, undefined, this.syncBraceLayout);
+			routeLiveBoxes.finish(specs, boxSpecs);
 			this.renderer.syncBoxes(boxSpecs);
 			this.renderer.syncArrows(specs, {
 				minSafeX: origin.minSafeX,

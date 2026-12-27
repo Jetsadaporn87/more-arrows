@@ -186,6 +186,12 @@ var ArrowsSettingTab = class extends import_obsidian.PluginSettingTab {
       await this.plugin.saveSettings();
       this.plugin.refreshHeaderManagerActions?.();
     }));
+    new import_obsidian.Setting(containerEl).setName("Native Incremental Router (\u0E17\u0E14\u0E25\u0E2D\u0E07)").setDesc("\u0E08\u0E33\u0E40\u0E2A\u0E49\u0E19\u0E01\u0E23\u0E2D\u0E1A\u0E41\u0E25\u0E30\u0E08\u0E31\u0E14\u0E40\u0E2A\u0E49\u0E19\u0E08\u0E38\u0E14\u0E43\u0E19\u0E1A\u0E23\u0E23\u0E17\u0E31\u0E14\u0E40\u0E14\u0E35\u0E22\u0E27\u0E01\u0E31\u0E19\u0E43\u0E2B\u0E49\u0E2B\u0E25\u0E1A\u0E40\u0E2A\u0E49\u0E19\u0E01\u0E23\u0E2D\u0E1A \u0E1B\u0E34\u0E14\u0E40\u0E1E\u0E37\u0E48\u0E2D\u0E43\u0E0A\u0E49\u0E23\u0E30\u0E1A\u0E1A\u0E40\u0E14\u0E34\u0E21").addToggle((toggle) => toggle.setValue(this.plugin.settings.incrementalRouting !== false).onChange(async (enabled) => {
+      this.plugin.settings.incrementalRouting = enabled;
+      this.plugin.reconfigureArrowsConfig();
+      await this.plugin.saveSettings();
+      this.plugin.reloadArrowsViewPlugin();
+    }));
     this.renderPresetsSection(containerEl);
   }
   renderPresetsSection(containerEl) {
@@ -1025,7 +1031,7 @@ function routeBoxPair(a, b, bounds, rows, margin, branch = 0) {
       return;
     const d = buildRoundedPolylinePath(points, 5);
     if (d) {
-      best = { d, labelPoint };
+      best = { d, labelPoint, routePoints: points };
       cost = score;
     }
   };
@@ -1369,7 +1375,24 @@ function resolveBoxAnchorRect(geometry, referenceY) {
 }
 
 // src/visibleBoxRouting.ts
-function visibleBoxRouter(root, origin) {
+function visibleBoxRouter(root, origin, enabled = false) {
+  const stats = { hits: 0, solves: 0 };
+  const previous = enabled ? frames.get(root) : void 0;
+  const current = /* @__PURE__ */ new Map();
+  const pending = /* @__PURE__ */ new Map();
+  const lanes = [];
+  function reuse(key, signature, compute) {
+    const last = previous?.get(key);
+    const hit = last?.signature === signature;
+    if (hit)
+      stats.hits++;
+    else
+      stats.solves++;
+    const path = hit ? last.path : compute();
+    if (current.size < 128)
+      current.set(key, { signature, path });
+    return path;
+  }
   let measured;
   let remaining = 32768;
   function measure() {
@@ -1405,7 +1428,7 @@ function visibleBoxRouter(root, origin) {
     }
     return rows;
   }
-  return (start, end, margin, branch) => {
+  const boxes = (start, end, margin, branch, key) => {
     const a = resolveBoxAnchorRect(start, (end.boundsRect.top + end.boundsRect.bottom) / 2);
     const b = resolveBoxAnchorRect(end, (start.boundsRect.top + start.boundsRect.bottom) / 2);
     if (margin && Math.abs(a.top - b.top) > Math.max(a.height, b.height))
@@ -1415,8 +1438,127 @@ function visibleBoxRouter(root, origin) {
     if (!measured || (remaining -= measured.length + 1) < 0)
       return null;
     const top = Math.min(a.top, b.top) - 32, bottom = Math.max(a.bottom, b.bottom) + 32;
-    return routeBoxPair(a, b, origin, measured.filter((r) => r.bottom >= top && r.top <= bottom), margin, branch);
+    const local = measured.filter((r) => r.bottom >= top && r.top <= bottom);
+    const draw = () => routeBoxPair(a, b, origin, local, margin, branch);
+    if (!enabled)
+      return draw();
+    const path = reuse("box:" + key, JSON.stringify([
+      coords(a),
+      coords(b),
+      origin.minSafeX,
+      origin.maxSafeX,
+      origin.contentLeft,
+      origin.contentRight,
+      margin,
+      branch,
+      local.map(coords)
+    ]), draw);
+    if (path?.routePoints)
+      reserve(path.routePoints, lanes);
+    return path;
   };
+  function queue(key, a, b) {
+    if (enabled && pending.size < 128 && Math.abs(a.top + a.bottom - b.top - b.bottom) < 24 && Math.abs(a.left + a.right - b.left - b.right) > 64)
+      pending.set(key, [a, b]);
+  }
+  function diagonal(key, generate) {
+    const pair = pending.get(key);
+    if (!pair)
+      return generate();
+    return reuse("arc:" + key, JSON.stringify(pair.map(coords)), generate);
+  }
+  function finish(specs, boxSpecs) {
+    if (!enabled) {
+      frames.delete(root);
+      return;
+    }
+    if (pending.size && measured === void 0)
+      measured = measure();
+    if (measured && pending.size) {
+      const obstacles = [...measured, ...boxSpecs.map((s) => s.rect)];
+      for (const spec of specs) {
+        const pair = pending.get(spec.key);
+        if (!pair)
+          continue;
+        if ((remaining -= obstacles.length + lanes.length + 1) < 0)
+          break;
+        const [a, b] = pair;
+        const left = Math.min(a.left, b.left) - 8, right = Math.max(a.right, b.right) + 8;
+        const top = Math.min(a.top, b.top) - 32, bottom = Math.max(a.bottom, b.bottom) + 32;
+        const nearby = (r) => r.left <= right && r.right >= left && r.bottom >= top && r.top <= bottom;
+        const text = obstacles.filter(nearby), taken = lanes.filter(nearby);
+        const sig = JSON.stringify([coords(a), coords(b), text.map(coords), taken.map(coords)]);
+        const path = reuse("point:" + spec.key, sig, () => pointRoute(a, b, text, taken));
+        if (!path?.routePoints) {
+          lanes.push(arcEnvelope(a, b));
+          continue;
+        }
+        spec.pathD = path.d;
+        spec.labelPoint = path.labelPoint;
+        reserve(path.routePoints, lanes);
+      }
+    }
+    if (root)
+      frames.set(root, current);
+  }
+  return Object.assign(boxes, { queue, finish, diagonal, stats });
+}
+var frames = /* @__PURE__ */ new WeakMap();
+var coords = (r) => [r.left, r.top, r.right, r.bottom];
+function segments(points) {
+  return points.slice(1).map((q, i) => {
+    const p = points[i];
+    return {
+      left: Math.min(p.x, q.x),
+      right: Math.max(p.x, q.x),
+      top: Math.min(p.y, q.y),
+      bottom: Math.max(p.y, q.y),
+      width: Math.abs(p.x - q.x),
+      height: Math.abs(p.y - q.y)
+    };
+  });
+}
+function reserve(points, lanes) {
+  lanes.push(...segments(points));
+}
+function close(a, b, p) {
+  return a.left <= b.right + p && b.left <= a.right + p && a.top <= b.bottom + p && b.top <= a.bottom + p;
+}
+function arcEnvelope(a, b) {
+  const x = (a.left + a.right) / 2, u = (b.left + b.right) / 2;
+  const top = Math.min(a.top, b.top) - 15, bottom = Math.max(a.top, b.top) - 3;
+  return {
+    left: Math.min(x, u),
+    right: Math.max(x, u),
+    top,
+    bottom,
+    width: Math.abs(x - u),
+    height: bottom - top
+  };
+}
+function pointRoute(a, b, text, taken) {
+  const x = (a.left + a.right) / 2, u = (b.left + b.right) / 2;
+  const top = Math.min(a.top, b.top), bottom = Math.max(a.bottom, b.bottom);
+  const envelope = arcEnvelope(a, b);
+  if (!taken.some((r) => close(envelope, r, 7)) && !text.some((r) => close(envelope, r, 2))) {
+    return null;
+  }
+  for (const lift of [12, 17, 23, 9])
+    for (const sign of [1, -1]) {
+      const y = sign > 0 ? bottom + lift : top - lift;
+      const points = [
+        { x, y: (sign > 0 ? a.bottom : a.top) + sign * 3 },
+        { x, y },
+        { x: u, y },
+        { x: u, y: (sign > 0 ? b.bottom : b.top) + sign * 3 }
+      ];
+      if (segments(points).some((s) => text.some((r) => close(s, r, 2)) || taken.some((r) => close(s, r, 6))))
+        continue;
+      const d = buildRoundedPolylinePath(points, 4);
+      if (d)
+        return { d, labelPoint: { x: (x + u) / 2, y }, routePoints: points };
+    }
+  return null;
 }
 
 // src/svgOverlayRenderer.ts
@@ -2273,7 +2415,7 @@ var ArrowsManager = class {
   drawArrows(arrowIdentifierCollections) {
     const origin = this.getHostOrigin();
     const config = getArrowConfigFromView(this.view);
-    const routeLiveBoxes = visibleBoxRouter(this.view.contentDOM, origin);
+    const routeLiveBoxes = visibleBoxRouter(this.view.contentDOM, origin, config.incrementalRouting !== false);
     const specs = [];
     const boxSpecs = [];
     const seenBoxEndpoints = /* @__PURE__ */ new Set();
@@ -2342,7 +2484,7 @@ var ArrowsManager = class {
         const showEndMarker = endOffscreen === 0;
         const startRefY = this.getEndpointMidY(start, startEl, startOffscreen, startBox?.geometry ?? null, false, origin);
         const endRefY = this.getEndpointMidY(end, endEl, endOffscreen, endBox?.geometry ?? null, true, origin);
-        const routed = startBox && endBox && (arrowType === MARGIN || arrowType === STRAIGHT) ? routeLiveBoxes(startBox.geometry, endBox.geometry, arrowType === MARGIN, endIndex) : null;
+        const routed = startBox && endBox && (arrowType === MARGIN || arrowType === STRAIGHT) ? routeLiveBoxes(startBox.geometry, endBox.geometry, arrowType === MARGIN, endIndex, `${collection.identifier}::${endIndex}`) : null;
         if (routed) {
           generated = routed;
         } else if (arrowType === DIAGONAL || arrowType === STRAIGHT) {
@@ -2360,7 +2502,10 @@ var ArrowsManager = class {
             const hasInterveningLine = startOffscreen === 0 && endOffscreen === 0 ? this.hasInterveningContentLine(startTargetEl, endTargetEl) : void 0;
             const startHasTextToRight = startTargetEl ? this.hasTextToRightOnSameVisualLine(startTargetEl, startBox ? startRect : void 0, startBox ? origin : void 0) : void 0;
             const endHasTextToRight = endTargetEl ? this.hasTextToRightOnSameVisualLine(endTargetEl, endBox ? endRect : void 0, endBox ? origin : void 0) : void 0;
-            generated = buildDiagonalArrowPath({
+            if (showStartMarker && showEndMarker && !start.arrowData.isBox && !end.arrowData.isBox && config.diagonalArrowStyle === "fluid") {
+              routeLiveBoxes.queue(`${collection.identifier}::${endIndex}`, startRect, endRect);
+            }
+            generated = routeLiveBoxes.diagonal(`${collection.identifier}::${endIndex}`, () => buildDiagonalArrowPath({
               startRect,
               endRect,
               startLineRect,
@@ -2375,7 +2520,7 @@ var ArrowsManager = class {
               hasInterveningLine,
               startHasTextToRight,
               endHasTextToRight
-            });
+            }));
           }
         } else {
           const anchors = this.resolveMarginAnchors(start, end, startEl, endEl, startOffscreen, endOffscreen, origin, startBox?.geometry ?? null, endBox?.geometry ?? null);
@@ -2488,6 +2633,7 @@ var ArrowsManager = class {
     }
     const syncBraces = () => this.renderer.syncNoteBraces?.(this.svgHost, this.getHostOrigin(), this.view, syncBraces);
     this.renderer.syncNoteBraces?.(this.svgHost, origin, this.view, syncBraces);
+    routeLiveBoxes.finish(specs, boxSpecs);
     this.renderer.syncBoxes(boxSpecs);
     this.renderer.syncArrows(specs, {
       minSafeX: origin.minSafeX,
@@ -8350,9 +8496,9 @@ function buildGuidedRepairChanges(docText, action, precomputedSnapshot) {
       const changes = [];
       if (tok.data.isBox) {
         changes.push({ from: tok.from, to: tok.to, insert: "" });
-        const close = pairing.pairs.get(tok);
-        if (close)
-          changes.push({ from: close.from, to: close.to, insert: "" });
+        const close2 = pairing.pairs.get(tok);
+        if (close2)
+          changes.push({ from: close2.from, to: close2.to, insert: "" });
       } else {
         const del = getNonBoxRemovalRange(docText, tok.from, tok.to);
         changes.push({ from: del.from, to: del.to, insert: "" });
@@ -8952,8 +9098,8 @@ function pairBoxDecorationsInDocumentOrder(collection, docText, blockInfo) {
         makeDocToken(end, false);
       }
     }
-    for (const close of collection.boxClosings) {
-      makeDocToken(close, false);
+    for (const close2 of collection.boxClosings) {
+      makeDocToken(close2, false);
     }
     tokens.sort((a, b) => a.from - b.from);
     const pairing = pairBoxTokensWithinBlocks(tokens, docText, blockInfo);
@@ -8981,8 +9127,8 @@ function pairBoxDecorationsInDocumentOrder(collection, docText, blockInfo) {
       events.push({ kind: "open", token: end, isStart: false });
     }
   }
-  for (const close of collection.boxClosings) {
-    events.push({ kind: "close", token: close, isStart: false });
+  for (const close2 of collection.boxClosings) {
+    events.push({ kind: "close", token: close2, isStart: false });
   }
   events.sort((a, b) => {
     if (a.token.from !== b.token.from) {
@@ -9200,8 +9346,8 @@ var ArrowsViewPlugin = class {
             for (const end of arrowIdentifierCollection.ends) {
               posByFrom.set(end.from, end);
             }
-            for (const close of arrowIdentifierCollection.boxClosings) {
-              posByFrom.set(close.from, close);
+            for (const close2 of arrowIdentifierCollection.boxClosings) {
+              posByFrom.set(close2.from, close2);
             }
             pairedBoxes = [];
             if (snapGroup.start && snapGroup.startClose) {
@@ -9895,7 +10041,7 @@ var ReadingViewInstance = class {
       const visibleTop = previewRect.top - origin.top;
       const visibleBottom = previewRect.bottom - origin.top;
       const hostHeight = this.svgHost.scrollHeight;
-      const routeLiveBoxes = visibleBoxRouter(this.svgHost, origin);
+      const routeLiveBoxes = visibleBoxRouter(this.svgHost, origin, settings.incrementalRouting !== false);
       const specs = [];
       const boxSpecs = [];
       const pendingMargins = [];
@@ -10222,7 +10368,7 @@ var ReadingViewInstance = class {
           const { startMarker, endMarker } = getStartEndMarkers(effectiveStartData.arrowArrowhead, endArrowData.arrowArrowhead);
           let generated = null;
           let labelHint;
-          const routed = startIsLive && endIsLive && liveStartBoxGeom && liveEnd?.boxGeom && (arrowType === MARGIN || arrowType === STRAIGHT) ? routeLiveBoxes(liveStartBoxGeom, liveEnd.boxGeom, arrowType === MARGIN, endIndex) : null;
+          const routed = startIsLive && endIsLive && liveStartBoxGeom && liveEnd?.boxGeom && (arrowType === MARGIN || arrowType === STRAIGHT) ? routeLiveBoxes(liveStartBoxGeom, liveEnd.boxGeom, arrowType === MARGIN, endIndex, `rv::${id}::${endIndex}`) : null;
           if (routed) {
             generated = routed;
           } else if (arrowType === STRAIGHT) {
@@ -10241,7 +10387,10 @@ var ReadingViewInstance = class {
             const hasInterveningLine = edgeStartEl && edgeEndEl ? this.hasInterveningContentBlock(edgeStartEl, edgeEndEl) : void 0;
             const startHasTextToRight = edgeStartEl ? this.hasTextToRightOnSameVisualLine(edgeStartEl, startIsLive && liveStartBoxGeom ? resolvedStartRect : void 0, startIsLive && liveStartBoxGeom ? origin : void 0) : void 0;
             const endHasTextToRight = edgeEndEl ? this.hasTextToRightOnSameVisualLine(edgeEndEl, endIsLive && liveEnd?.boxGeom ? resolvedEndRect : void 0, endIsLive && liveEnd?.boxGeom ? origin : void 0) : void 0;
-            generated = buildDiagonalArrowPath({
+            if (startIsLive && endIsLive && !effectiveStartData.isBox && !endArrowData.isBox && settings.diagonalArrowStyle === "fluid") {
+              routeLiveBoxes.queue(`rv::${id}::${endIndex}`, resolvedStartRect, resolvedEndRect);
+            }
+            generated = routeLiveBoxes.diagonal(`rv::${id}::${endIndex}`, () => buildDiagonalArrowPath({
               startRect: resolvedStartRect,
               endRect: resolvedEndRect,
               startLineRect,
@@ -10256,7 +10405,7 @@ var ReadingViewInstance = class {
               hasInterveningLine,
               startHasTextToRight,
               endHasTextToRight
-            });
+            }));
           } else {
             let textLeft = cached?.textLeft ?? origin.contentLeft;
             textLeft = Math.min(textLeft, origin.contentLeft);
@@ -10377,6 +10526,7 @@ var ReadingViewInstance = class {
         }
       }
       this.renderer.syncNoteBraces?.(this.svgHost, origin, void 0, this.syncBraceLayout);
+      routeLiveBoxes.finish(specs, boxSpecs);
       this.renderer.syncBoxes(boxSpecs);
       this.renderer.syncArrows(specs, {
         minSafeX: origin.minSafeX,
@@ -17834,8 +17984,8 @@ var ConnectionController = class {
         });
       });
     }
-    const coords = cm?.coordsAtPos(offset);
-    menu.showAtPosition({ x: coords?.left ?? 160, y: coords?.bottom ?? 160 });
+    const coords2 = cm?.coordsAtPos(offset);
+    menu.showAtPosition({ x: coords2?.left ?? 160, y: coords2?.bottom ?? 160 });
   }
   handleReconnectCommand(editor, role) {
     const mdView = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
@@ -17885,8 +18035,8 @@ var ConnectionController = class {
         });
       });
     }
-    const coords = cm.coordsAtPos(offset);
-    menu.showAtPosition({ x: coords?.left ?? 160, y: coords?.bottom ?? 160 });
+    const coords2 = cm.coordsAtPos(offset);
+    menu.showAtPosition({ x: coords2?.left ?? 160, y: coords2?.bottom ?? 160 });
   }
   handleJumpSelected() {
     const state = this.machine.getState();

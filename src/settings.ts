@@ -46,6 +46,7 @@ export const DEFAULT_PRESETS: ArrowPreset[] = [
 ];
 
 export interface ArrowsPluginSettings {
+	incrementalRouting?: boolean;
 	defaultArrowColor: string;
 	diagonalArrowStyle: DiagonalArrowStyle;
 	userDefinedColors: string;
@@ -244,6 +245,17 @@ export class ArrowsSettingTab extends PluginSettingTab {
 					this.plugin.settings.showHeaderManagerButton = value;
 					await this.plugin.saveSettings();
 					this.plugin.refreshHeaderManagerActions?.();
+				}));
+
+		new Setting(containerEl)
+			.setName("Native Incremental Router (ทดลอง)")
+			.setDesc("จำเส้นกรอบและจัดเส้นจุดในบรรทัดเดียวกันให้หลบเส้นกรอบ ปิดเพื่อใช้ระบบเดิม")
+			.addToggle(toggle => toggle.setValue(this.plugin.settings.incrementalRouting !== false)
+				.onChange(async enabled => {
+					this.plugin.settings.incrementalRouting = enabled;
+					this.plugin.reconfigureArrowsConfig();
+					await this.plugin.saveSettings();
+					this.plugin.reloadArrowsViewPlugin();
 				}));
 
 		this.renderPresetsSection(containerEl);
