@@ -8731,7 +8731,12 @@ function bodyStart(doc) {
   end.lastIndex = opening2[0].length;
   return end.test(doc) ? end.lastIndex : doc.length;
 }
-function blockPrefix(line) {
+function blockPrefix(line, allowNestedList = false) {
+  if (allowNestedList) {
+    const nested = /^[ \t]+(?:[-+*]|\d{1,9}[.)])[ \t]+(?:\[[^\]]?\][ \t]+)?/.exec(line);
+    if (nested && !/^(?:[-=*_]\s*){3,}$/.test(line.trimStart()))
+      return nested[0].length;
+  }
   if (/^(?: {4}|\t| {0,3}>| {0,3}(?:[-=*_]\s*){3,}$| {0,3}=+\s*$)/.test(line))
     return Infinity;
   return /^ {0,3}(?:#{1,6}|[-+*]|\d{1,9}[.)])(?:[ \t]+|$)(?:\[[^\]]?\][ \t]+)?/.exec(line)?.[0].length ?? 0;
@@ -8749,7 +8754,7 @@ function safeContext(doc, from, to, mode = "wrap") {
       return false;
   }
   for (const [index, part] of line.split("\n").entries()) {
-    const prefix = blockPrefix(part);
+    const prefix = blockPrefix(part, !moving);
     if (prefix && (moving || index || offset < prefix))
       return false;
     const body = part.slice(prefix).replace(/<span class="ma-(?:note-box|note-brace(?: ma-align-(?:center|right))?|brace-label)">|<\/span>/g, "");

@@ -146,3 +146,26 @@ test("Safety 06: existing labels remain editable, including literal underscores"
 	assert.equal(labelResult(labeled,""),group);
 	assert.equal(planBraceLabel("> "+group,2,"New"),null);
 });
+
+test("Nested list: wrap only the selected words and preserve indentation on toggle", () => {
+	const words = "Cohesion and Coherence";
+	for (const indent of ["\t", "  "]) {
+		for (const marker of ["- ", "- [ ] ", "1. "]) {
+			const prefix = "- Top\n" + indent + "- Sub\n" + indent.repeat(2);
+			const doc = prefix + marker + words + ": คำอธิบาย";
+			for (const kind of ["box", "brace"]) {
+				const wrapped = apply(doc, kind, words);
+				assert.equal(wrapped, prefix + marker + '<span class="ma-note-' + kind + '">' + words + "</span>: คำอธิบาย");
+				assert.equal(apply(wrapped, kind, words), doc);
+				assert.equal(planAnnotation(doc, prefix.length, doc.indexOf(":"), kind), null);
+			}
+		}
+	}
+});
+
+test("Nested list: indented code and fenced examples remain protected", () => {
+	for (const doc of ["\t\t- Example", "    - Example", "~~~\n\t\t- Example\n~~~"]) {
+		const start = doc.indexOf("Example");
+		for (const kind of ["box", "brace"]) assert.equal(planAnnotation(doc,start,start+7,kind), null);
+	}
+});
