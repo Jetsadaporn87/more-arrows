@@ -8,7 +8,7 @@ import {
 import { arrowsViewPlugin, getCachedLivePreviewScan, refreshAllArrows } from "./arrowsViewPlugin";
 import { ArrowsDebugSnapshot } from "./arrowsManager";
 import { getArrowsConfigExtension, reconfigureArrowsConfig } from './arrowsConfig';
-import { planAnnotation, planBraceLabel, readAnnotations, ownBraceLine, BraceAlign } from "./standaloneAnnotations";
+import { planAnnotation, prepareBraceLabel, ownBraceLine, BraceAlign } from "./standaloneAnnotations";
 import { iterateCM6, rangeWithinExcludedContext } from './utils';
 import { ReadingViewArrowsManager } from "./readingViewArrows";
 import {
@@ -98,8 +98,9 @@ export default class ArrowsPlugin extends Plugin {
 			const editor = active.editor;
 			const rev = captureAuthoritativeEditorRevision(editor,active);
 			if (rev.cm !== view || rev.docRef !== view.state.doc) return;
-			const item = readAnnotations(rev.docText).find(a=>a.from === at && a.kind === "brace");
-			if (!item) return;
+			const prepared = prepareBraceLabel(rev.docText, at);
+			if (!prepared) return;
+			const { item } = prepared;
 			const {from,to} = view.state.selection.main;
 			const modal = new Modal(this.app);
 			modal.titleEl.setText("Brace Label");
@@ -134,7 +135,7 @@ export default class ArrowsPlugin extends Plugin {
 					new Notice("โน้ตเปลี่ยนแล้ว กรุณาเลือกใหม่");
 					return;
 				}
-				const changes = planBraceLabel(rev.docText,at,input,align);
+				const changes = prepared.plan(input,align);
 				if (!changes) return new Notice("ใช้ข้อความธรรมดาไม่เกิน 160 ตัวอักษร");
 				if (!changes.length) { modal.close(); return; }
 				const outcome = applyAtomicTextChangesWithOutcome(editor,changes,{
@@ -146,7 +147,7 @@ export default class ArrowsPlugin extends Plugin {
 			};
 			if (!item.label) {
 				if (from < to && !rangeWithinExcludedContext(from,to,view.state) &&
-					planBraceLabel(rev.docText,at,{from,to})) {
+					prepared.plan({from,to})) {
 					new Setting(root).setName(rev.docText.slice(from,to)).setDesc("ข้อความจะถูกย้ายออกจากตำแหน่งเดิม")
 						.addButton(b=>b.setButtonText("ย้ายมาเป็น Label").onClick(()=>{save({from,to});}));
 				} else root.createEl("p",{text:"หากต้องการย้ายข้อความ ให้เลือกข้อความธรรมดาในบรรทัดอื่นก่อน แล้วแตะ ⊕"});
@@ -181,7 +182,7 @@ export default class ArrowsPlugin extends Plugin {
 					const change = rangeWithinExcludedContext(from, to, view.state) ? null :
 						planAnnotation(rev.docText, from, to, kind);
 					if (!change) {
-						new Notice("Select plain text in one paragraph. Box needs a single line.");
+						new Notice("เลือกเฉพาะข้อความธรรมดานอก Properties และเครื่องหมาย Markdown โดย Box ใช้ได้ทีละบรรทัด");
 						return;
 					}
 					const outcome = applyAtomicTextChangesWithOutcome(editor, [change], {

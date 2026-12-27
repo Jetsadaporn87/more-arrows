@@ -8723,11 +8723,46 @@ function plain(text, kind) {
     return true;
   return kind === "brace" && text.split("\n").every((line) => line.trim() && !/^(?:\t| {4}|\s*(?:#|[-+*]\s|\d+[.)]\s|\||={2,}|-{2,}))/.test(line));
 }
+function bodyStart(doc) {
+  const opening2 = /^\uFEFF?---[ \t]*(?:\r?\n|$)/.exec(doc);
+  if (!opening2)
+    return 0;
+  const end = /^(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/gm;
+  end.lastIndex = opening2[0].length;
+  return end.test(doc) ? end.lastIndex : doc.length;
+}
+function blockPrefix(line) {
+  if (/^(?: {4}|\t| {0,3}>| {0,3}(?:[-=*_]\s*){3,}$| {0,3}=+\s*$)/.test(line))
+    return Infinity;
+  return /^ {0,3}(?:#{1,6}|[-+*]|\d{1,9}[.)])(?:[ \t]+|$)(?:\[[^\]]?\][ \t]+)?/.exec(line)?.[0].length ?? 0;
+}
+function safeContext(doc, from, to, mode = "wrap") {
+  const start = from ? doc.lastIndexOf("\n", from - 1) + 1 : 0;
+  const end = doc.indexOf("\n", to);
+  const lineEnd = end < 0 ? doc.length : end;
+  const line = mode === "label" ? doc.slice(start, from) + "annotation" + doc.slice(to, lineEnd) : doc.slice(start, lineEnd);
+  const moving = mode === "move";
+  const offset = from - start;
+  if (moving) {
+    const after = line.slice(0, offset) + line.slice(to - start);
+    if (blockPrefix(after) || start === 0 && /^---[ \t]*$/.test(after))
+      return false;
+  }
+  for (const [index, part] of line.split("\n").entries()) {
+    const prefix = blockPrefix(part);
+    if (prefix && (moving || index || offset < prefix))
+      return false;
+    const body = part.slice(prefix).replace(/<span class="ma-(?:note-box|note-brace(?: ma-align-(?:center|right))?|brace-label)">|<\/span>/g, "");
+    if (/[\[\]|*_`~\\$<>]/.test(body) || /(?:^|\s)#[^\s#]/.test(body))
+      return false;
+  }
+  return true;
+}
 function readAnnotations(doc, snapshot = analyzeDocumentSnapshot(doc)) {
   const result = [];
   if (snapshot.analysisIncomplete || doc.length !== snapshot.docLength)
     return result;
-  let pos = 0;
+  let pos = bodyStart(doc);
   while ((pos = doc.indexOf("<span ", pos)) !== -1) {
     const from = pos;
     pos += 6;
@@ -8762,13 +8797,14 @@ function readAnnotations(doc, snapshot = analyzeDocumentSnapshot(doc)) {
   return result;
 }
 function planAnnotation(doc, from, to, kind) {
-  if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || to > doc.length || from >= to || to - from > limit + 64)
+  if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || to > doc.length || from < bodyStart(doc) || from >= to || to - from > limit + 64)
     return null;
   const snapshot = analyzeDocumentSnapshot(doc);
   if (snapshot.analysisIncomplete || isRangeInUnsafeMarkdown(doc, from, to, snapshot))
     return null;
   let text = doc.slice(from, to);
   let remove = false;
+  let existing = false;
   for (const item of readAnnotations(doc, snapshot)) {
     if ((item.label?.to ?? item.to) <= from || item.from >= to)
       continue;
@@ -8779,10 +8815,11 @@ function planAnnotation(doc, from, to, kind) {
     text = doc.slice(item.start, item.end);
     from = item.from;
     to = item.to;
+    existing = true;
     remove = item.kind === kind;
     break;
   }
-  if (!plain(text, kind))
+  if (!plain(text, kind) || !existing && !safeContext(doc, from, to))
     return null;
   if (!remove && /[\[\]|\x60]/.test(text))
     return null;
@@ -8804,12 +8841,18 @@ function ownBraceLine(doc, item) {
   const end = item.label?.to ?? item.to;
   return (!item.from || doc[item.from - 1] === "\n") && (end === doc.length || doc[end] === "\n");
 }
-function planBraceLabel(doc, at, input, align) {
+function prepareBraceLabel(doc, at) {
   const snapshot = analyzeDocumentSnapshot(doc);
   const items = readAnnotations(doc, snapshot);
-  const item = items.find((a) => a.kind === "brace" && a.from === at);
-  if (!item)
+  const item = items.find((a) => a.from === at && a.kind === "brace");
+  if (!item || !safeContext(doc, item.from, item.label?.to ?? item.to, "label"))
     return null;
+  return {
+    item,
+    plan: (input, align) => buildLabelPlan(doc, item, items, snapshot, input, align)
+  };
+}
+function buildLabelPlan(doc, item, items, snapshot, input, align) {
   const changes = [];
   if (align && align !== item.align) {
     if (!ownBraceLine(doc, item) || !["left", "center", "right"].includes(align))
@@ -8823,7 +8866,7 @@ function planBraceLabel(doc, at, input, align) {
     value = input.trim();
   else {
     const { from, to } = input;
-    if (item.label || !Number.isInteger(from) || !Number.isInteger(to) || from < 0 || to > doc.length || from >= to || to - from > 160 || isRangeInUnsafeMarkdown(doc, from, to, snapshot) || items.some((a) => from < (a.label?.to ?? a.to) && to > a.from))
+    if (item.label || !Number.isInteger(from) || !Number.isInteger(to) || from < 0 || to > doc.length || from < bodyStart(doc) || from >= to || to - from > 160 || !safeContext(doc, from, to, "move") || isRangeInUnsafeMarkdown(doc, from, to, snapshot) || items.some((a) => from < (a.label?.to ?? a.to) && to > a.from))
       return null;
     const end = doc.indexOf("\n", to);
     const line = doc.slice(doc.lastIndexOf("\n", from - 1) + 1, end < 0 ? doc.length : end);
@@ -18606,9 +18649,10 @@ var ArrowsPlugin = class extends import_obsidian7.Plugin {
       const rev = captureAuthoritativeEditorRevision(editor, active);
       if (rev.cm !== view || rev.docRef !== view.state.doc)
         return;
-      const item = readAnnotations(rev.docText).find((a) => a.from === at && a.kind === "brace");
-      if (!item)
+      const prepared = prepareBraceLabel(rev.docText, at);
+      if (!prepared)
         return;
+      const { item } = prepared;
       const { from, to } = view.state.selection.main;
       const modal = new import_obsidian7.Modal(this.app);
       modal.titleEl.setText("Brace Label");
@@ -18646,7 +18690,7 @@ var ArrowsPlugin = class extends import_obsidian7.Plugin {
           new import_obsidian7.Notice("\u0E42\u0E19\u0E49\u0E15\u0E40\u0E1B\u0E25\u0E35\u0E48\u0E22\u0E19\u0E41\u0E25\u0E49\u0E27 \u0E01\u0E23\u0E38\u0E13\u0E32\u0E40\u0E25\u0E37\u0E2D\u0E01\u0E43\u0E2B\u0E21\u0E48");
           return;
         }
-        const changes = planBraceLabel(rev.docText, at, input, align);
+        const changes = prepared.plan(input, align);
         if (!changes)
           return new import_obsidian7.Notice("\u0E43\u0E0A\u0E49\u0E02\u0E49\u0E2D\u0E04\u0E27\u0E32\u0E21\u0E18\u0E23\u0E23\u0E21\u0E14\u0E32\u0E44\u0E21\u0E48\u0E40\u0E01\u0E34\u0E19 160 \u0E15\u0E31\u0E27\u0E2D\u0E31\u0E01\u0E29\u0E23");
         if (!changes.length) {
@@ -18666,7 +18710,7 @@ var ArrowsPlugin = class extends import_obsidian7.Plugin {
           new import_obsidian7.Notice("\u0E15\u0E23\u0E27\u0E08\u0E2A\u0E2D\u0E1A\u0E42\u0E19\u0E49\u0E15\u0E01\u0E48\u0E2D\u0E19\u0E25\u0E2D\u0E07\u0E2D\u0E35\u0E01\u0E04\u0E23\u0E31\u0E49\u0E07");
       };
       if (!item.label) {
-        if (from < to && !rangeWithinExcludedContext(from, to, view.state) && planBraceLabel(rev.docText, at, { from, to })) {
+        if (from < to && !rangeWithinExcludedContext(from, to, view.state) && prepared.plan({ from, to })) {
           new import_obsidian7.Setting(root).setName(rev.docText.slice(from, to)).setDesc("\u0E02\u0E49\u0E2D\u0E04\u0E27\u0E32\u0E21\u0E08\u0E30\u0E16\u0E39\u0E01\u0E22\u0E49\u0E32\u0E22\u0E2D\u0E2D\u0E01\u0E08\u0E32\u0E01\u0E15\u0E33\u0E41\u0E2B\u0E19\u0E48\u0E07\u0E40\u0E14\u0E34\u0E21").addButton((b) => b.setButtonText("\u0E22\u0E49\u0E32\u0E22\u0E21\u0E32\u0E40\u0E1B\u0E47\u0E19 Label").onClick(() => {
             save({ from, to });
           }));
@@ -18702,7 +18746,7 @@ var ArrowsPlugin = class extends import_obsidian7.Plugin {
           return;
         const change = rangeWithinExcludedContext(from, to, view.state) ? null : planAnnotation(rev.docText, from, to, kind);
         if (!change) {
-          new import_obsidian7.Notice("Select plain text in one paragraph. Box needs a single line.");
+          new import_obsidian7.Notice("\u0E40\u0E25\u0E37\u0E2D\u0E01\u0E40\u0E09\u0E1E\u0E32\u0E30\u0E02\u0E49\u0E2D\u0E04\u0E27\u0E32\u0E21\u0E18\u0E23\u0E23\u0E21\u0E14\u0E32\u0E19\u0E2D\u0E01 Properties \u0E41\u0E25\u0E30\u0E40\u0E04\u0E23\u0E37\u0E48\u0E2D\u0E07\u0E2B\u0E21\u0E32\u0E22 Markdown \u0E42\u0E14\u0E22 Box \u0E43\u0E0A\u0E49\u0E44\u0E14\u0E49\u0E17\u0E35\u0E25\u0E30\u0E1A\u0E23\u0E23\u0E17\u0E31\u0E14");
           return;
         }
         const outcome = applyAtomicTextChangesWithOutcome(editor, [change], {

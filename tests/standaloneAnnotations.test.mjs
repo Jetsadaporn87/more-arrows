@@ -93,3 +93,56 @@ test("BA02 no label needed, move plus alignment in one plan",()=>{
 	assert.equal(align("Test\n"+group,"center",{from:0,to:4}),"\n"+align(labelResult(group,"Test"),"center"));
 	assert.equal(planBraceLabel("prefix "+group,7,null,"right"),null);
 });
+
+test("Safety 01: YAML values, delimiters, crossing ranges and unfinished headers", () => {
+	for (const header of ["---\ntitle: hello\n---\n", "\uFEFF---\r\ntitle: hello\r\n---\r\n", "---\ntitle: hello\n...\n"]) {
+		const doc = header + "Body\n" + group;
+		for (const from of [header.indexOf("---"), header.indexOf("hello"),header.lastIndexOf("---")]) {
+			for (const kind of ["box","brace"]) assert.equal(planAnnotation(doc,from,from+3,kind), null);
+			assert.equal(planBraceLabel(doc,doc.indexOf("<span"),{from,to:from+3}), null);
+		}
+		assert.equal(planAnnotation(doc,header.length-4,header.length+4,"brace"), null);
+		assert.ok(planAnnotation(doc,header.length,header.length+4,"box"));
+	}
+	assert.equal(planAnnotation("---\nhello",4,9,"box"),null);
+	const embedded = "---\ntitle: " + group + "\n---\n";
+	assert.equal(readAnnotations(embedded).length,0);
+	assert.equal(planBraceLabel(embedded,embedded.indexOf("<span"),"Test"),null);
+});
+
+test("Safety 02: reject partial Markdown markers and protected contexts", () => {
+	for (const [doc, selection] of [["# Title","#"],["- item","-"],["1. item","1"],["- [ ] Task","[ ]"],
+		["Note **bold**","**bo"],["_italic_","ita"],["![[abc]]","!"],["[text](url)","url"],
+		["| A | B |","A"],["> [!note] Test","Test"],["---","-"],["Heading\n===","="]]) {
+		const from=doc.indexOf(selection);
+		for (const kind of ["box","brace"]) assert.equal(planAnnotation(doc,from,from+selection.length,kind),null,doc);
+	}
+});
+
+test("Safety 03: keep plain heading, list and checkbox text usable and reversible", () => {
+	for (const prefix of ["# ","- ","1. ","- [ ] ","- [x] "]) {
+		const doc = prefix + "Hello";
+		assert.equal(apply(apply(doc,"box","Hello"),"box","Hello"),doc);
+	}
+	assert.equal(readAnnotations(apply(apply("One Two","box","One"),"box","Two")).length,2);
+});
+
+test("Safety 04: moving labels cannot remove markers or expose a list", () => {
+	for (const line of ["Text\n---","Text\n===","Text\n- item","Text- item"]) {
+		const doc = line + "\n" + group;
+		assert.equal(planBraceLabel(doc,doc.indexOf("<span"),{from:0,to:line.startsWith("Text-")?4:line.length}),null);
+	}
+});
+
+test("Safety 05: modal can reuse a captured analysis without changing the source", async () => {
+	const {prepareBraceLabel}=await loadTsModule("src/standaloneAnnotations.ts");
+	const doc="Flow\n"+group, prepared=prepareBraceLabel(doc,5);
+	assert.ok(prepared.plan({from:0,to:4}));
+	assert.deepEqual(prepared.plan("Test","right"),planBraceLabel(doc,5,"Test","right"));
+});
+
+test("Safety 06: existing labels remain editable, including literal underscores", () => {
+	const labeled=labelResult(group,"VAV_mode");
+	assert.equal(labelResult(labeled,""),group);
+	assert.equal(planBraceLabel("> "+group,2,"New"),null);
+});

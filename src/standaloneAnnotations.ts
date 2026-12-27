@@ -30,10 +30,49 @@ function plain(text: string, kind: AnnotationKind): boolean {
 	);
 }
 
+// Protect the opening and closing YAML delimiters too. An unfinished header
+// makes the remainder ambiguous, so do not offer any annotation edits.
+function bodyStart(doc: string): number {
+	const opening = /^\uFEFF?---[ \t]*(?:\r?\n|$)/.exec(doc);
+	if (!opening) return 0;
+	const end = /^(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/gm;
+	end.lastIndex = opening[0].length;
+	return end.test(doc) ? end.lastIndex : doc.length;
+}
+
+function blockPrefix(line: string): number {
+	if (/^(?: {4}|\t| {0,3}>| {0,3}(?:[-=*_]\s*){3,}$| {0,3}=+\s*$)/.test(line)) return Infinity;
+	return /^ {0,3}(?:#{1,6}|[-+*]|\d{1,9}[.)])(?:[ \t]+|$)(?:\[[^\]]?\][ \t]+)?/.exec(line)?.[0].length ?? 0;
+}
+
+// Inspect whole lines so a partial selection cannot hide a Markdown delimiter.
+function safeContext(doc: string, from: number, to: number, mode: "wrap" | "move" | "label" = "wrap"): boolean {
+	const start = from ? doc.lastIndexOf("\n", from - 1) + 1 : 0;
+	const end = doc.indexOf("\n", to);
+	const lineEnd = end < 0 ? doc.length : end;
+	const line = mode === "label"
+		? doc.slice(start, from) + "annotation" + doc.slice(to, lineEnd)
+		: doc.slice(start, lineEnd);
+	const moving = mode === "move";
+	const offset = from - start;
+	if (moving) {
+		const after = line.slice(0, offset) + line.slice(to - start);
+		if (blockPrefix(after) || (start === 0 && /^---[ \t]*$/.test(after))) return false;
+	}
+	for (const [index, part] of line.split("\n").entries()) {
+		const prefix = blockPrefix(part);
+		if (prefix && (moving || index || offset < prefix)) return false;
+		const body = part.slice(prefix)
+			.replace(/<span class="ma-(?:note-box|note-brace(?: ma-align-(?:center|right))?|brace-label)">|<\/span>/g, "");
+		if (/[\[\]|*_`~\\$<>]/.test(body) || /(?:^|\s)#[^\s#]/.test(body)) return false;
+	}
+	return true;
+}
+
 export function readAnnotations(doc: string, snapshot = analyzeDocumentSnapshot(doc)): Annotation[] {
 	const result: Annotation[] = [];
 	if (snapshot.analysisIncomplete || doc.length !== snapshot.docLength) return result;
-	let pos = 0;
+	let pos = bodyStart(doc);
 	while ((pos = doc.indexOf("<span ", pos)) !== -1) {
 		const from = pos;
 		pos += 6;
@@ -67,11 +106,12 @@ export function readAnnotations(doc: string, snapshot = analyzeDocumentSnapshot(
 
 export function planAnnotation(doc: string, from: number, to: number, kind: AnnotationKind) {
 	if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || to > doc.length ||
-		from >= to || to - from > limit + 64) return null;
+		from < bodyStart(doc) || from >= to || to - from > limit + 64) return null;
 	const snapshot = analyzeDocumentSnapshot(doc);
 	if (snapshot.analysisIncomplete || isRangeInUnsafeMarkdown(doc, from, to, snapshot)) return null;
 	let text = doc.slice(from, to);
 	let remove = false;
+	let existing = false;
 	for (const item of readAnnotations(doc, snapshot)) {
 		if ((item.label?.to ?? item.to) <= from || item.from >= to) continue;
 		if (item.label) return null;
@@ -79,10 +119,11 @@ export function planAnnotation(doc: string, from: number, to: number, kind: Anno
 		text = doc.slice(item.start, item.end);
 		from = item.from;
 		to = item.to;
+		existing = true;
 		remove = item.kind === kind;
 		break;
 	}
-	if (!plain(text, kind)) return null;
+	if (!plain(text, kind) || (!existing && !safeContext(doc, from, to))) return null;
 	// Wrapping delimiters would change how Markdown interprets the note.
 	if (!remove && /[\[\]|\x60]/.test(text)) return null;
 	// Avoid splitting HTML, Markdown link destinations or UTF-16 pairs.
@@ -108,11 +149,27 @@ export function ownBraceLine(doc: string, item: Annotation) {
 	return (!item.from || doc[item.from-1] === "\n") && (end === doc.length || doc[end] === "\n");
 }
 
-export function planBraceLabel(doc: string, at: number, input: string | {from:number;to:number} | null, align?: BraceAlign) {
+type LabelInput = string | {from:number;to:number} | null;
+
+export function planBraceLabel(doc: string, at: number, input: LabelInput, align?: BraceAlign) {
+	return prepareBraceLabel(doc, at)?.plan(input, align) ?? null;
+}
+
+// Keep the analysis scoped to the captured document for this modal only.
+export function prepareBraceLabel(doc: string, at: number) {
 	const snapshot = analyzeDocumentSnapshot(doc);
-	const items = readAnnotations(doc,snapshot);
-	const item = items.find(a=>a.kind === "brace" && a.from === at);
-	if (!item) return null;
+	const items = readAnnotations(doc, snapshot);
+	const item = items.find(a => a.from === at && a.kind === "brace");
+	if (!item || !safeContext(doc, item.from, item.label?.to ?? item.to, "label")) return null;
+	return {
+		item,
+		plan: (input: LabelInput, align?: BraceAlign) =>
+			buildLabelPlan(doc, item, items, snapshot, input, align)
+	};
+}
+
+function buildLabelPlan(doc: string, item: Annotation, items: Annotation[],
+	snapshot: ReturnType<typeof analyzeDocumentSnapshot>, input: LabelInput, align?: BraceAlign) {
 	const changes: {from:number;to:number;insert:string}[] = [];
 	if (align && align !== item.align) {
 		if (!ownBraceLine(doc,item) || !["left","center","right"].includes(align)) return null;
@@ -124,7 +181,7 @@ export function planBraceLabel(doc: string, at: number, input: string | {from:nu
 	else {
 		const {from,to} = input;
 		if (item.label || !Number.isInteger(from) || !Number.isInteger(to) || from < 0 || to > doc.length ||
-			from >= to || to-from > 160 || isRangeInUnsafeMarkdown(doc,from,to,snapshot) ||
+			from < bodyStart(doc) || from >= to || to-from > 160 || !safeContext(doc, from, to, "move") || isRangeInUnsafeMarkdown(doc,from,to,snapshot) ||
 			items.some(a=>from < (a.label?.to ?? a.to) && to > a.from)) return null;
 		const end = doc.indexOf("\n",to);
 		const line = doc.slice(doc.lastIndexOf("\n",from-1)+1,end < 0 ? doc.length : end);
