@@ -47,6 +47,7 @@ export const DEFAULT_PRESETS: ArrowPreset[] = [
 
 export interface ArrowsPluginSettings {
 	incrementalRouting?: boolean;
+	sharedBranchRouting?: boolean;
 	defaultArrowColor: string;
 	diagonalArrowStyle: DiagonalArrowStyle;
 	userDefinedColors: string;
@@ -245,6 +246,17 @@ export class ArrowsSettingTab extends PluginSettingTab {
 					this.plugin.settings.showHeaderManagerButton = value;
 					await this.plugin.saveSettings();
 					this.plugin.refreshHeaderManagerActions?.();
+				}));
+
+		new Setting(containerEl)
+			.setName("Shared Branch Routing")
+			.setDesc("รวมกิ่งที่มีต้นทางเดียวกันเมื่อมีพื้นที่พอ ปิดเพื่อเทียบกับเส้นแยก โดยไม่แก้ไขโน้ต")
+			.addToggle(toggle => toggle.setValue(this.plugin.settings.sharedBranchRouting !== false)
+				.onChange(async enabled => {
+					this.plugin.settings.sharedBranchRouting = enabled;
+					this.plugin.reconfigureArrowsConfig();
+					await this.plugin.saveSettings();
+					this.plugin.reloadArrowsViewPlugin();
 				}));
 
 		new Setting(containerEl)

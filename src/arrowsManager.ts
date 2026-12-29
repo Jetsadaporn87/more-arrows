@@ -28,7 +28,7 @@ import {
 	computeLogicalBoxGeometry,
 	resolveBoxAnchorRect
 } from "./svgPathGenerator";
-import { visibleBoxRouter } from "./visibleBoxRouting";
+import { measureListTarget, visibleBoxRouter } from "./visibleBoxRouting";
 import { ArrowRenderSpec, BoxRenderSpec, LabelLayoutHint, SvgArrowEntry, SvgOverlayRenderer } from "./svgOverlayRenderer";
 
 interface PendingMarginDraw {
@@ -38,6 +38,7 @@ interface PendingMarginDraw {
 	groupKey: string;
 	startPoint: Point;
 	endPoint: Point;
+	listTarget?: ReturnType<typeof measureListTarget>;
 	textLeft: number;
 	explicitTrack?: number;
 	startOffscreen: OffscreenPosition;
@@ -87,7 +88,7 @@ export class ArrowsManager {
 	drawArrows(arrowIdentifierCollections: ArrowIdentifierCollection[]) {
 		const origin = this.getHostOrigin();
 		const config = getArrowConfigFromView(this.view);
-		const routeLiveBoxes = visibleBoxRouter(this.view.contentDOM, origin, config.incrementalRouting !== false);
+		const routeLiveBoxes = visibleBoxRouter(this.view.contentDOM, origin, config.incrementalRouting !== false, config.sharedBranchRouting !== false);
 		const specs: ArrowRenderSpec[] = [];
 		const boxSpecs: BoxRenderSpec[] = [];
 		const seenBoxEndpoints = new Set<string>();
@@ -197,7 +198,7 @@ export class ArrowsManager {
 
 				const routed = startBox && endBox &&
 					(arrowType === constants.MARGIN || arrowType === constants.STRAIGHT)
-					? routeLiveBoxes(startBox.geometry, endBox.geometry, arrowType === constants.MARGIN, endIndex, `${collection.identifier}::${endIndex}`)
+					? routeLiveBoxes(startBox.geometry, endBox.geometry, arrowType === constants.MARGIN, endIndex, `${collection.identifier}::${endIndex}`, multiCount > 1)
 					: null;
 				if (routed) {
 					generated = routed;
@@ -259,7 +260,7 @@ export class ArrowsManager {
 								)
 							: undefined;
 						if (showStartMarker && showEndMarker && !start.arrowData.isBox && !end.arrowData.isBox && config.diagonalArrowStyle === "fluid") {
-							routeLiveBoxes.queue(`${collection.identifier}::${endIndex}`, startRect, endRect);
+							routeLiveBoxes.queue(`${collection.identifier}::${endIndex}`, startRect, endRect, multiCount > 1);
 						}
 						generated = routeLiveBoxes.diagonal(`${collection.identifier}::${endIndex}`, () => buildDiagonalArrowPath({
 							startRect,
@@ -310,6 +311,8 @@ export class ArrowsManager {
 					minAnchorX = Math.min(minAnchorX, anchors.startPoint.x, anchors.endPoint.x);
 
 					pendingMargins.push({
+						listTarget: multiCount > 1 && config.sharedBranchRouting !== false && !end.arrowData.isBox
+							? measureListTarget(endEl, origin) : undefined,
 						key: `${collection.identifier}::${endIndex}`,
 						arrowId: collection.identifier,
 						branchIndex: endIndex,
@@ -385,6 +388,12 @@ export class ArrowsManager {
 					endOffscreen: item.endOffscreen
 				});
 				if (!generated) continue;
+				if (!item.startOffscreen && !item.endOffscreen) {
+					routeLiveBoxes.share(item.key, {
+						kind: "margin", start: item.startPoint, listTarget: item.listTarget,
+						end: branchTips.get(item) ?? item.endPoint, lane: generated.labelPoint.x
+					});
+				}
 				item.onConfirm?.();
 
 				specs.push({

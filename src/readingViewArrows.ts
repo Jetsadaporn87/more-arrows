@@ -1,7 +1,7 @@
 import { MarkdownPostProcessorContext, MarkdownRenderChild, MarkdownView, Workspace } from "obsidian";
 import * as constants from "./consts";
 import { ArrowsPluginSettings, LabelOrientation } from "./settings";
-import { visibleBoxRouter } from "./visibleBoxRouting";
+import { measureListTarget, visibleBoxRouter } from "./visibleBoxRouting";
 import { ArrowRenderSpec, BoxRenderSpec, LabelLayoutHint, SvgOverlayRenderer } from "./svgOverlayRenderer";
 import {
 	GeneratedArrowPath,
@@ -221,12 +221,14 @@ interface DocArrowMeta {
 }
 
 interface PendingRvMarginDraw {
+	live: boolean;
 	key: string;
 	arrowId: string;
 	branchIndex: number;
 	groupKey: string;
 	startPoint: Point;
 	endPoint: Point;
+	listTarget?: ReturnType<typeof measureListTarget>;
 	textLeft: number;
 	explicitTrack?: number;
 	startOffscreen: OffscreenPosition;
@@ -638,7 +640,7 @@ export class ReadingViewInstance {
 			const visibleTop = previewRect.top - origin.top;
 			const visibleBottom = previewRect.bottom - origin.top;
 			const hostHeight = this.svgHost.scrollHeight;
-			const routeLiveBoxes = visibleBoxRouter(this.svgHost, origin, settings.incrementalRouting !== false);
+			const routeLiveBoxes = visibleBoxRouter(this.svgHost, origin, settings.incrementalRouting !== false, settings.sharedBranchRouting !== false);
 			const specs: ArrowRenderSpec[] = [];
 			const boxSpecs: BoxRenderSpec[] = [];
 			const pendingMargins: PendingRvMarginDraw[] = [];
@@ -716,6 +718,14 @@ export class ReadingViewInstance {
 					continue;
 				}
 
+				// A hidden sibling is still in DOM order. Do not compact its neighbours
+				// into earlier branch slots or resurrect the hidden tip from cache.
+				const partialFold = domCol && liveEnds.length < domCol.ends.length;
+				if (partialFold) {
+					this.docState.anchorCache.delete(id);
+					cached = undefined;
+				}
+
 				// Prune stale cached-only arrows whose cached coordinates now fall below collapsed host height
 				if (!domCol?.start && !hasAnyDomEnd && cached) {
 					const staleStart = Boolean(cached.startRect && cached.startRect.top > hostHeight + 20);
@@ -737,7 +747,7 @@ export class ReadingViewInstance {
 						cached.startRect = liveStartRect;
 						cached.startBlockLeft = liveStartBlockLeft;
 					}
-					if (liveEnds.length > 0) {
+					if (!partialFold && liveEnds.length > 0) {
 						if (liveEnds.length >= cached.ends.length) {
 							cached.ends = liveEnds.map((e) => ({
 								arrowData: e.item.arrowData,
@@ -897,7 +907,7 @@ export class ReadingViewInstance {
 				}
 
 				const multiCount = Math.max(
-					liveEnds.length,
+					domCol?.ends.length ?? 0,
 					cached?.ends.length ?? 0,
 					docMeta?.ends.length ?? 0
 				);
@@ -905,7 +915,13 @@ export class ReadingViewInstance {
 
 				// Map each live end onto its matching cached index when partially virtualized
 				const matchedLiveByIdx = new Map<number, (typeof liveEnds)[number]>();
-				if (liveEnds.length > 0) {
+				if (partialFold && domCol) {
+					const byItem = new Map(liveEnds.map(e => [e.item,e]));
+					domCol.ends.forEach((item,idx) => {
+						const found = byItem.get(item);
+						if (found) matchedLiveByIdx.set(idx,found);
+					});
+				} else if (liveEnds.length > 0) {
 					if (!cached || liveEnds.length >= cached.ends.length) {
 						liveEnds.forEach((le, i) => matchedLiveByIdx.set(i, le));
 					} else {
@@ -931,6 +947,7 @@ export class ReadingViewInstance {
 
 				for (let endIndex = 0; endIndex < multiCount; endIndex++) {
 					const liveEnd = matchedLiveByIdx.get(endIndex);
+					if (partialFold && !liveEnd && endIndex < (domCol?.ends.length ?? 0)) continue;
 					const cachedEnd = cached?.ends[endIndex];
 					const endArrowData =
 						liveEnd?.item.arrowData ?? cachedEnd?.arrowData ?? docMeta?.ends[endIndex];
@@ -1059,7 +1076,7 @@ export class ReadingViewInstance {
 
 					const routed = startIsLive && endIsLive && liveStartBoxGeom && liveEnd?.boxGeom &&
 						(arrowType === constants.MARGIN || arrowType === constants.STRAIGHT)
-						? routeLiveBoxes(liveStartBoxGeom, liveEnd.boxGeom, arrowType === constants.MARGIN, endIndex, `rv::${id}::${endIndex}`)
+						? routeLiveBoxes(liveStartBoxGeom, liveEnd.boxGeom, arrowType === constants.MARGIN, endIndex, `rv::${id}::${endIndex}`, multiCount > 1)
 						: null;
 					if (routed) {
 						generated = routed;
@@ -1112,7 +1129,7 @@ export class ReadingViewInstance {
 								)
 							: undefined;
 						if (startIsLive && endIsLive && !effectiveStartData.isBox && !endArrowData.isBox && settings.diagonalArrowStyle === "fluid") {
-								routeLiveBoxes.queue(`rv::${id}::${endIndex}`, resolvedStartRect, resolvedEndRect);
+								routeLiveBoxes.queue(`rv::${id}::${endIndex}`, resolvedStartRect, resolvedEndRect, multiCount > 1);
 							}
 							generated = routeLiveBoxes.diagonal(`rv::${id}::${endIndex}`, () => buildDiagonalArrowPath({
 							startRect: resolvedStartRect,
@@ -1170,6 +1187,9 @@ export class ReadingViewInstance {
 						minAnchorX = Math.min(minAnchorX, startPoint.x, endPoint.x);
 
 						pendingMargins.push({
+							listTarget: multiCount > 1 && settings.sharedBranchRouting !== false && !endArrowData.isBox
+								? measureListTarget(edgeEndEl, origin) : undefined,
+							live: startIsLive && endIsLive,
 							key: `rv::${id}::${endIndex}`,
 							arrowId: id,
 							branchIndex: endIndex,
@@ -1239,6 +1259,12 @@ export class ReadingViewInstance {
 						endOffscreen: item.endOffscreen
 					});
 					if (!generated) continue;
+					if (!item.startOffscreen && !item.endOffscreen && item.live) {
+						routeLiveBoxes.share(item.key, {
+							kind: "margin", start: item.startPoint, listTarget: item.listTarget,
+							end: branchTips.get(item) ?? item.endPoint, lane: generated.labelPoint.x
+						});
+					}
 
 					specs.push({
 						key: item.key,

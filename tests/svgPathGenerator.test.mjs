@@ -72,6 +72,37 @@ describe("QA-05 visible box routing at a 330px text column", () => {
 		assert.ok(route);
 		assert.ok(parseSvgCommands(route.d).every(c => c.nums[1] < 287));
 	});
+	test("QA05-R2 shallow clear links run level between the rows and enter each box vertically", () => {
+		const wide = {...bounds, contentRight: 720, maxSafeX: 760};
+		for (const gap of [18.38, 26.39]) {
+			const upper = makeRect(-2.5, 100, 76, 21.62);
+			const lower = makeRect(492, upper.bottom + gap, 85, 21.62);
+			const text = [makeRect(75, 101, 490, 19), makeRect(0, lower.top + 1, 490, 19)];
+			for (const [s,t] of [[upper,lower],[lower,upper]]) {
+				const route = routeBoxPair(s,t,wide,text,false);
+				const [start,turn1,turn2,end] = route.routePoints;
+				assert.equal(start.x, s.left + s.width/2);
+				assert.equal(end.x, t.left + t.width/2);
+				assert.equal(turn1.x, start.x);
+				assert.equal(turn2.x, end.x);
+				assert.equal(turn1.y, turn2.y);
+				assert.ok(Math.abs(turn1.y - (upper.bottom + lower.top)/2) < 0.01);
+				assert.deepEqual(route.labelPoint, {x:285, y:turn1.y});
+				const cmds = parseSvgCommands(route.d);
+				assert.deepEqual(cmds.map(c => c.cmd), ["M","L","Q","L","Q","L"]);
+				assert.equal(cmds.at(-2).nums[2], cmds.at(-1).nums[0]);
+				assert.equal(Math.sign(cmds.at(-1).nums[1] - cmds.at(-2).nums[3]), s===upper ? 1 : -1);
+			}
+		}
+	});
+	test("QA05-R2 keep clear direct links when tight, steep, outside bounds or blocked only on the center rail", () => {
+		const upper = makeRect(0,0,40,20), lower = makeRect(264,50,40,20);
+		assert.equal(routeBoxPair(upper,makeRect(264,34,40,20),bounds,[],false),null);
+		assert.equal(routeBoxPair(upper,makeRect(38,50,40,20),bounds,[],false),null);
+		assert.equal(routeBoxPair(upper,lower,{...bounds,maxSafeX:280},[],false),null);
+		assert.equal(routeBoxPair(upper,lower,bounds,[makeRect(48,34,10,2)],false),null);
+		assert.ok(routeBoxPair(upper,lower,bounds,[],false));
+	});
 	test("QA05-R3 keep clear direct links; leave distinct margin rows on their track", () => {
 		assert.equal(routeBoxPair(a,b,bounds,[],false), null);
 		assert.equal(routeBoxPair(a,b,bounds,rows,true), null);

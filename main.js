@@ -186,6 +186,12 @@ var ArrowsSettingTab = class extends import_obsidian.PluginSettingTab {
       await this.plugin.saveSettings();
       this.plugin.refreshHeaderManagerActions?.();
     }));
+    new import_obsidian.Setting(containerEl).setName("Shared Branch Routing").setDesc("\u0E23\u0E27\u0E21\u0E01\u0E34\u0E48\u0E07\u0E17\u0E35\u0E48\u0E21\u0E35\u0E15\u0E49\u0E19\u0E17\u0E32\u0E07\u0E40\u0E14\u0E35\u0E22\u0E27\u0E01\u0E31\u0E19\u0E40\u0E21\u0E37\u0E48\u0E2D\u0E21\u0E35\u0E1E\u0E37\u0E49\u0E19\u0E17\u0E35\u0E48\u0E1E\u0E2D \u0E1B\u0E34\u0E14\u0E40\u0E1E\u0E37\u0E48\u0E2D\u0E40\u0E17\u0E35\u0E22\u0E1A\u0E01\u0E31\u0E1A\u0E40\u0E2A\u0E49\u0E19\u0E41\u0E22\u0E01 \u0E42\u0E14\u0E22\u0E44\u0E21\u0E48\u0E41\u0E01\u0E49\u0E44\u0E02\u0E42\u0E19\u0E49\u0E15").addToggle((toggle) => toggle.setValue(this.plugin.settings.sharedBranchRouting !== false).onChange(async (enabled) => {
+      this.plugin.settings.sharedBranchRouting = enabled;
+      this.plugin.reconfigureArrowsConfig();
+      await this.plugin.saveSettings();
+      this.plugin.reloadArrowsViewPlugin();
+    }));
     new import_obsidian.Setting(containerEl).setName("Native Incremental Router (\u0E17\u0E14\u0E25\u0E2D\u0E07)").setDesc("\u0E08\u0E33\u0E40\u0E2A\u0E49\u0E19\u0E01\u0E23\u0E2D\u0E1A\u0E41\u0E25\u0E30\u0E08\u0E31\u0E14\u0E40\u0E2A\u0E49\u0E19\u0E08\u0E38\u0E14\u0E43\u0E19\u0E1A\u0E23\u0E23\u0E17\u0E31\u0E14\u0E40\u0E14\u0E35\u0E22\u0E27\u0E01\u0E31\u0E19\u0E43\u0E2B\u0E49\u0E2B\u0E25\u0E1A\u0E40\u0E2A\u0E49\u0E19\u0E01\u0E23\u0E2D\u0E1A \u0E1B\u0E34\u0E14\u0E40\u0E1E\u0E37\u0E48\u0E2D\u0E43\u0E0A\u0E49\u0E23\u0E30\u0E1A\u0E1A\u0E40\u0E14\u0E34\u0E21").addToggle((toggle) => toggle.setValue(this.plugin.settings.incrementalRouting !== false).onChange(async (enabled) => {
       this.plugin.settings.incrementalRouting = enabled;
       this.plugin.reconfigureArrowsConfig();
@@ -999,6 +1005,143 @@ function crossesText(a, b, rows) {
   }
   return false;
 }
+function listApproach(port, bounds) {
+  const t = port.listTarget;
+  if (!t)
+    return;
+  const { bullet, radius, dot, dotWidth, lineHeight } = t;
+  const y = port.end.y;
+  const rise = radius + 6;
+  const gap = dotWidth / 2 + 3.5;
+  const tip = { x: dot.x - 0.8 * gap, y: dot.y - 0.6 * gap };
+  const crest = { x: bullet.x, y: bullet.y - rise };
+  const entry = { x: bullet.x - 15, y };
+  const control = tip.x - (tip.y - crest.y) * 4 / 3;
+  if (Math.abs(y - dot.y) > 1 || Math.abs(y - bullet.y) > 2 || entry.x < port.end.x || tip.x > bounds.maxSafeX || tip.x - bullet.x < radius + 3 || control < bullet.x || tip.y <= crest.y || dot.y - crest.y + 3 > lineHeight / 2)
+    return;
+  return {
+    entry,
+    crest,
+    tip,
+    d: ` C ${fmt(entry.x + 7)} ${fmt(y)} ${fmt(crest.x - 9)} ${fmt(crest.y)} ${fmt(crest.x)} ${fmt(crest.y)} Q ${fmt(control)} ${fmt(crest.y)} ${fmt(tip.x)} ${fmt(tip.y)}`
+  };
+}
+function branchTree(source, tips, vertical, lane, bounds, obstacles) {
+  const along = (p) => vertical ? p.y : p.x;
+  const across = (p) => vertical ? p.x : p.y;
+  const onLane = (v) => vertical ? { x: lane, y: v } : { x: v, y: lane };
+  const anchors = [source, ...tips];
+  const positions = anchors.map(along).sort((a, b) => a - b);
+  const side = Math.sign(lane - across(source));
+  if (!side || anchors.some((p) => (lane - across(p)) * side < 5) || positions.some((v, i) => i > 0 && v - positions[i - 1] < 4))
+    return null;
+  const first = positions[0], last = positions[positions.length - 1], from = along(source);
+  const middle = from > first && from < last;
+  const stem = middle ? [source, onLane(from)] : [source, onLane(from), onLane(from === first ? last : first)];
+  const segments2 = [stem, ...tips.map((t) => [onLane(along(t)), t])];
+  if (middle)
+    segments2.push([onLane(first), onLane(last)]);
+  for (const points of segments2) {
+    for (let i = 0; i < points.length; i++) {
+      const p = points[i];
+      if (!Number.isFinite(p.x) || !Number.isFinite(p.y) || p.x < bounds.minSafeX || p.x > bounds.maxSafeX || i && crossesText(points[i - 1], p, obstacles))
+        return null;
+    }
+  }
+  const railEnds = /* @__PURE__ */ new Map();
+  const arms = tips.map((tip, i) => {
+    const v = along(tip), direction = Math.sign(v - from);
+    const previous = positions[positions.indexOf(v) - direction];
+    const r = Math.min(6, Math.abs(previous - v) / 2, Math.abs(across(tip) - lane) - 5);
+    const entry = onLane(v - direction * r);
+    const exit = vertical ? { x: lane - side * r, y: v } : { x: v, y: lane - side * r };
+    const corner = onLane(v);
+    const points = segments2[i + 1];
+    if (r < 0.5 || crossesText(entry, exit, obstacles)) {
+      return { d: buildRoundedPolylinePath(points, 0), labelPoint: tip, routePoints: points };
+    }
+    railEnds.set(v, entry);
+    const d2 = `M ${fmt(entry.x)} ${fmt(entry.y)} Q ${fmt(corner.x)} ${fmt(corner.y)} ${fmt(exit.x)} ${fmt(exit.y)} L ${fmt(tip.x)} ${fmt(tip.y)}`;
+    return { d: d2, labelPoint: tip, routePoints: points };
+  });
+  const railEnd = (v) => railEnds.get(v) ?? onLane(v);
+  if (!middle)
+    stem[2] = railEnd(from === first ? last : first);
+  const radius = Math.min(6, Math.abs(from === first ? positions[1] - first : last - positions[positions.length - 2]) / 2);
+  let d = buildRoundedPolylinePath(stem, radius);
+  if (!d)
+    return null;
+  const crossbar = middle ? [railEnd(first), railEnd(last)] : void 0;
+  if (crossbar)
+    d += " " + buildRoundedPolylinePath(crossbar, 0);
+  return { trunk: { d, labelPoint: onLane((first + last) / 2), routePoints: stem }, crossbar, arms };
+}
+function buildSharedBranchPath(ports, bounds, rows) {
+  if (ports.length < 2 || ports.length > 64)
+    return null;
+  const head = ports[0];
+  if (head.kind === "margin") {
+    const tips = [];
+    const approaches = [];
+    let lane = head.lane;
+    let x = head.start.x;
+    for (const port of ports) {
+      if (port.kind !== "margin" || Math.abs(port.start.y - head.start.y) > 1)
+        return null;
+      const approach = listApproach(port, bounds);
+      approaches.push(approach);
+      tips.push(approach?.entry ?? port.end);
+      lane = Math.min(lane, port.lane);
+      x = Math.min(x, port.start.x);
+    }
+    const tree = branchTree({ x, y: head.start.y }, tips, true, lane, bounds, []);
+    if (!tree)
+      return null;
+    approaches.forEach((approach, i) => {
+      if (!approach)
+        return;
+      const arm = tree.arms[i];
+      arm.d += approach.d;
+      arm.labelPoint = approach.tip;
+      arm.routePoints = [...arm.routePoints ?? [], approach.crest, approach.tip];
+    });
+    return tree;
+  }
+  const a = head.start, ends = [];
+  for (const port of ports) {
+    if (port.kind !== head.kind || port.start.left !== a.left || port.start.top !== a.top || port.start.right !== a.right || port.start.bottom !== a.bottom)
+      return null;
+    ends.push(port.end);
+  }
+  const all = [a, ...ends];
+  const occupied = [...rows, ...all];
+  const cx = (r) => (r.left + r.right) / 2;
+  const cy = (r) => (r.top + r.bottom) / 2;
+  if (ends.every((r) => Math.abs(cy(r) - cy(a)) < Math.min(r.height, a.height) * 0.55)) {
+    for (const sign of [-1, 1]) {
+      const edge = (r) => sign < 0 ? r.top : r.bottom;
+      const port = (r) => ({ x: cx(r), y: edge(r) + sign * 3 });
+      for (const depth of [16, 12]) {
+        const lane = sign * (Math.max(...all.map((r) => sign * edge(r))) + depth);
+        const tree = branchTree(port(a), ends.map(port), false, lane, bounds, occupied);
+        if (tree)
+          return tree;
+      }
+    }
+  } else if (head.kind === "fluid") {
+    const port = (r) => ({ x: r.right + 3, y: cy(r) });
+    const top = Math.min(...all.map(cy)), bottom = Math.max(...all.map(cy));
+    let lane = Math.min(bounds.maxSafeX, Math.max(...all.map((r) => r.right)) + 40);
+    for (const row of rows.filter((r) => r.bottom >= top - 2 && r.top <= bottom + 2).sort((a2, b) => a2.left - b.left)) {
+      if (row.left > lane + 2)
+        break;
+      if (row.right >= lane - 2)
+        lane = Math.min(bounds.maxSafeX, row.right + 8);
+    }
+    return branchTree(port(a), ends.map(port), true, lane, bounds, occupied);
+  }
+  return null;
+}
 function routeBoxPair(a, b, bounds, rows, margin, branch = 0) {
   const ax = (a.left + a.right) / 2, bx = (b.left + b.right) / 2;
   const ay = (a.top + a.bottom) / 2, by = (b.top + b.bottom) / 2;
@@ -1006,7 +1149,8 @@ function routeBoxPair(a, b, bounds, rows, margin, branch = 0) {
   if (margin && !sameRow)
     return null;
   const direct = computeTrimmedStraightEndpoints(a, b, true, true);
-  if (!margin && direct && !crossesText(direct.start, direct.end, rows))
+  const clearDirect = !margin && direct && !crossesText(direct.start, direct.end, rows);
+  if (clearDirect && (sameRow || Math.abs(bx - ax) < Math.max(60, 4 * Math.abs(direct.end.y - direct.start.y))))
     return null;
   const occupied = [a, b, ...rows];
   const lift = 13 + Math.min(branch, 3) * 4;
@@ -1035,6 +1179,17 @@ function routeBoxPair(a, b, bounds, rows, margin, branch = 0) {
       cost = score;
     }
   };
+  if (clearDirect) {
+    const sign = by > ay ? 1 : -1;
+    const sy = sign > 0 ? a.bottom : a.top;
+    const ty = sign > 0 ? b.top : b.bottom;
+    const gap = (ty - sy) * sign;
+    if (gap >= 18) {
+      const rail = (sy + ty) / 2;
+      consider([{ x: ax, y: sy + sign * 3 }, { x: ax, y: rail }, { x: bx, y: rail }, { x: bx, y: ty - sign * 3 }]);
+    }
+    return best;
+  }
   if (sameRow) {
     for (const sign of branch % 2 ? [1, -1] : [-1, 1]) {
       const sy = sign < 0 ? a.top : a.bottom;
@@ -1375,12 +1530,50 @@ function resolveBoxAnchorRect(geometry, referenceY) {
 }
 
 // src/visibleBoxRouting.ts
-function visibleBoxRouter(root, origin, enabled = false) {
+function measureListTarget(el, origin) {
+  if (!el?.classList?.contains("arrow-identifier-prettified-circle"))
+    return;
+  const row = el.closest(".cm-line,li");
+  const marker = row?.querySelector(".list-bullet");
+  if (!row || !marker || marker.closest(".cm-line,li") !== row || row.matches(".task-list-item,.HyperMD-task-line") || !(marker.compareDocumentPosition(el) & 4))
+    return;
+  const prefix = el.ownerDocument.createRange();
+  prefix.setStartAfter(marker);
+  prefix.setEndBefore(el);
+  if (prefix.toString().replace(/[\s\u200b]/g, "") || Array.from(row.querySelectorAll("input,img:not(.cm-widgetBuffer),.internal-embed")).some((node) => node.closest(".cm-line,li") === row && prefix.intersectsNode(node)))
+    return;
+  const style = el.ownerDocument.defaultView?.getComputedStyle(marker, "::after");
+  if (!style || style.transform !== "none")
+    return;
+  const w = parseFloat(style.width), h = parseFloat(style.height);
+  const left = parseFloat(style.left), top = parseFloat(style.top);
+  if (![w, h, left, top].every(Number.isFinite) || Math.min(w, h) < 1)
+    return;
+  const b = marker.getBoundingClientRect(), d = el.getBoundingClientRect();
+  if (d.width < 8 || d.height < 1 || b.height < 1 || b.left >= d.left)
+    return;
+  return {
+    bullet: { x: b.left + left + w / 2 - origin.left, y: b.top + top + h / 2 - origin.top },
+    radius: Math.max(w, h) / 2,
+    dot: { x: d.left + d.width / 2 - origin.left, y: d.top + d.height / 2 - origin.top },
+    dotWidth: d.width,
+    lineHeight: b.height
+  };
+}
+function visibleBoxRouter(root, origin, enabled = false, shared = true) {
   const stats = { hits: 0, solves: 0 };
   const previous = enabled ? frames.get(root) : void 0;
   const current = /* @__PURE__ */ new Map();
   const pending = /* @__PURE__ */ new Map();
   const lanes = [];
+  const boxLanes = /* @__PURE__ */ new Map();
+  const ports = /* @__PURE__ */ new Map();
+  const priorTrees = enabled && shared ? trees.get(root) : void 0;
+  const nextTrees = /* @__PURE__ */ new Map();
+  function share(key, port) {
+    if (shared)
+      ports.set(key, port);
+  }
   function reuse(key, signature, compute) {
     const last = previous?.get(key);
     const hit = last?.signature === signature;
@@ -1428,7 +1621,7 @@ function visibleBoxRouter(root, origin, enabled = false) {
     }
     return rows;
   }
-  const boxes = (start, end, margin, branch, key) => {
+  const boxes = (start, end, margin, branch, key, multi = false) => {
     const a = resolveBoxAnchorRect(start, (end.boundsRect.top + end.boundsRect.bottom) / 2);
     const b = resolveBoxAnchorRect(end, (start.boundsRect.top + start.boundsRect.bottom) / 2);
     if (margin && Math.abs(a.top - b.top) > Math.max(a.height, b.height))
@@ -1440,6 +1633,8 @@ function visibleBoxRouter(root, origin, enabled = false) {
     const top = Math.min(a.top, b.top) - 32, bottom = Math.max(a.bottom, b.bottom) + 32;
     const local = measured.filter((r) => r.bottom >= top && r.top <= bottom);
     const draw = () => routeBoxPair(a, b, origin, local, margin, branch);
+    if (multi && margin)
+      share(key, { kind: "inline", start: a, end: b });
     if (!enabled)
       return draw();
     const path = reuse("box:" + key, JSON.stringify([
@@ -1454,10 +1649,12 @@ function visibleBoxRouter(root, origin, enabled = false) {
       local.map(coords)
     ]), draw);
     if (path?.routePoints)
-      reserve(path.routePoints, lanes);
+      boxLanes.set(key, path.routePoints);
     return path;
   };
-  function queue(key, a, b) {
+  function queue(key, a, b, multi = false) {
+    if (multi)
+      share(key, { kind: "fluid", start: a, end: b });
     if (enabled && pending.size < 128 && Math.abs(a.top + a.bottom - b.top - b.bottom) < 24 && Math.abs(a.left + a.right - b.left - b.right) > 64)
       pending.set(key, [a, b]);
   }
@@ -1467,7 +1664,95 @@ function visibleBoxRouter(root, origin, enabled = false) {
       return generate();
     return reuse("arc:" + key, JSON.stringify(pair.map(coords)), generate);
   }
+  function mergeBranches(specs, boxes2) {
+    const groups = /* @__PURE__ */ new Map();
+    for (const spec of specs) {
+      const group = groups.get(spec.arrowId) ?? [];
+      group.push(spec);
+      groups.set(spec.arrowId, group);
+    }
+    for (const [id, group] of groups) {
+      if (group.length < 2 || group.length > 64 || !group.every((s) => ports.has(s.key)))
+        continue;
+      const ends = group.map((s) => ports.get(s.key));
+      let obstacles = [];
+      if (ends[0].kind !== "margin") {
+        if (measured === void 0)
+          measured = measure();
+        const work = (measured?.length ?? 0) + boxes2.length + lanes.length + boxLanes.size * 6 + 1;
+        if (!measured || (remaining -= work) < 0)
+          continue;
+        const own = new Set(group.map((s) => s.key));
+        const foreign = [];
+        for (const [key, points] of boxLanes) {
+          if (!own.has(key))
+            reserve(points, foreign);
+        }
+        const rects = ends.flatMap((p) => p.kind === "margin" ? [] : [p.start, p.end]);
+        const top = Math.min(...rects.map((r) => r.top)) - 22;
+        const bottom = Math.max(...rects.map((r) => r.bottom)) + 22;
+        const strokes = [...lanes, ...foreign].map((r) => ({
+          left: r.left - 2,
+          right: r.right + 2,
+          width: r.width + 4,
+          top: r.top - 2,
+          bottom: r.bottom + 2,
+          height: r.height + 4
+        }));
+        obstacles = [...measured, ...boxes2.map((b) => b.rect), ...strokes].filter((r) => r.top <= bottom && r.bottom >= top);
+      }
+      const signature = JSON.stringify([origin.minSafeX, origin.maxSafeX, origin.contentRight, ends, obstacles.map(coords)]);
+      const old = priorTrees?.get(id);
+      const hit = old?.signature === signature;
+      if (hit)
+        stats.hits++;
+      else
+        stats.solves++;
+      const tree = hit ? old.tree : buildSharedBranchPath(ends, origin, obstacles);
+      if (enabled && nextTrees.size < 128)
+        nextTrees.set(id, { signature, tree });
+      if (!tree)
+        continue;
+      const first = group[0];
+      specs.push({
+        ...first,
+        key: "trunk::" + id,
+        branchIndex: void 0,
+        pathD: tree.trunk.d,
+        endMarker: null,
+        labelPoint: tree.trunk.labelPoint,
+        labelHint: ends[0].kind === "margin" ? {
+          ...first.labelHint,
+          preferRight: tree.trunk.labelPoint.x - 6,
+          maxRight: Math.min(...group.map((s) => s.labelHint?.maxRight ?? origin.contentLeft - 8))
+        } : first.labelHint
+      });
+      if (tree.trunk.routePoints)
+        reserve(tree.trunk.routePoints, lanes);
+      if (tree.crossbar)
+        reserve(tree.crossbar, lanes);
+      group.forEach((spec, i) => {
+        const arm = tree.arms[i];
+        spec.pathD = arm.d;
+        spec.startMarker = null;
+        spec.label = void 0;
+        spec.labelPoint = void 0;
+        if (arm.routePoints)
+          reserve(arm.routePoints, lanes);
+        pending.delete(spec.key);
+        boxLanes.delete(spec.key);
+      });
+    }
+  }
   function finish(specs, boxSpecs) {
+    if (ports.size > 1)
+      mergeBranches(specs, boxSpecs);
+    if (root && nextTrees.size)
+      trees.set(root, nextTrees);
+    else
+      trees.delete(root);
+    for (const points of boxLanes.values())
+      reserve(points, lanes);
     if (!enabled) {
       frames.delete(root);
       return;
@@ -1501,8 +1786,9 @@ function visibleBoxRouter(root, origin, enabled = false) {
     if (root)
       frames.set(root, current);
   }
-  return Object.assign(boxes, { queue, finish, diagonal, stats });
+  return Object.assign(boxes, { queue, finish, diagonal, share, stats });
 }
+var trees = /* @__PURE__ */ new WeakMap();
 var frames = /* @__PURE__ */ new WeakMap();
 var coords = (r) => [r.left, r.top, r.right, r.bottom];
 function segments(points) {
@@ -2415,7 +2701,7 @@ var ArrowsManager = class {
   drawArrows(arrowIdentifierCollections) {
     const origin = this.getHostOrigin();
     const config = getArrowConfigFromView(this.view);
-    const routeLiveBoxes = visibleBoxRouter(this.view.contentDOM, origin, config.incrementalRouting !== false);
+    const routeLiveBoxes = visibleBoxRouter(this.view.contentDOM, origin, config.incrementalRouting !== false, config.sharedBranchRouting !== false);
     const specs = [];
     const boxSpecs = [];
     const seenBoxEndpoints = /* @__PURE__ */ new Set();
@@ -2484,7 +2770,7 @@ var ArrowsManager = class {
         const showEndMarker = endOffscreen === 0;
         const startRefY = this.getEndpointMidY(start, startEl, startOffscreen, startBox?.geometry ?? null, false, origin);
         const endRefY = this.getEndpointMidY(end, endEl, endOffscreen, endBox?.geometry ?? null, true, origin);
-        const routed = startBox && endBox && (arrowType === MARGIN || arrowType === STRAIGHT) ? routeLiveBoxes(startBox.geometry, endBox.geometry, arrowType === MARGIN, endIndex, `${collection.identifier}::${endIndex}`) : null;
+        const routed = startBox && endBox && (arrowType === MARGIN || arrowType === STRAIGHT) ? routeLiveBoxes(startBox.geometry, endBox.geometry, arrowType === MARGIN, endIndex, `${collection.identifier}::${endIndex}`, multiCount > 1) : null;
         if (routed) {
           generated = routed;
         } else if (arrowType === DIAGONAL || arrowType === STRAIGHT) {
@@ -2503,7 +2789,7 @@ var ArrowsManager = class {
             const startHasTextToRight = startTargetEl ? this.hasTextToRightOnSameVisualLine(startTargetEl, startBox ? startRect : void 0, startBox ? origin : void 0) : void 0;
             const endHasTextToRight = endTargetEl ? this.hasTextToRightOnSameVisualLine(endTargetEl, endBox ? endRect : void 0, endBox ? origin : void 0) : void 0;
             if (showStartMarker && showEndMarker && !start.arrowData.isBox && !end.arrowData.isBox && config.diagonalArrowStyle === "fluid") {
-              routeLiveBoxes.queue(`${collection.identifier}::${endIndex}`, startRect, endRect);
+              routeLiveBoxes.queue(`${collection.identifier}::${endIndex}`, startRect, endRect, multiCount > 1);
             }
             generated = routeLiveBoxes.diagonal(`${collection.identifier}::${endIndex}`, () => buildDiagonalArrowPath({
               startRect,
@@ -2543,6 +2829,7 @@ var ArrowsManager = class {
           }
           minAnchorX = Math.min(minAnchorX, anchors.startPoint.x, anchors.endPoint.x);
           pendingMargins.push({
+            listTarget: multiCount > 1 && config.sharedBranchRouting !== false && !end.arrowData.isBox ? measureListTarget(endEl, origin) : void 0,
             key: `${collection.identifier}::${endIndex}`,
             arrowId: collection.identifier,
             branchIndex: endIndex,
@@ -2610,6 +2897,15 @@ var ArrowsManager = class {
         });
         if (!generated)
           continue;
+        if (!item.startOffscreen && !item.endOffscreen) {
+          routeLiveBoxes.share(item.key, {
+            kind: "margin",
+            start: item.startPoint,
+            listTarget: item.listTarget,
+            end: branchTips.get(item) ?? item.endPoint,
+            lane: generated.labelPoint.x
+          });
+        }
         item.onConfirm?.();
         specs.push({
           key: item.key,
@@ -10041,7 +10337,7 @@ var ReadingViewInstance = class {
       const visibleTop = previewRect.top - origin.top;
       const visibleBottom = previewRect.bottom - origin.top;
       const hostHeight = this.svgHost.scrollHeight;
-      const routeLiveBoxes = visibleBoxRouter(this.svgHost, origin, settings.incrementalRouting !== false);
+      const routeLiveBoxes = visibleBoxRouter(this.svgHost, origin, settings.incrementalRouting !== false, settings.sharedBranchRouting !== false);
       const specs = [];
       const boxSpecs = [];
       const pendingMargins = [];
@@ -10107,6 +10403,11 @@ var ReadingViewInstance = class {
           this.docState.anchorCache.delete(id);
           continue;
         }
+        const partialFold = domCol && liveEnds.length < domCol.ends.length;
+        if (partialFold) {
+          this.docState.anchorCache.delete(id);
+          cached = void 0;
+        }
         if (!domCol?.start && !hasAnyDomEnd && cached) {
           const staleStart = Boolean(cached.startRect && cached.startRect.top > hostHeight + 20);
           const staleEnds = cached.ends.length > 0 && cached.ends.every((e) => e.rect.top > hostHeight + 20);
@@ -10125,7 +10426,7 @@ var ReadingViewInstance = class {
             cached.startRect = liveStartRect;
             cached.startBlockLeft = liveStartBlockLeft;
           }
-          if (liveEnds.length > 0) {
+          if (!partialFold && liveEnds.length > 0) {
             if (liveEnds.length >= cached.ends.length) {
               cached.ends = liveEnds.map((e) => ({
                 arrowData: e.item.arrowData,
@@ -10259,11 +10560,18 @@ var ReadingViewInstance = class {
             });
           });
         }
-        const multiCount = Math.max(liveEnds.length, cached?.ends.length ?? 0, docMeta?.ends.length ?? 0);
+        const multiCount = Math.max(domCol?.ends.length ?? 0, cached?.ends.length ?? 0, docMeta?.ends.length ?? 0);
         if (multiCount === 0)
           continue;
         const matchedLiveByIdx = /* @__PURE__ */ new Map();
-        if (liveEnds.length > 0) {
+        if (partialFold && domCol) {
+          const byItem = new Map(liveEnds.map((e) => [e.item, e]));
+          domCol.ends.forEach((item, idx) => {
+            const found = byItem.get(item);
+            if (found)
+              matchedLiveByIdx.set(idx, found);
+          });
+        } else if (liveEnds.length > 0) {
           if (!cached || liveEnds.length >= cached.ends.length) {
             liveEnds.forEach((le, i) => matchedLiveByIdx.set(i, le));
           } else {
@@ -10288,6 +10596,8 @@ var ReadingViewInstance = class {
         const startIsLive = Boolean(domCol?.start && liveStartRect);
         for (let endIndex = 0; endIndex < multiCount; endIndex++) {
           const liveEnd = matchedLiveByIdx.get(endIndex);
+          if (partialFold && !liveEnd && endIndex < (domCol?.ends.length ?? 0))
+            continue;
           const cachedEnd = cached?.ends[endIndex];
           const endArrowData = liveEnd?.item.arrowData ?? cachedEnd?.arrowData ?? docMeta?.ends[endIndex];
           if (!endArrowData)
@@ -10368,7 +10678,7 @@ var ReadingViewInstance = class {
           const { startMarker, endMarker } = getStartEndMarkers(effectiveStartData.arrowArrowhead, endArrowData.arrowArrowhead);
           let generated = null;
           let labelHint;
-          const routed = startIsLive && endIsLive && liveStartBoxGeom && liveEnd?.boxGeom && (arrowType === MARGIN || arrowType === STRAIGHT) ? routeLiveBoxes(liveStartBoxGeom, liveEnd.boxGeom, arrowType === MARGIN, endIndex, `rv::${id}::${endIndex}`) : null;
+          const routed = startIsLive && endIsLive && liveStartBoxGeom && liveEnd?.boxGeom && (arrowType === MARGIN || arrowType === STRAIGHT) ? routeLiveBoxes(liveStartBoxGeom, liveEnd.boxGeom, arrowType === MARGIN, endIndex, `rv::${id}::${endIndex}`, multiCount > 1) : null;
           if (routed) {
             generated = routed;
           } else if (arrowType === STRAIGHT) {
@@ -10388,7 +10698,7 @@ var ReadingViewInstance = class {
             const startHasTextToRight = edgeStartEl ? this.hasTextToRightOnSameVisualLine(edgeStartEl, startIsLive && liveStartBoxGeom ? resolvedStartRect : void 0, startIsLive && liveStartBoxGeom ? origin : void 0) : void 0;
             const endHasTextToRight = edgeEndEl ? this.hasTextToRightOnSameVisualLine(edgeEndEl, endIsLive && liveEnd?.boxGeom ? resolvedEndRect : void 0, endIsLive && liveEnd?.boxGeom ? origin : void 0) : void 0;
             if (startIsLive && endIsLive && !effectiveStartData.isBox && !endArrowData.isBox && settings.diagonalArrowStyle === "fluid") {
-              routeLiveBoxes.queue(`rv::${id}::${endIndex}`, resolvedStartRect, resolvedEndRect);
+              routeLiveBoxes.queue(`rv::${id}::${endIndex}`, resolvedStartRect, resolvedEndRect, multiCount > 1);
             }
             generated = routeLiveBoxes.diagonal(`rv::${id}::${endIndex}`, () => buildDiagonalArrowPath({
               startRect: resolvedStartRect,
@@ -10444,6 +10754,8 @@ var ReadingViewInstance = class {
             }
             minAnchorX = Math.min(minAnchorX, startPoint.x, endPoint.x);
             pendingMargins.push({
+              listTarget: multiCount > 1 && settings.sharedBranchRouting !== false && !endArrowData.isBox ? measureListTarget(edgeEndEl, origin) : void 0,
+              live: startIsLive && endIsLive,
               key: `rv::${id}::${endIndex}`,
               arrowId: id,
               branchIndex: endIndex,
@@ -10505,6 +10817,15 @@ var ReadingViewInstance = class {
           });
           if (!generated)
             continue;
+          if (!item.startOffscreen && !item.endOffscreen && item.live) {
+            routeLiveBoxes.share(item.key, {
+              kind: "margin",
+              start: item.startPoint,
+              listTarget: item.listTarget,
+              end: branchTips.get(item) ?? item.endPoint,
+              lane: generated.labelPoint.x
+            });
+          }
           specs.push({
             key: item.key,
             arrowId: item.arrowId,

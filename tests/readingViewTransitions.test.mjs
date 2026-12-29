@@ -376,7 +376,7 @@ describe("ReadingViewInstance — P1-01/P1-02 logical box & fold parity", () => 
 			endDot.rect = makeRect(160, 222, 10, 18);
 			endP.appendChild(endDot);
 
-			const docText = "{b1|#1e90ff|straight,box}Mixed **Bold** Wrapped{/b1}\n\nTarget {b1}";
+			let docText = "{b1|#1e90ff|straight,box}Mixed **Bold** Wrapped{/b1}\n\nTarget {b1}";
 			const rv = new ReadingViewInstance(
 				previewView,
 				() => ({ ...DEFAULT_SETTINGS }),
@@ -449,6 +449,19 @@ describe("ReadingViewInstance — P1-01/P1-02 logical box & fold parity", () => 
 			}
 			assert.equal(svg.querySelectorAll(".more-arrows-box").length, 0);
 			assert.equal(svg.querySelectorAll(".more-arrows-path").length, 0);
+
+			// QA-11: folded branch 0 must not compact its siblings or leave a ghost.
+			docText += "\n\nSecond {b1}\n\nThird {b1}";
+			for (const top of [270,320]) {
+				const sibling = new RvSimNode("span", {}, "more-arrows-rv-token");
+				sibling.dataset.maSource = "b1";
+				sibling.rect = makeRect(160, top, 10, 18);
+				endP.appendChild(sibling);
+			}
+			rv.scheduleRender();
+			while (scheduled.length) scheduled.splice(0).forEach(cb => cb());
+			const indices = svg.querySelectorAll(".more-arrows-path").map(p => p.attrs["data-arrow-branch"]);
+			assert.deepEqual(indices.sort(), ["1","2"]);
 
 			rv.destroy();
 		} finally {

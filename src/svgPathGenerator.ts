@@ -485,6 +485,173 @@ function crossesText(a: Point, b: Point, rows: readonly Rect[]): boolean {
 	return false;
 }
 
+/** In document order. Branch indices belong to the host, never to geometric sorting. */
+export interface SharedBranchPath {
+	trunk: GeneratedArrowPath;
+	arms: GeneratedArrowPath[];
+	// Split-direction trees have a second subpath starting at the source stem.
+	crossbar?: Point[];
+}
+
+export interface ListTarget {
+	bullet: Point;
+	radius: number;
+	dot: Point;
+	dotWidth: number;
+	lineHeight: number;
+}
+
+export type BranchPort =
+	| { kind: "margin"; start: Point; end: Point; lane: number; listTarget?: ListTarget }
+	| { kind: "inline" | "fluid"; start: Rect; end: Rect };
+
+// Approach a leading dot from above-left. Keep the whole marker clear of
+// the bullet, including its rear fins and the ~2px overhang beyond refX.
+function listApproach(port: Extract<BranchPort, {kind: "margin"}>, bounds: RoutingBounds) {
+	const t = port.listTarget;
+	if (!t) return;
+	const { bullet, radius, dot, dotWidth, lineHeight } = t;
+	const y = port.end.y;
+	const rise = radius + 6;
+	const gap = dotWidth / 2 + 3.5;
+	const tip = { x: dot.x - 0.8 * gap, y: dot.y - 0.6 * gap };
+	const crest = { x: bullet.x, y: bullet.y - rise };
+	const entry = { x: bullet.x - 15, y };
+	const control = tip.x - (tip.y - crest.y) * 4 / 3;
+	if (Math.abs(y-dot.y) > 1 || Math.abs(y-bullet.y) > 2 ||
+		entry.x < port.end.x || tip.x > bounds.maxSafeX ||
+		tip.x - bullet.x < radius + 3 || control < bullet.x ||
+		tip.y <= crest.y || dot.y - crest.y + 3 > lineHeight / 2) return;
+	return {
+		entry, crest, tip,
+		d: ` C ${fmt(entry.x+7)} ${fmt(y)} ${fmt(crest.x-9)} ${fmt(crest.y)} ${fmt(crest.x)} ${fmt(crest.y)}` +
+			` Q ${fmt(control)} ${fmt(crest.y)} ${fmt(tip.x)} ${fmt(tip.y)}`
+	};
+}
+
+// Work in (along, across) coordinates so inline and margin trees have identical
+// junction semantics. The stem owns the source marker. Each arm owns only its tip.
+function branchTree(
+	source: Point, tips: Point[], vertical: boolean, lane: number,
+	bounds: RoutingBounds, obstacles: readonly Rect[]
+): SharedBranchPath | null {
+	const along = (p: Point) => vertical ? p.y : p.x;
+	const across = (p: Point) => vertical ? p.x : p.y;
+	const onLane = (v: number): Point => vertical ? { x: lane, y: v } : { x: v, y: lane };
+	const anchors = [source, ...tips];
+	const positions = anchors.map(along).sort((a,b) => a-b);
+	const side = Math.sign(lane - across(source));
+	if (!side || anchors.some(p => (lane - across(p)) * side < 5) ||
+		positions.some((v,i) => i > 0 && v - positions[i-1] < 4)) return null;
+
+	const first = positions[0], last = positions[positions.length-1], from = along(source);
+	const middle = from > first && from < last;
+	const stem = middle ? [source, onLane(from)] :
+		[source, onLane(from), onLane(from === first ? last : first)];
+	const segments = [stem, ...tips.map(t => [onLane(along(t)), t])];
+	if (middle) segments.push([onLane(first), onLane(last)]);
+	for (const points of segments) {
+		for (let i=0; i<points.length; i++) {
+			const p = points[i];
+			if (!Number.isFinite(p.x) || !Number.isFinite(p.y) ||
+				p.x < bounds.minSafeX || p.x > bounds.maxSafeX ||
+				(i && crossesText(points[i-1],p,obstacles))) return null;
+		}
+	}
+	// Bend each arm away from the source. End the rail at the last bend
+	// on either side, so it never protrudes through the rounded corner.
+	const railEnds = new Map<number, Point>();
+	const arms = tips.map((tip,i) => {
+		const v = along(tip), direction = Math.sign(v-from);
+		const previous = positions[positions.indexOf(v)-direction];
+		const r = Math.min(6, Math.abs(previous-v)/2, Math.abs(across(tip)-lane)-5);
+		const entry = onLane(v-direction*r);
+		const exit = vertical ? {x:lane-side*r,y:v} : {x:v,y:lane-side*r};
+		const corner = onLane(v);
+		const points = segments[i+1];
+		// Keep the orthogonal turn if a rounded corner would cut into text.
+		if (r < 0.5 || crossesText(entry,exit,obstacles)) {
+			return { d: buildRoundedPolylinePath(points,0)!, labelPoint: tip, routePoints: points };
+		}
+		railEnds.set(v,entry);
+		const d = `M ${fmt(entry.x)} ${fmt(entry.y)} Q ${fmt(corner.x)} ${fmt(corner.y)} ${fmt(exit.x)} ${fmt(exit.y)} L ${fmt(tip.x)} ${fmt(tip.y)}`;
+		return { d, labelPoint: tip, routePoints: points };
+	});
+	const railEnd = (v: number) => railEnds.get(v) ?? onLane(v);
+	if (!middle) stem[2] = railEnd(from === first ? last : first);
+	const radius = Math.min(6, Math.abs(from === first ? positions[1]-first : last-positions[positions.length-2]) / 2);
+	let d = buildRoundedPolylinePath(stem,radius);
+	if (!d) return null;
+	const crossbar = middle ? [railEnd(first),railEnd(last)] : undefined;
+	if (crossbar) d += " " + buildRoundedPolylinePath(crossbar,0);
+	return { trunk: { d, labelPoint: onLane((first+last)/2), routePoints: stem }, crossbar, arms };
+}
+
+export function buildSharedBranchPath(
+	ports: readonly BranchPort[], bounds: RoutingBounds, rows: readonly Rect[]
+): SharedBranchPath | null {
+	if (ports.length < 2 || ports.length > 64) return null;
+	const head = ports[0];
+	if (head.kind === "margin") {
+		const tips: Point[] = [];
+		const approaches: ReturnType<typeof listApproach>[] = [];
+		let lane = head.lane;
+		let x = head.start.x;
+		for (const port of ports) {
+			if (port.kind !== "margin" || Math.abs(port.start.y-head.start.y) > 1) return null;
+			const approach = listApproach(port,bounds);
+			approaches.push(approach);
+			tips.push(approach?.entry ?? port.end);
+			lane = Math.min(lane,port.lane);
+			x = Math.min(x,port.start.x);
+		}
+		const tree = branchTree({x,y:head.start.y},tips,true,lane,bounds,[]);
+		if (!tree) return null;
+		approaches.forEach((approach,i) => {
+			if (!approach) return;
+			const arm = tree.arms[i];
+			arm.d += approach.d;
+			arm.labelPoint = approach.tip;
+			arm.routePoints = [...(arm.routePoints ?? []),approach.crest,approach.tip];
+		});
+		return tree;
+	}
+	const a = head.start, ends: Rect[] = [];
+	for (const port of ports) {
+		if (port.kind !== head.kind || port.start.left !== a.left || port.start.top !== a.top ||
+			port.start.right !== a.right || port.start.bottom !== a.bottom) return null;
+		ends.push(port.end);
+	}
+	const all = [a,...ends];
+	const occupied = [...rows,...all];
+	const cx = (r: Rect) => (r.left+r.right)/2;
+	const cy = (r: Rect) => (r.top+r.bottom)/2;
+	if (ends.every(r => Math.abs(cy(r)-cy(a)) < Math.min(r.height,a.height)*0.55)) {
+		for (const sign of [-1,1]) {
+			const edge = (r: Rect) => sign < 0 ? r.top : r.bottom;
+			const port = (r: Rect) => ({x:cx(r),y:edge(r)+sign*3});
+			for (const depth of [16,12]) {
+				const lane = sign * (Math.max(...all.map(r => sign*edge(r))) + depth);
+				const tree = branchTree(port(a), ends.map(port), false, lane, bounds, occupied);
+				if (tree) return tree;
+			}
+		}
+	} else if (head.kind === "fluid") {
+		// Point-to-point references can share a right gutter only with clear exits.
+		const port = (r: Rect) => ({x:r.right+3,y:cy(r)});
+		// Keep the rail near the group even in a wide pane. Move it out
+		// only for obstacles intersecting the rail between the endpoint rows.
+		const top = Math.min(...all.map(cy)), bottom = Math.max(...all.map(cy));
+		let lane = Math.min(bounds.maxSafeX,Math.max(...all.map(r => r.right))+40);
+		for (const row of rows.filter(r => r.bottom >= top-2 && r.top <= bottom+2).sort((a,b) => a.left-b.left)) {
+			if (row.left > lane+2) break;
+			if (row.right >= lane-2) lane = Math.min(bounds.maxSafeX,row.right+8);
+		}
+		return branchTree(port(a),ends.map(port),true,lane,bounds,occupied);
+	}
+	return null;
+}
+
 /** A null result retains the host's existing direct/track path. Never change endpoint order. */
 export function routeBoxPair(
 	a: Rect, b: Rect, bounds: RoutingBounds, rows: readonly Rect[], margin: boolean, branch = 0
@@ -494,7 +661,8 @@ export function routeBoxPair(
 	const sameRow = Math.abs(ay-by) < Math.min(a.height,b.height) * 0.55;
 	if (margin && !sameRow) return null;
 	const direct = computeTrimmedStraightEndpoints(a,b,true,true);
-	if (!margin && direct && !crossesText(direct.start,direct.end,rows)) return null;
+	const clearDirect = !margin && direct && !crossesText(direct.start,direct.end,rows);
+	if (clearDirect && (sameRow || Math.abs(bx-ax) < Math.max(60,4*Math.abs(direct.end.y-direct.start.y)))) return null;
 	const occupied = [a,b,...rows];
 	const lift = 13 + Math.min(branch,3)*4;
 	let best: GeneratedArrowPath | null = null;
@@ -518,6 +686,20 @@ export function routeBoxPair(
 		const d = buildRoundedPolylinePath(points, 5);
 		if (d) { best = {d,labelPoint,routePoints:points}; cost = score; }
 	};
+	if (clearDirect) {
+		// A shallow direct line points along the box edge. Center a short
+		// dogleg between facing edges, keeping 3px of padding and at least
+		// 6px for the marker at either end. Keep the direct path if blocked.
+		const sign = by > ay ? 1 : -1;
+		const sy = sign > 0 ? a.bottom : a.top;
+		const ty = sign > 0 ? b.top : b.bottom;
+		const gap = (ty-sy)*sign;
+		if (gap >= 18) {
+			const rail = (sy+ty)/2;
+			consider([{x:ax,y:sy+sign*3},{x:ax,y:rail},{x:bx,y:rail},{x:bx,y:ty-sign*3}]);
+		}
+		return best;
+	}
 	if (sameRow) {
 		for (const sign of branch % 2 ? [1,-1] : [-1,1]) {
 			const sy = sign < 0 ? a.top : a.bottom;
