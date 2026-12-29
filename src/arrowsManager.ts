@@ -1,3 +1,4 @@
+import { inspectorDisplay } from "./branchDisplay";
 import { EditorView } from "@codemirror/view";
 import { foldedRanges } from "@codemirror/language";
 import {
@@ -87,7 +88,8 @@ export class ArrowsManager {
 
 	drawArrows(arrowIdentifierCollections: ArrowIdentifierCollection[]) {
 		const origin = this.getHostOrigin();
-		const config = getArrowConfigFromView(this.view);
+		const display = inspectorDisplay(this.svgHost, getArrowConfigFromView(this.view));
+		const config = display.config;
 		const routeLiveBoxes = visibleBoxRouter(this.view.contentDOM, origin, config.incrementalRouting !== false, config.sharedBranchRouting !== false);
 		const specs: ArrowRenderSpec[] = [];
 		const boxSpecs: BoxRenderSpec[] = [];
@@ -186,7 +188,7 @@ export class ArrowsManager {
 					end.arrowData.arrowArrowhead
 				);
 
-				const arrowType = start.arrowData.type || constants.MARGIN;
+				const arrowType = display.type(start.arrowData.type || constants.MARGIN, multiCount > 1, Boolean(start.arrowData.isBox || end.arrowData.isBox));
 				const labelOrientation = getEffectiveLabelOrientation(start.arrowData, config);
 				let generated: GeneratedArrowPath | null = null;
 				let labelHint: LabelLayoutHint | undefined;

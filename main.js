@@ -27,7 +27,7 @@ __export(main_exports, {
   default: () => ArrowsPlugin
 });
 module.exports = __toCommonJS(main_exports);
-var import_obsidian7 = require("obsidian");
+var import_obsidian8 = require("obsidian");
 
 // src/settings.ts
 var import_obsidian = require("obsidian");
@@ -253,8 +253,8 @@ var ArrowsSettingTab = class extends import_obsidian.PluginSettingTab {
       }));
       rowSetting.nameEl.empty();
       const titleRow = rowSetting.nameEl.createDiv({ cls: "more-arrows-preset-row" });
-      const dot = titleRow.createSpan({ cls: "more-arrows-preset-chip-dot" });
-      dot.style.backgroundColor = preset.color;
+      const dot2 = titleRow.createSpan({ cls: "more-arrows-preset-chip-dot" });
+      dot2.style.backgroundColor = preset.color;
       titleRow.createSpan({ text: preset.name });
       if (this.editingPresetId === preset.id && this.draftPreset) {
         this.renderPresetEditor(containerEl, this.draftPreset, false);
@@ -342,6 +342,30 @@ var ArrowsSettingTab = class extends import_obsidian.PluginSettingTab {
 // src/arrowsViewPlugin.ts
 var import_state2 = require("@codemirror/state");
 var import_view2 = require("@codemirror/view");
+
+// src/branchDisplay.ts
+function inspectorDisplay(host, base) {
+  const root = host?.closest?.("[data-ma-preview]");
+  const style = root?.dataset?.maPreview;
+  const side = root?.dataset?.maSide;
+  const config = !style ? base : {
+    ...base,
+    sharedBranchRouting: style === "native" ? base.sharedBranchRouting : style === "shared",
+    diagonalArrowStyle: style === "arc" ? "arc" : style === "native" && !side ? base.diagonalArrowStyle : "fluid"
+  };
+  return {
+    config,
+    type(original, multi, box) {
+      if (!multi || box || !style)
+        return original;
+      if (style === "arc" || side === "right")
+        return "diagonal";
+      if (side === "left")
+        return "margin";
+      return original;
+    }
+  };
+}
 
 // src/arrowsManager.ts
 var import_language2 = require("@codemirror/language");
@@ -1009,15 +1033,15 @@ function listApproach(port, bounds) {
   const t = port.listTarget;
   if (!t)
     return;
-  const { bullet, radius, dot, dotWidth, lineHeight } = t;
+  const { bullet, radius, dot: dot2, dotWidth, lineHeight } = t;
   const y = port.end.y;
   const rise = radius + 6;
   const gap = dotWidth / 2 + 3.5;
-  const tip = { x: dot.x - 0.8 * gap, y: dot.y - 0.6 * gap };
+  const tip = { x: dot2.x - 0.8 * gap, y: dot2.y - 0.6 * gap };
   const crest = { x: bullet.x, y: bullet.y - rise };
   const entry = { x: bullet.x - 15, y };
   const control = tip.x - (tip.y - crest.y) * 4 / 3;
-  if (Math.abs(y - dot.y) > 1 || Math.abs(y - bullet.y) > 2 || entry.x < port.end.x || tip.x > bounds.maxSafeX || tip.x - bullet.x < radius + 3 || control < bullet.x || tip.y <= crest.y || dot.y - crest.y + 3 > lineHeight / 2)
+  if (Math.abs(y - dot2.y) > 1 || Math.abs(y - bullet.y) > 2 || entry.x < port.end.x || tip.x > bounds.maxSafeX || tip.x - bullet.x < radius + 3 || control < bullet.x || tip.y <= crest.y || dot2.y - crest.y + 3 > lineHeight / 2)
     return;
   return {
     entry,
@@ -2700,7 +2724,8 @@ var ArrowsManager = class {
   }
   drawArrows(arrowIdentifierCollections) {
     const origin = this.getHostOrigin();
-    const config = getArrowConfigFromView(this.view);
+    const display = inspectorDisplay(this.svgHost, getArrowConfigFromView(this.view));
+    const config = display.config;
     const routeLiveBoxes = visibleBoxRouter(this.view.contentDOM, origin, config.incrementalRouting !== false, config.sharedBranchRouting !== false);
     const specs = [];
     const boxSpecs = [];
@@ -2762,7 +2787,7 @@ var ArrowsManager = class {
           }
         };
         const { startMarker, endMarker } = getStartEndMarkers(start.arrowData.arrowArrowhead, end.arrowData.arrowArrowhead);
-        const arrowType = start.arrowData.type || MARGIN;
+        const arrowType = display.type(start.arrowData.type || MARGIN, multiCount > 1, Boolean(start.arrowData.isBox || end.arrowData.isBox));
         const labelOrientation = getEffectiveLabelOrientation(start.arrowData, config);
         let generated = null;
         let labelHint;
@@ -10331,7 +10356,8 @@ var ReadingViewInstance = class {
         this.lastDomAnchorCount = 0;
         return;
       }
-      const settings = this.getSettings();
+      const display = inspectorDisplay(this.svgHost, this.getSettings());
+      const settings = display.config;
       const collections = this.collectAnchors();
       const origin = this.getHostOrigin();
       const visibleTop = previewRect.top - origin.top;
@@ -10591,7 +10617,7 @@ var ReadingViewInstance = class {
             }
           }
         }
-        const arrowType = effectiveStartData.type || MARGIN;
+        const originalType = effectiveStartData.type || MARGIN;
         const labelOrientation = getEffectiveLabelOrientation(effectiveStartData, settings);
         const startIsLive = Boolean(domCol?.start && liveStartRect);
         for (let endIndex = 0; endIndex < multiCount; endIndex++) {
@@ -10602,6 +10628,7 @@ var ReadingViewInstance = class {
           const endArrowData = liveEnd?.item.arrowData ?? cachedEnd?.arrowData ?? docMeta?.ends[endIndex];
           if (!endArrowData)
             continue;
+          const arrowType = display.type(originalType, multiCount > 1, Boolean(effectiveStartData.isBox || endArrowData.isBox));
           const endIsLive = Boolean(liveEnd);
           let edgeStartRect = null;
           let edgeStartOffscreen = 0;
@@ -11230,6 +11257,11 @@ var ReadingViewArrowsManager = class {
         this.scheduleRefreshAll();
       }
     }));
+  }
+  redrawInspectorPreview(view) {
+    const preview = view.containerEl.querySelector(".markdown-preview-view");
+    if (preview)
+      this.instances.get(preview)?.scheduleRender();
   }
   refreshAll(allowCachedDomRelease = false) {
     this.pruneDisconnected();
@@ -12131,8 +12163,8 @@ var QuickInsertArrowModal = class extends import_obsidian5.Modal {
           if (this.activePresetId === preset.id) {
             chip.addClass("is-active");
           }
-          const dot = chip.createSpan({ cls: "more-arrows-preset-chip-dot" });
-          dot.style.backgroundColor = preset.color;
+          const dot2 = chip.createSpan({ cls: "more-arrows-preset-chip-dot" });
+          dot2.style.backgroundColor = preset.color;
           chip.createSpan({ text: preset.name });
           chip.onclick = () => {
             this.applyPreset(preset);
@@ -12511,8 +12543,8 @@ var ArrowPickerModal = class extends import_obsidian5.Modal {
       });
       rowSetting.nameEl.empty();
       const titleRow = rowSetting.nameEl.createDiv({ cls: "more-arrows-preset-row" });
-      const dot = titleRow.createSpan({ cls: "more-arrows-preset-chip-dot" });
-      dot.style.backgroundColor = item.color;
+      const dot2 = titleRow.createSpan({ cls: "more-arrows-preset-chip-dot" });
+      dot2.style.backgroundColor = item.color;
       titleRow.createSpan({ text: item.id });
     }
     new import_obsidian5.Setting(contentEl).addButton((btn) => btn.setButtonText("Cancel").onClick(() => this.close()));
@@ -12694,8 +12726,8 @@ var ConnectionManagerModal = class extends import_obsidian5.Modal {
     const row = new import_obsidian5.Setting(this.connListEl).setDesc(descParts.join(" \xB7 "));
     row.nameEl.empty();
     const titleRow = row.nameEl.createDiv({ cls: "more-arrows-preset-row" });
-    const dot = titleRow.createSpan({ cls: "more-arrows-preset-chip-dot" });
-    dot.style.backgroundColor = colorToEffectiveColor(data.color, this.plugin.settings);
+    const dot2 = titleRow.createSpan({ cls: "more-arrows-preset-chip-dot" });
+    dot2.style.backgroundColor = colorToEffectiveColor(data.color, this.plugin.settings);
     titleRow.createSpan({ text: group.arrowId });
     row.addButton((btn) => btn.setButtonText("Select").onClick(() => {
       if (snap.isSourceMode && !this.assertModalRevisionCurrent(snap, "selecting connection")) {
@@ -15671,12 +15703,12 @@ var FloatingConnectToolbar = class {
         chip.type = "button";
         chip.className = "more-arrows-preset-chip";
         chip.title = `${preset.name} (${preset.arrowType}, ${preset.lineStyle})`;
-        const dot = document.createElement("span");
-        dot.className = "more-arrows-preset-chip-dot";
-        dot.style.backgroundColor = preset.color;
+        const dot2 = document.createElement("span");
+        dot2.className = "more-arrows-preset-chip-dot";
+        dot2.style.backgroundColor = preset.color;
         const label = document.createElement("span");
         label.textContent = preset.name;
-        chip.appendChild(dot);
+        chip.appendChild(dot2);
         chip.appendChild(label);
         chip.addEventListener("pointerdown", this.preventFocusLoss);
         chip.addEventListener("mousedown", this.preventFocusLoss);
@@ -18255,6 +18287,12 @@ var ConnectionController = class {
     }
     this.selectConnectionInView(mdView, detail.arrowId, detail.role === "start" ? null : detail.branchOrdinal);
   }
+  getInspectorPick(view) {
+    const selected = this.machine.getState();
+    if (this.activeSelectedMarkdownView !== view || selected.status !== "selected" || selected.documentId !== this.getMarkdownDocId(view))
+      return null;
+    return { id: selected.arrowId, ordinal: selected.branchOrdinal };
+  }
   selectConnectionInView(mdView, arrowId, branchOrdinal) {
     const documentId = this.getMarkdownDocId(mdView);
     const docText = this.getMarkdownViewText(mdView);
@@ -18273,6 +18311,7 @@ var ConnectionController = class {
     this.activeSelectedMarkdownView = mdView;
     this.activeView = mdView.editor?.cm ?? null;
     this.syncExternalOverlaySelection(arrowId, null);
+    this.controllerCallbacks.onInspectorPick?.(mdView, arrowId, branchOrdinal);
     const host = isReadingView ? mdView.containerEl.querySelector(".markdown-reading-view") ?? mdView.containerEl.querySelector(".markdown-preview-view") ?? mdView.containerEl : this.activeView ? this.findHostForView(this.activeView) : mdView.containerEl.querySelector(".markdown-source-view");
     if (host) {
       const toolbar = this.ensureToolbarForContainer(host, isReadingView ? null : this.activeView);
@@ -19072,8 +19111,792 @@ var ConnectionController = class {
   }
 };
 
+// src/branchInspector.ts
+var import_obsidian7 = require("obsidian");
+
+// src/branchInspectorModel.ts
+function inspectorGroups(doc, snapshot) {
+  const lines = snapshot.blockInfo.lineStarts;
+  const byLine = /* @__PURE__ */ new Map();
+  const lineOf = (at) => getLineNumberAtOffset(doc, at, snapshot.blockInfo) - 1;
+  for (const token of snapshot.tokens) {
+    const line = lineOf(token.from);
+    const list = byLine.get(line) ?? [];
+    list.push(token);
+    byLine.set(line, list);
+  }
+  function point(open, close2, ordinal) {
+    const line = lineOf(open.from);
+    const tokens = byLine.get(line);
+    const i = tokens.indexOf(open);
+    const start = tokens[i - 1]?.to ?? lines[line];
+    const end = tokens[i + 1]?.from ?? lines[line + 1] ?? doc.length;
+    const trim = (str) => str.replace(/^\s*(?:[-+*#>]+|\d+[.)])\s+/, "").trim();
+    const before = trim(doc.slice(start, open.from));
+    const after = trim(doc.slice(open.to, end));
+    const raw = close2 ? doc.slice(open.to, close2.from) : before && !/^[-→+>.,:]+$/.test(before) ? before : after;
+    const text = raw.replace(/\s+/g, " ").trim().slice(0, 160) || "\u0E1A\u0E23\u0E23\u0E17\u0E31\u0E14 " + (line + 1);
+    return { line, offset: open.from, text, ordinal };
+  }
+  const result = [];
+  for (const g of snapshot.diagnosticsReport.groups) {
+    if (!g.start || g.hasErrors || g.duplicateStarts.length || !g.ends.length || snapshot.uncertainArrowIds.has(g.arrowId))
+      continue;
+    const data = g.start.data;
+    result.push({
+      id: g.arrowId,
+      label: data.label,
+      color: data.color,
+      source: point(g.start, g.startClose, null),
+      ends: g.ends.map((e) => point(e.open, e.close, e.branchOrdinal)),
+      reverse: data.arrowArrowhead === "arrow" && g.ends.every((e) => e.open.data.arrowArrowhead === "no-arrow"),
+      canAppend: !data.isBox && !!insertionAnchor(doc, snapshot, g.ends[g.ends.length - 1].open) && data.arrowArrowhead !== "arrow" && g.ends.every((e) => !e.open.data.isBox && !e.close && e.open.data.arrowArrowhead !== "no-arrow")
+    });
+  }
+  return result;
+}
+function proposeBranchChange(doc, snapshot, id, ordinal, idea) {
+  if (snapshot.analysisIncomplete || !snapshot.inventoryComplete || snapshot.uncertainArrowIds.has(id))
+    return null;
+  const { valid, group, branches } = resolveGroupBranchRefs(doc, id, "inspector", 0, {
+    snapshot,
+    tokens: snapshot.tokens,
+    blockInfo: snapshot.blockInfo
+  });
+  if (!valid || !group?.start || group.hasErrors)
+    return null;
+  if (idea === void 0) {
+    if (ordinal === null || !branches[ordinal] || branches.length < 2)
+      return null;
+    const built = buildDeleteBranchChanges(doc, branches[ordinal], snapshot);
+    return built.ok && built.scope === "branch" ? built.changes ?? null : null;
+  }
+  const text = idea.trim();
+  if (!text || text.length > 120 || /[\r\n{}<>$*_`|\[\]\\~\u0000-\u001f]/.test(idea) || /^(?:[-+>#]|\d+[.)])\s/.test(text))
+    return null;
+  const item = inspectorGroups(doc, snapshot).find((g) => g.id === id);
+  if (!item?.canAppend)
+    return null;
+  const last = group.ends[group.ends.length - 1].open;
+  const anchor = insertionAnchor(doc, snapshot, last);
+  if (!anchor)
+    return null;
+  const { at, bullet, prior } = anchor;
+  const marker = serializeArrowEndTag({ identifier: id });
+  const insert = (doc.includes("\r\n") ? "\r\n" : "\n") + bullet[0] + (prior.trim() === bullet[1] ? marker + text : text + " " + marker);
+  const next = analyzeDocumentSnapshot(doc.slice(0, at) + insert + doc.slice(at));
+  const updated = next.diagnosticsReport.groups.find((g) => g.arrowId === id);
+  if (!updated || updated.hasErrors || next.analysisIncomplete || !next.inventoryComplete || next.uncertainArrowIds.has(id) || updated.ends.length !== branches.length + 1 || updated.ends[branches.length].open.from !== at + insert.indexOf(marker) || next.tokens.length !== snapshot.tokens.length + 1)
+    return null;
+  const untouched = next.tokens.filter((t) => t.from !== at + insert.indexOf(marker));
+  if (!snapshot.tokens.every((t, i) => untouched[i]?.raw === t.raw && untouched[i].from === t.from + (t.from >= at ? insert.length : 0)))
+    return null;
+  return [{ from: at, to: at, insert }];
+}
+function insertionAnchor(doc, snapshot, last) {
+  const line = getLineNumberAtOffset(doc, last.from, snapshot.blockInfo) - 1;
+  const end = doc.indexOf("\n", last.to);
+  const at = end < 0 ? doc.length : end - (doc[end - 1] === "\r" ? 1 : 0);
+  const prior = doc.slice(snapshot.blockInfo.lineStarts[line], last.from);
+  const bullet = /^([-+*]) +/.exec(prior);
+  const following = doc.slice(snapshot.blockInfo.lineStarts[line + 1] ?? doc.length, snapshot.blockInfo.lineStarts[line + 2] ?? doc.length).trimEnd();
+  if (!bullet || prior.trim() !== bullet[1] && doc.slice(last.to, at).trim() || following && !/^[-+*] +/.test(following))
+    return null;
+  return { at, bullet, prior };
+}
+
+// src/branchInspector.ts
+var TYPE = "more-arrows-branch-inspector";
+var TITLE = "Branch Inspector";
+var layerNames = {
+  "#a855f7": "Reference",
+  "#1e90ff": "Explanation",
+  "#ef4444": "Problem",
+  "#16a34a": "Action"
+};
+function button(parent, icon, name, action, caption = "") {
+  const b = parent.createEl("button", {
+    cls: "ma-bi-button",
+    attr: { type: "button", "aria-label": name, title: name }
+  });
+  if (icon)
+    (0, import_obsidian7.setIcon)(b.createSpan({ cls: "ma-bi-icon" }), icon);
+  if (caption)
+    b.createSpan({ text: caption });
+  b.onclick = action;
+  return b;
+}
+function dot(el, color) {
+  const mark = el.createSpan({ cls: "ma-bi-dot" });
+  if (CSS.supports("color", color))
+    mark.style.color = color;
+  return mark;
+}
+function toggled(b, value) {
+  b.setAttribute("aria-pressed", String(value));
+  return b;
+}
+var BranchInspector = class {
+  constructor(plugin) {
+    this.plugin = plugin;
+    this.headers = /* @__PURE__ */ new Map();
+    this.doc = "";
+    this.groups = [];
+    this.id = "";
+    this.branch = null;
+    this.focus = false;
+    this.hidden = /* @__PURE__ */ new Set();
+    this.stars = /* @__PURE__ */ new Set();
+    this.style = null;
+    this.side = null;
+    this.dash = false;
+    this.tab = 0;
+    this.frame = 0;
+    this.timer = 0;
+    this.dead = false;
+  }
+  register() {
+    const owner = this;
+    const plugin = this.plugin;
+    const ws = plugin.app.workspace;
+    plugin.registerView(TYPE, (leaf) => new class extends import_obsidian7.ItemView {
+      getViewType() {
+        return TYPE;
+      }
+      getDisplayText() {
+        return TITLE;
+      }
+      getIcon() {
+        return "git-branch";
+      }
+      async onOpen() {
+        owner.pane = this.contentEl;
+        this.contentEl.addClass("ma-bi-pane");
+        owner.sync();
+      }
+      async onClose() {
+        if (owner.pane === this.contentEl) {
+          owner.pane = void 0;
+          if (!owner.sheet)
+            owner.reset();
+        }
+        this.contentEl.empty();
+      }
+    }(leaf));
+    plugin.addCommand({
+      id: "open-branch-inspector",
+      name: "Open Branch Inspector",
+      callback: () => void this.open()
+    });
+    plugin.addRibbonIcon("git-branch", TITLE, () => void this.open());
+    const schedule = () => {
+      if (!this.pane && !this.sheet)
+        return;
+      window.clearTimeout(this.timer);
+      this.timer = window.setTimeout(() => this.sync(), 100);
+    };
+    plugin.registerEvent(ws.on("file-open", schedule));
+    plugin.registerEvent(ws.on("active-leaf-change", schedule));
+    plugin.registerEvent(ws.on("layout-change", schedule));
+    plugin.registerEvent(ws.on("editor-change", schedule));
+    plugin.registerEvent(plugin.app.vault.on("modify", (file) => {
+      if (file.path === this.path)
+        schedule();
+    }));
+  }
+  syncHeaders(views) {
+    for (const [view, b] of this.headers) {
+      if (!views.has(view) || !b.isConnected) {
+        b.remove();
+        this.headers.delete(view);
+      }
+    }
+    for (const view of views) {
+      if (!this.headers.has(view)) {
+        const b = view.addAction("list-tree", TITLE, () => void this.open(import_obsidian7.Platform.isMobile, view));
+        if (b)
+          this.headers.set(view, b);
+      }
+    }
+  }
+  async open(mobile = import_obsidian7.Platform.isMobile, view) {
+    const ws = this.plugin.app.workspace;
+    const target = view ?? ws.getActiveViewOfType(import_obsidian7.MarkdownView) ?? this.md;
+    if (mobile) {
+      if (!this.sheet) {
+        const body = (target?.containerEl.ownerDocument ?? document).body;
+        this.sheet = body.createDiv({
+          cls: "ma-bi-sheet",
+          attr: { role: "region", "aria-label": TITLE }
+        });
+        this.sheet.dataset.size = "half";
+      }
+    } else {
+      const leaf = ws.getLeavesOfType(TYPE)[0] ?? ws.getRightLeaf(false);
+      if (!leaf)
+        return;
+      if (leaf.view.getViewType() !== TYPE)
+        await leaf.setViewState({ type: TYPE, active: true });
+      await ws.revealLeaf(leaf);
+    }
+    this.sync(target);
+    const selected = target && this.plugin.connectionController.getInspectorPick(target);
+    if (selected && this.group && target)
+      this.pick(target, selected.id, selected.ordinal);
+  }
+  closeSheet() {
+    this.sheet?.remove();
+    this.sheet = void 0;
+    if (!this.pane)
+      this.reset();
+  }
+  destroy() {
+    this.dead = true;
+    this.closeSheet();
+    this.reset();
+    this.plugin.app.workspace.detachLeavesOfType(TYPE);
+    for (const btn of this.headers.values())
+      btn.remove();
+    this.headers.clear();
+  }
+  redraw() {
+    if (!this.md || !this.md.containerEl.isConnected)
+      return;
+    if (this.md.getMode() === "preview")
+      this.plugin.readingViewManager.redrawInspectorPreview(this.md);
+    else {
+      const cm = this.md.editor.cm;
+      cm?.plugin(arrowsViewPlugin)?.scheduleDraw();
+    }
+  }
+  reset() {
+    this.dialog?.close();
+    this.dialog = void 0;
+    this.observer?.disconnect();
+    window.cancelAnimationFrame(this.frame);
+    window.clearTimeout(this.timer);
+    this.frame = 0;
+    const root = this.md?.containerEl;
+    if (root) {
+      root.querySelectorAll("[data-ma-bi]").forEach((el) => el.removeAttribute("data-ma-bi"));
+      const redraw = !!root.dataset.maPreview;
+      delete root.dataset.maPreview;
+      delete root.dataset.maSide;
+      delete root.dataset.maDash;
+      if (redraw && !this.dead)
+        this.redraw();
+    }
+    this.md = void 0;
+    this.path = void 0;
+    this.doc = this.id = "";
+    this.groups = [];
+    this.snapshot = void 0;
+    this.stars.clear();
+    this.hidden.clear();
+    this.branch = null;
+    this.history = void 0;
+    this.focus = this.dash = false;
+    this.style = this.side = null;
+    this.tab = 0;
+  }
+  read(md) {
+    return md.getMode() === "source" ? md.editor.getValue() : md.getViewData();
+  }
+  sync(target) {
+    if (this.dead || !this.pane && !this.sheet)
+      return;
+    const ws = this.plugin.app.workspace;
+    const recent = ws.getMostRecentLeaf()?.view;
+    const md = target ?? ws.getActiveViewOfType(import_obsidian7.MarkdownView) ?? (recent instanceof import_obsidian7.MarkdownView ? recent : this.md);
+    if (!md?.file || md.leaf.view !== md || !md.containerEl.getClientRects().length || !ws.getLeavesOfType("markdown").includes(md.leaf)) {
+      this.reset();
+      this.render();
+      return;
+    }
+    if (this.md !== md || this.path !== md.file.path) {
+      this.reset();
+      this.md = md;
+      this.path = md.file.path;
+      this.observer = new MutationObserver(() => this.paintSoon());
+      this.observer.observe(md.containerEl, {
+        subtree: true,
+        childList: true,
+        attributes: true,
+        attributeFilter: ["data-arrow-id", "data-arrow-branch"]
+      });
+    }
+    const doc = this.read(md);
+    if (!this.snapshot || this.doc !== doc) {
+      this.doc = doc;
+      const cm = md.getMode() === "source" ? captureAuthoritativeEditorRevision(md.editor, md).cm : null;
+      this.snapshot = cm && getCachedLivePreviewScan(cm.state)?.snapshot || analyzeDocumentSnapshot(doc);
+      this.groups = inspectorGroups(doc, this.snapshot);
+      this.stars.clear();
+      this.branch = null;
+      if (!this.group || this.hidden.has(this.color(this.group))) {
+        this.id = this.groups.find((g) => !this.hidden.has(this.color(g)))?.id ?? "";
+      }
+      if (!this.group)
+        this.focus = false;
+    }
+    this.render();
+  }
+  get group() {
+    return this.groups.find((g) => g.id === this.id);
+  }
+  color(g) {
+    return colorToEffectiveColor(g.color, this.plugin.settings);
+  }
+  key(g, p) {
+    return JSON.stringify([g.id, p.ordinal]);
+  }
+  pick(md, id, ordinal) {
+    if (!this.pane && !this.sheet)
+      return;
+    this.sync(md);
+    const g = this.groups.find((g2) => g2.id === id);
+    if (g)
+      this.choose(g, ordinal);
+  }
+  choose(g, ordinal, jump = false) {
+    if (!this.groups.includes(g) || !this.md || this.md.leaf.view !== this.md || this.md.file?.path !== this.path || this.read(this.md) !== this.doc) {
+      this.sync();
+      new import_obsidian7.Notice("\u0E42\u0E19\u0E49\u0E15\u0E40\u0E1B\u0E25\u0E35\u0E48\u0E22\u0E19\u0E41\u0E25\u0E49\u0E27 \u0E01\u0E23\u0E38\u0E13\u0E32\u0E40\u0E25\u0E37\u0E2D\u0E01\u0E2D\u0E35\u0E01\u0E04\u0E23\u0E31\u0E49\u0E07");
+      return;
+    }
+    const changedGroup = this.id !== g.id;
+    this.hidden.delete(this.color(g));
+    this.id = g.id;
+    this.branch = ordinal !== null && g.ends[ordinal] ? ordinal : null;
+    this.tab = 0;
+    if (jump) {
+      const mode = this.md.currentMode;
+      this.history ??= mode.getScroll();
+      const p = this.branch === null ? g.source : g.ends[this.branch];
+      mode.applyScroll(Math.max(0, p.line - 2));
+      if (this.sheet)
+        this.sheet.dataset.size = "mini";
+    }
+    this.render();
+    for (const root of [this.sheet, this.pane]) {
+      const body = root?.querySelector(".ma-bi-body");
+      if (!body)
+        continue;
+      if (changedGroup)
+        body.scrollTop = 0;
+      const active = body.querySelector(".ma-bi-arm button[aria-pressed=true]:first-child");
+      if (active) {
+        const row = active.getBoundingClientRect();
+        const bounds = body.getBoundingClientRect();
+        if (row.top < bounds.top || row.bottom > bounds.bottom)
+          body.scrollTop += row.top - bounds.top - bounds.height / 3;
+      }
+    }
+  }
+  paintSoon() {
+    if (this.frame || !this.md)
+      return;
+    this.frame = window.requestAnimationFrame(() => {
+      this.frame = 0;
+      if (!this.md)
+        return;
+      const off = new Set(this.groups.filter((g) => this.hidden.has(this.color(g))).map((g) => g.id));
+      this.md.containerEl.querySelectorAll("[data-arrow-id]").forEach((el) => {
+        const id = el.getAttribute("data-arrow-id");
+        const arm = el.getAttribute("data-arrow-branch");
+        const active = id === this.id && (this.branch === null || !arm || arm === "start" || arm === String(this.branch));
+        const state = off.has(id) ? "hidden" : active ? "chosen" : this.focus ? "dim" : "";
+        if (state)
+          el.setAttribute("data-ma-bi", state);
+        else
+          el.removeAttribute("data-ma-bi");
+      });
+    });
+  }
+  preview() {
+    const root = this.md?.containerEl;
+    if (!root)
+      return;
+    if (this.style || this.side)
+      root.dataset.maPreview = this.style ?? "native";
+    else
+      delete root.dataset.maPreview;
+    if (this.side)
+      root.dataset.maSide = this.side;
+    else
+      delete root.dataset.maSide;
+    root.toggleAttribute("data-ma-dash", this.dash);
+    this.redraw();
+    this.render();
+  }
+  render() {
+    if (this.pane)
+      this.panel(this.pane, false);
+    if (this.sheet)
+      this.panel(this.sheet, true);
+    this.paintSoon();
+  }
+  panel(root, mobile) {
+    const old = root.querySelector(".ma-bi-body")?.scrollTop ?? 0;
+    root.empty();
+    if (mobile) {
+      const sizes = ["mini", "half", "tall"];
+      const grip = button(root, "", "\u0E1B\u0E23\u0E31\u0E1A\u0E04\u0E27\u0E32\u0E21\u0E2A\u0E39\u0E07", () => {
+      });
+      grip.addClass("ma-bi-grip");
+      let y = 0;
+      const resize = (dy) => {
+        const i = sizes.indexOf(root.dataset.size);
+        root.dataset.size = sizes[Math.abs(dy) < 12 ? (i + 1) % 3 : Math.max(0, Math.min(2, i + (dy < 0 ? 1 : -1)))];
+        this.render();
+      };
+      grip.onpointerdown = (e) => {
+        y = e.clientY;
+        grip.setPointerCapture(e.pointerId);
+      };
+      grip.onpointerup = (e) => resize(e.clientY - y);
+      grip.onclick = (e) => {
+        if (!e.detail)
+          resize(0);
+      };
+    }
+    const head = root.createDiv({ cls: "ma-bi-row ma-bi-head" });
+    const title = button(head, "git-branch", TITLE, () => {
+      if (mobile) {
+        root.dataset.size = root.dataset.size === "mini" ? "half" : "mini";
+        this.render();
+      } else
+        this.search();
+    }, mobile && root.dataset.size === "mini" && this.group ? this.branch === null ? this.group.source.text : this.group.ends[this.branch]?.text ?? TITLE : TITLE);
+    title.addClass("ma-bi-title");
+    if (this.history !== void 0)
+      button(head, "undo-2", "\u0E01\u0E25\u0E31\u0E1A\u0E15\u0E33\u0E41\u0E2B\u0E19\u0E48\u0E07\u0E40\u0E14\u0E34\u0E21", () => {
+        this.md?.currentMode.applyScroll(this.history);
+        this.history = void 0;
+        this.render();
+      });
+    button(head, "search", "\u0E04\u0E49\u0E19\u0E2B\u0E32\u0E17\u0E38\u0E01\u0E01\u0E34\u0E48\u0E07", () => this.search());
+    if (mobile)
+      button(head, "x", "\u0E1B\u0E34\u0E14", () => this.closeSheet());
+    if (!this.md || !this.groups.length) {
+      root.createDiv({
+        cls: "ma-bi-hint",
+        text: this.md ? "\u0E22\u0E31\u0E07\u0E44\u0E21\u0E48\u0E1E\u0E1A\u0E01\u0E25\u0E38\u0E48\u0E21\u0E17\u0E35\u0E48\u0E40\u0E0A\u0E37\u0E48\u0E2D\u0E21\u0E04\u0E23\u0E1A\u0E43\u0E19\u0E42\u0E19\u0E49\u0E15\u0E19\u0E35\u0E49" : "\u0E40\u0E1B\u0E34\u0E14\u0E42\u0E19\u0E49\u0E15\u0E17\u0E35\u0E48\u0E21\u0E35\u0E25\u0E39\u0E01\u0E28\u0E23\u0E40\u0E1E\u0E37\u0E48\u0E2D\u0E40\u0E23\u0E34\u0E48\u0E21\u0E43\u0E0A\u0E49\u0E07\u0E32\u0E19"
+      });
+      return;
+    }
+    if (mobile) {
+      const row = root.createDiv({ cls: "ma-bi-row ma-bi-tabs" });
+      ["Branch", "Layers", "\u0E23\u0E39\u0E1B\u0E41\u0E1A\u0E1A\u0E40\u0E2A\u0E49\u0E19"].forEach((text, i) => toggled(button(row, "", text, () => {
+        this.tab = i;
+        const oldBody = root.querySelector(".ma-bi-body");
+        if (oldBody)
+          oldBody.scrollTop = 0;
+        if (root.dataset.size === "mini")
+          root.dataset.size = "half";
+        this.render();
+      }, text), this.tab === i));
+    }
+    const body = root.createDiv({ cls: "ma-bi-body" });
+    if (!mobile || this.tab === 0)
+      this.tree(body);
+    if (!mobile || this.tab === 1)
+      this.layers(body);
+    if (!mobile || this.tab === 2)
+      this.styles(body);
+    body.scrollTop = old;
+  }
+  tree(body) {
+    const g = this.group;
+    const row = body.createDiv({ cls: "ma-bi-row" });
+    const picker = button(row, "", "\u0E40\u0E25\u0E37\u0E2D\u0E01\u0E01\u0E25\u0E38\u0E48\u0E21", () => this.search(true));
+    picker.addClass("ma-bi-picker");
+    if (g)
+      dot(picker, this.color(g));
+    picker.createSpan({ text: g?.source.text ?? "\u0E40\u0E25\u0E37\u0E2D\u0E01\u0E01\u0E25\u0E38\u0E48\u0E21\u0E17\u0E35\u0E48\u0E08\u0E30\u0E41\u0E2A\u0E14\u0E07" });
+    (0, import_obsidian7.setIcon)(picker.createSpan({ cls: "ma-bi-icon" }), "chevrons-up-down");
+    if (!g)
+      return;
+    const list = body.createDiv({ cls: "ma-bi-tree" });
+    list.style.setProperty("--ma-tree", dotColor(this.color(g)));
+    g.ends.forEach((p, i) => {
+      const line = list.createDiv({ cls: "ma-bi-row ma-bi-arm" });
+      const pick = toggled(button(line, "", p.text, () => this.choose(g, i)), this.branch === i);
+      dot(pick, this.color(g));
+      pick.createSpan({ text: p.text });
+      const k = this.key(g, p);
+      toggled(button(line, "star", "\u0E15\u0E34\u0E14\u0E14\u0E32\u0E27\u0E0A\u0E31\u0E48\u0E27\u0E04\u0E23\u0E32\u0E27", () => {
+        if (this.stars.has(k))
+          this.stars.delete(k);
+        else
+          this.stars.add(k);
+        this.render();
+      }), this.stars.has(k)).addClass("ma-bi-star");
+      button(line, "arrow-up-right", "\u0E44\u0E1B\u0E17\u0E35\u0E48\u0E01\u0E34\u0E48\u0E07\u0E19\u0E35\u0E49", () => this.choose(g, i, true));
+    });
+    const nav = body.createDiv({ cls: "ma-bi-row ma-bi-nav" });
+    button(nav, "chevron-left", "\u0E01\u0E34\u0E48\u0E07\u0E01\u0E48\u0E2D\u0E19\u0E2B\u0E19\u0E49\u0E32", () => this.choose(g, ((this.branch ?? 0) - 1 + g.ends.length) % g.ends.length));
+    button(nav, "", "\u0E40\u0E25\u0E37\u0E2D\u0E01\u0E17\u0E31\u0E49\u0E07\u0E01\u0E25\u0E38\u0E48\u0E21", () => this.choose(g, null), this.branch === null ? "\u0E17\u0E31\u0E49\u0E07\u0E01\u0E25\u0E38\u0E48\u0E21 \xB7 " + g.ends.length : this.branch + 1 + " / " + g.ends.length);
+    button(nav, "chevron-right", "\u0E01\u0E34\u0E48\u0E07\u0E16\u0E31\u0E14\u0E44\u0E1B", () => this.choose(g, ((this.branch ?? -1) + 1) % g.ends.length));
+    const actions = body.createDiv({ cls: "ma-bi-row ma-bi-actions" });
+    toggled(button(actions, "focus", "\u0E25\u0E14\u0E04\u0E27\u0E32\u0E21\u0E40\u0E14\u0E48\u0E19\u0E02\u0E2D\u0E07\u0E40\u0E2A\u0E49\u0E19\u0E2D\u0E37\u0E48\u0E19", () => {
+      this.focus = !this.focus;
+      this.render();
+    }, "\u0E42\u0E1F\u0E01\u0E31\u0E2A"), this.focus);
+    button(actions, "locate", "\u0E44\u0E1B\u0E17\u0E35\u0E48\u0E02\u0E49\u0E2D\u0E04\u0E27\u0E32\u0E21", () => this.choose(g, this.branch, true), "\u0E44\u0E1B\u0E17\u0E35\u0E48\u0E02\u0E49\u0E2D\u0E04\u0E27\u0E32\u0E21");
+    const edits = body.createDiv({ cls: "ma-bi-row ma-bi-actions" });
+    if (g.canAppend)
+      button(edits, "plus", "\u0E40\u0E1E\u0E34\u0E48\u0E21\u0E44\u0E2D\u0E40\u0E14\u0E35\u0E22", () => this.change(g, null), "\u0E40\u0E1E\u0E34\u0E48\u0E21\u0E44\u0E2D\u0E40\u0E14\u0E35\u0E22");
+    if (g.ends.length > 1 && this.branch !== null)
+      button(edits, "unlink", "\u0E16\u0E2D\u0E14\u0E40\u0E09\u0E1E\u0E32\u0E30\u0E01\u0E34\u0E48\u0E07", () => this.change(g, this.branch), "\u0E16\u0E2D\u0E14\u0E01\u0E34\u0E48\u0E07");
+    if (g.reverse)
+      body.createDiv({ cls: "ma-bi-hint", text: "\u0E01\u0E25\u0E38\u0E48\u0E21\u0E19\u0E35\u0E49\u0E21\u0E35\u0E2B\u0E31\u0E27\u0E25\u0E39\u0E01\u0E28\u0E23\u0E0A\u0E35\u0E49\u0E01\u0E25\u0E31\u0E1A\u0E2B\u0E32\u0E08\u0E38\u0E14\u0E23\u0E48\u0E27\u0E21" });
+  }
+  layers(body) {
+    const row = body.createDiv({ cls: "ma-bi-row ma-bi-section" });
+    (0, import_obsidian7.setIcon)(row.createSpan(), "layers");
+    row.createEl("strong", { text: "Layers" });
+    button(row, "", "\u0E41\u0E2A\u0E14\u0E07\u0E17\u0E31\u0E49\u0E07\u0E2B\u0E21\u0E14", () => {
+      this.hidden.clear();
+      this.id ||= this.groups[0].id;
+      this.render();
+    }, "\u0E17\u0E31\u0E49\u0E07\u0E2B\u0E21\u0E14");
+    const colors = /* @__PURE__ */ new Map();
+    for (const g of this.groups)
+      colors.set(this.color(g), (colors.get(this.color(g)) ?? 0) + g.ends.length);
+    for (const [color, count] of colors) {
+      const visible = !this.hidden.has(color);
+      const name = layerNames[color.toLowerCase()] ?? this.plugin.settings.presets.find((p) => p.color === color)?.name ?? color;
+      const b = button(body, "", (visible ? "\u0E0B\u0E48\u0E2D\u0E19 " : "\u0E41\u0E2A\u0E14\u0E07 ") + name, () => {
+        if (visible)
+          this.hidden.add(color);
+        else
+          this.hidden.delete(color);
+        if (!this.group || this.hidden.has(this.color(this.group))) {
+          this.id = this.groups.find((group) => !this.hidden.has(this.color(group)))?.id ?? "";
+          this.branch = null;
+          this.focus = false;
+        }
+        this.render();
+      });
+      b.addClass("ma-bi-layer");
+      b.setAttribute("aria-pressed", String(visible));
+      dot(b, color);
+      b.createSpan({ text: name });
+      b.createSpan({ text: String(count) });
+      (0, import_obsidian7.setIcon)(b.createSpan({ cls: "ma-bi-icon" }), visible ? "eye" : "eye-off");
+    }
+  }
+  styles(body) {
+    const row = body.createDiv({ cls: "ma-bi-row ma-bi-section" });
+    (0, import_obsidian7.setIcon)(row.createSpan(), "route");
+    row.createEl("strong", { text: "\u0E23\u0E39\u0E1B\u0E41\u0E1A\u0E1A\u0E40\u0E2A\u0E49\u0E19" });
+    button(row, "rotate-ccw", "\u0E04\u0E37\u0E19\u0E04\u0E48\u0E32\u0E08\u0E32\u0E01\u0E42\u0E19\u0E49\u0E15", () => {
+      this.side = this.style = null;
+      this.dash = false;
+      this.preview();
+    });
+    const buttons = body.createDiv({ cls: "ma-bi-row ma-bi-styles" });
+    ["shared", "separate", "arc"].forEach((s, i) => {
+      const label = ["\u0E23\u0E48\u0E27\u0E21", "\u0E41\u0E22\u0E01", "\u0E42\u0E04\u0E49\u0E07"][i];
+      const choice = toggled(button(buttons, "", label, () => {
+        this.style = this.style === s ? null : s;
+        if (s === "arc")
+          this.side = null;
+        this.preview();
+      }, label), this.style === s);
+      const svgElement = (tag, attr) => {
+        const node = choice.ownerDocument.createElementNS("http://www.w3.org/2000/svg", tag);
+        for (const [key, value] of Object.entries(attr))
+          node.setAttribute(key, String(value));
+        return node;
+      };
+      const svg = svgElement("svg", {
+        viewBox: "0 0 52 30",
+        fill: "none",
+        stroke: "currentColor",
+        "stroke-width": 2.4,
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round",
+        "aria-hidden": "true"
+      });
+      svg.append(svgElement("path", {
+        d: [
+          "M6 15H15C23 15 20 6 30 6H46M15 15C23 15 20 24 30 24H46M42 2L46 6L42 10M42 20L46 24L42 28",
+          "M6 6H46M6 24H46M42 2L46 6L42 10M42 20L46 24L42 28",
+          "M6 26V19Q6 6 20 6H46M42 2L46 6L42 10"
+        ][i]
+      }));
+      if (!i)
+        svg.append(svgElement("circle", { cx: 6, cy: 15, r: 3, fill: "currentColor" }));
+      choice.prepend(svg);
+    });
+    const sides = body.createDiv({ cls: "ma-bi-row ma-bi-actions" });
+    ["left", "right"].forEach((s, i) => {
+      const label = i ? "\u0E02\u0E27\u0E32" : "\u0E0B\u0E49\u0E32\u0E22";
+      toggled(button(sides, "", label, () => {
+        this.side = this.side === s ? null : s;
+        if (this.style === "arc")
+          this.style = null;
+        this.preview();
+      }, label), this.side === s);
+    });
+    toggled(button(sides, "", "\u0E40\u0E2A\u0E49\u0E19\u0E1B\u0E23\u0E30", () => {
+      this.dash = !this.dash;
+      this.preview();
+    }, "\u0E40\u0E2A\u0E49\u0E19\u0E1B\u0E23\u0E30"), this.dash);
+    body.createDiv({
+      cls: "ma-bi-hint",
+      text: "\u0E14\u0E39\u0E15\u0E31\u0E27\u0E2D\u0E22\u0E48\u0E32\u0E07\u0E43\u0E19\u0E2B\u0E19\u0E49\u0E32\u0E19\u0E35\u0E49\u0E0A\u0E31\u0E48\u0E27\u0E04\u0E23\u0E32\u0E27 \xB7 \u0E0B\u0E49\u0E32\u0E22\u0E41\u0E25\u0E30\u0E02\u0E27\u0E32\u0E43\u0E0A\u0E49\u0E01\u0E31\u0E1A\u0E01\u0E25\u0E38\u0E48\u0E21\u0E08\u0E38\u0E14\u0E2B\u0E25\u0E32\u0E22\u0E01\u0E34\u0E48\u0E07"
+    });
+  }
+  modal(title) {
+    this.dialog?.close();
+    const modal = new import_obsidian7.Modal(this.plugin.app);
+    this.dialog = modal;
+    modal.titleEl.setText(title);
+    modal.contentEl.addClass("ma-bi-dialog");
+    modal.onClose = () => {
+      modal.contentEl.empty();
+      if (this.dialog === modal)
+        this.dialog = void 0;
+    };
+    return modal;
+  }
+  search(groupsOnly = false) {
+    if (!this.groups.length)
+      return;
+    const modal = this.modal(groupsOnly ? "\u0E40\u0E25\u0E37\u0E2D\u0E01\u0E01\u0E25\u0E38\u0E48\u0E21" : "\u0E04\u0E49\u0E19\u0E2B\u0E32\u0E17\u0E38\u0E01\u0E01\u0E34\u0E48\u0E07");
+    const bar = modal.contentEl.createDiv({ cls: "ma-bi-row" });
+    const input = bar.createEl("input", { type: "search", placeholder: "\u0E04\u0E49\u0E19\u0E2B\u0E32\u0E02\u0E49\u0E2D\u0E04\u0E27\u0E32\u0E21\u0E2B\u0E23\u0E37\u0E2D\u0E0A\u0E37\u0E48\u0E2D\u0E01\u0E25\u0E38\u0E48\u0E21" });
+    let starred = false;
+    const filter = button(bar, "star", "\u0E40\u0E09\u0E1E\u0E32\u0E30\u0E01\u0E34\u0E48\u0E07\u0E15\u0E34\u0E14\u0E14\u0E32\u0E27", () => {
+      starred = !starred;
+      draw();
+    });
+    filter.hidden = groupsOnly;
+    const results = modal.contentEl.createDiv({ cls: "ma-bi-results" });
+    const rows = [];
+    for (const g of this.groups) {
+      const groupText = [g.id, g.source.text, g.label].join(" ");
+      for (const p of groupsOnly ? [g.source] : [g.source, ...g.ends]) {
+        const star = this.stars.has(this.key(g, p));
+        const b = button(results, "", p.text, () => {
+          modal.close();
+          if (this.sheet?.dataset.size === "mini")
+            this.sheet.dataset.size = "half";
+          this.choose(g, p.ordinal, !groupsOnly && p.ordinal !== null);
+        });
+        rows.push({ el: b, keywords: (groupText + " " + p.text).toLowerCase(), star });
+        dot(b, this.color(g));
+        b.createSpan({
+          text: p.ordinal === null ? p.text + " \xB7 " + g.ends.length : (star ? "\u2605 " : "") + p.text
+        });
+        if (p.ordinal !== null)
+          b.createEl("small", { text: g.source.text });
+      }
+    }
+    const empty = results.createDiv({ cls: "ma-bi-hint", text: "\u0E44\u0E21\u0E48\u0E1E\u0E1A\u0E23\u0E32\u0E22\u0E01\u0E32\u0E23" });
+    const draw = () => {
+      toggled(filter, starred);
+      const query = input.value.trim().toLowerCase();
+      let count = 0;
+      for (const row of rows) {
+        row.el.hidden = starred && !row.star || !row.keywords.includes(query);
+        if (!row.el.hidden)
+          count++;
+      }
+      empty.hidden = count > 0;
+      results.scrollTop = 0;
+    };
+    input.oninput = draw;
+    draw();
+    modal.open();
+    input.focus();
+  }
+  change(g, ordinal) {
+    const md = this.md;
+    const snap = this.snapshot;
+    if (!md || !snap || this.group !== g)
+      return;
+    const editable = () => this.md === md && this.path === md.file?.path && md.leaf.view === md && md.containerEl.getClientRects().length > 0 && md.getMode() === "source" && this.plugin.connectionController.getInteractionMode(md) === "normal";
+    if (!editable()) {
+      new import_obsidian7.Notice("\u0E40\u0E1B\u0E34\u0E14 Live Preview \u0E41\u0E25\u0E30\u0E2D\u0E2D\u0E01\u0E08\u0E32\u0E01 Connection Mode \u0E01\u0E48\u0E2D\u0E19\u0E41\u0E01\u0E49\u0E01\u0E34\u0E48\u0E07");
+      return;
+    }
+    const rev = captureAuthoritativeEditorRevision(md.editor, md);
+    const cm = rev.cm;
+    if (!cm || !rev.docRef || cm.state.readOnly || rev.composing || this.doc !== rev.docText) {
+      new import_obsidian7.Notice("\u0E22\u0E31\u0E07\u0E41\u0E01\u0E49\u0E44\u0E02\u0E44\u0E21\u0E48\u0E44\u0E14\u0E49 \u0E01\u0E23\u0E38\u0E13\u0E32\u0E15\u0E23\u0E27\u0E08\u0E42\u0E19\u0E49\u0E15\u0E41\u0E25\u0E49\u0E27\u0E40\u0E25\u0E37\u0E2D\u0E01\u0E43\u0E2B\u0E21\u0E48");
+      return;
+    }
+    const add = ordinal === null;
+    const modal = this.modal(add ? "\u0E40\u0E1E\u0E34\u0E48\u0E21\u0E44\u0E2D\u0E40\u0E14\u0E35\u0E22" : "\u0E16\u0E2D\u0E14\u0E40\u0E09\u0E1E\u0E32\u0E30\u0E01\u0E34\u0E48\u0E07");
+    const body = modal.contentEl;
+    body.createEl("strong", { text: g.source.text });
+    const input = add ? body.createEl("input", {
+      type: "text",
+      placeholder: "\u0E02\u0E49\u0E2D\u0E04\u0E27\u0E32\u0E21\u0E18\u0E23\u0E23\u0E21\u0E14\u0E32\u0E2B\u0E19\u0E36\u0E48\u0E07\u0E1A\u0E23\u0E23\u0E17\u0E31\u0E14",
+      attr: { maxlength: "120" }
+    }) : null;
+    if (ordinal !== null)
+      body.createEl("p", { text: g.ends[ordinal].text });
+    const review = body.createEl("pre");
+    const actions = body.createDiv({ cls: "ma-bi-row ma-bi-actions" });
+    button(actions, "", "\u0E22\u0E01\u0E40\u0E25\u0E34\u0E01", () => modal.close(), "\u0E22\u0E01\u0E40\u0E25\u0E34\u0E01");
+    const proposal = () => proposeBranchChange(rev.docText, snap, g.id, ordinal, input?.value);
+    const ok = button(actions, "", "\u0E22\u0E37\u0E19\u0E22\u0E31\u0E19", () => {
+      const changes = proposal();
+      if (!changes || this.dead || this.dialog !== modal || !editable() || cm.state.readOnly || cm.composing || cm.state.doc !== rev.docRef || this.snapshot !== snap) {
+        modal.close();
+        new import_obsidian7.Notice("\u0E42\u0E19\u0E49\u0E15\u0E2B\u0E23\u0E37\u0E2D\u0E42\u0E2B\u0E21\u0E14\u0E40\u0E1B\u0E25\u0E35\u0E48\u0E22\u0E19\u0E41\u0E25\u0E49\u0E27 \u0E22\u0E01\u0E40\u0E25\u0E34\u0E01\u0E01\u0E32\u0E23\u0E41\u0E01\u0E49\u0E44\u0E02");
+        return;
+      }
+      const result = applyAtomicTextChangesWithOutcome(md.editor, changes, {
+        expectedCm: cm,
+        expectedDocRef: rev.docRef,
+        expectedDocText: rev.docText,
+        expectedDocumentId: rev.documentId,
+        getDocumentId: rev.getDocumentId,
+        requireNotComposing: true
+      });
+      modal.close();
+      this.sync(md);
+      if (result.status === "COMMITTED") {
+        if (add && this.group?.id === g.id)
+          this.choose(this.group, this.group.ends.length - 1, true);
+        new import_obsidian7.Notice("\u0E41\u0E01\u0E49\u0E44\u0E02\u0E41\u0E25\u0E49\u0E27 \xB7 \u0E43\u0E0A\u0E49 Undo \u0E40\u0E1E\u0E37\u0E48\u0E2D\u0E22\u0E49\u0E2D\u0E19\u0E01\u0E25\u0E31\u0E1A");
+      } else
+        new import_obsidian7.Notice(result.status === "INDETERMINATE" ? "\u0E01\u0E23\u0E38\u0E13\u0E32\u0E15\u0E23\u0E27\u0E08\u0E42\u0E19\u0E49\u0E15\u0E01\u0E48\u0E2D\u0E19\u0E25\u0E2D\u0E07\u0E2D\u0E35\u0E01\u0E04\u0E23\u0E31\u0E49\u0E07" : "\u0E22\u0E01\u0E40\u0E25\u0E34\u0E01\u0E01\u0E32\u0E23\u0E41\u0E01\u0E49\u0E44\u0E02");
+    }, "\u0E22\u0E37\u0E19\u0E22\u0E31\u0E19");
+    ok.addClass("ma-bi-confirm");
+    const update = () => {
+      const changes = proposal();
+      ok.disabled = !changes;
+      review.setText(changes ? add ? "\u0E40\u0E1E\u0E34\u0E48\u0E21\u0E17\u0E49\u0E32\u0E22\u0E23\u0E32\u0E22\u0E01\u0E32\u0E23\n" + changes[0].insert.trim() : "\u0E40\u0E01\u0E47\u0E1A\u0E02\u0E49\u0E2D\u0E04\u0E27\u0E32\u0E21\u0E44\u0E27\u0E49 \u0E16\u0E2D\u0E14\u0E40\u0E09\u0E1E\u0E32\u0E30\n" + changes.map((c) => rev.docText.slice(c.from, c.to)).join(" ") : add ? "\u0E43\u0E0A\u0E49\u0E02\u0E49\u0E2D\u0E04\u0E27\u0E32\u0E21\u0E18\u0E23\u0E23\u0E21\u0E14\u0E32\u0E01\u0E31\u0E1A\u0E23\u0E32\u0E22\u0E01\u0E32\u0E23\u0E2B\u0E31\u0E27\u0E02\u0E49\u0E2D\u0E22\u0E48\u0E2D\u0E22\u0E0A\u0E31\u0E49\u0E19\u0E41\u0E23\u0E01\u0E17\u0E35\u0E48\u0E23\u0E2D\u0E07\u0E23\u0E31\u0E1A\u0E40\u0E17\u0E48\u0E32\u0E19\u0E31\u0E49\u0E19" : "\u0E44\u0E21\u0E48\u0E2A\u0E32\u0E21\u0E32\u0E23\u0E16\u0E16\u0E2D\u0E14\u0E01\u0E34\u0E48\u0E07\u0E19\u0E35\u0E49\u0E44\u0E14\u0E49\u0E2D\u0E22\u0E48\u0E32\u0E07\u0E1B\u0E25\u0E2D\u0E14\u0E20\u0E31\u0E22");
+    };
+    if (input) {
+      let pending = 0;
+      input.oninput = () => {
+        ok.disabled = true;
+        window.clearTimeout(pending);
+        pending = window.setTimeout(() => {
+          if (this.dialog === modal)
+            update();
+        }, 150);
+      };
+    }
+    update();
+    modal.open();
+    input?.focus();
+  }
+};
+function dotColor(color) {
+  return CSS.supports("color", color) ? color : "var(--interactive-accent)";
+}
+
 // src/main.ts
-var ConnectDiagnosticsModal = class extends import_obsidian7.Modal {
+var ConnectDiagnosticsModal = class extends import_obsidian8.Modal {
   constructor(app, reportText) {
     super(app);
     this.reportText = reportText;
@@ -19090,10 +19913,10 @@ var ConnectDiagnosticsModal = class extends import_obsidian7.Modal {
       text: this.reportText,
       cls: "more-arrows-diagnostics-pre"
     });
-    new import_obsidian7.Setting(contentEl).addButton((btn) => btn.setButtonText("Copy Report").setCta().onClick(async () => {
+    new import_obsidian8.Setting(contentEl).addButton((btn) => btn.setButtonText("Copy Report").setCta().onClick(async () => {
       if (navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(this.reportText);
-        new import_obsidian7.Notice("Diagnostics copied to clipboard.");
+        new import_obsidian8.Notice("Diagnostics copied to clipboard.");
       }
     })).addButton((btn) => btn.setButtonText("Close").onClick(() => this.close()));
   }
@@ -19101,7 +19924,7 @@ var ConnectDiagnosticsModal = class extends import_obsidian7.Modal {
     this.contentEl.empty();
   }
 };
-var ArrowsPlugin = class extends import_obsidian7.Plugin {
+var ArrowsPlugin = class extends import_obsidian8.Plugin {
   constructor() {
     super(...arguments);
     this.lastInsertedArrow = null;
@@ -19118,7 +19941,7 @@ var ArrowsPlugin = class extends import_obsidian7.Plugin {
     await this.loadSettings();
     const onBrace = (event) => {
       const { view, at } = event.detail;
-      const active = this.app.workspace.getActiveViewOfType(import_obsidian7.MarkdownView);
+      const active = this.app.workspace.getActiveViewOfType(import_obsidian8.MarkdownView);
       if (!active || view.dom !== event.target || view.composing || view.state.readOnly || view.state.selection.ranges.length !== 1)
         return;
       const editor = active.editor;
@@ -19130,7 +19953,7 @@ var ArrowsPlugin = class extends import_obsidian7.Plugin {
         return;
       const { item } = prepared;
       const { from, to } = view.state.selection.main;
-      const modal = new import_obsidian7.Modal(this.app);
+      const modal = new import_obsidian8.Modal(this.app);
       modal.titleEl.setText("Brace Label");
       const root = modal.contentEl;
       const field = root.createEl("textarea");
@@ -19147,7 +19970,7 @@ var ArrowsPlugin = class extends import_obsidian7.Plugin {
             el.setAttribute("aria-pressed", String(side === align));
           });
         };
-        const setting = new import_obsidian7.Setting(root).setName("\u0E08\u0E31\u0E14\u0E41\u0E19\u0E27\u0E17\u0E31\u0E49\u0E07\u0E01\u0E25\u0E38\u0E48\u0E21");
+        const setting = new import_obsidian8.Setting(root).setName("\u0E08\u0E31\u0E14\u0E41\u0E19\u0E27\u0E17\u0E31\u0E49\u0E07\u0E01\u0E25\u0E38\u0E48\u0E21");
         const options = [["left", "\u0E0B\u0E49\u0E32\u0E22"], ["center", "\u0E01\u0E25\u0E32\u0E07"], ["right", "\u0E02\u0E27\u0E32"]];
         const buttons = /* @__PURE__ */ new Map();
         for (const [side, name] of options)
@@ -19161,14 +19984,14 @@ var ArrowsPlugin = class extends import_obsidian7.Plugin {
         refresh();
       }
       const save = (input) => {
-        if (this.app.workspace.getActiveViewOfType(import_obsidian7.MarkdownView) !== active || active.editor !== editor || view.state.doc !== rev.docRef || view.state.readOnly || view.composing) {
+        if (this.app.workspace.getActiveViewOfType(import_obsidian8.MarkdownView) !== active || active.editor !== editor || view.state.doc !== rev.docRef || view.state.readOnly || view.composing) {
           modal.close();
-          new import_obsidian7.Notice("\u0E42\u0E19\u0E49\u0E15\u0E40\u0E1B\u0E25\u0E35\u0E48\u0E22\u0E19\u0E41\u0E25\u0E49\u0E27 \u0E01\u0E23\u0E38\u0E13\u0E32\u0E40\u0E25\u0E37\u0E2D\u0E01\u0E43\u0E2B\u0E21\u0E48");
+          new import_obsidian8.Notice("\u0E42\u0E19\u0E49\u0E15\u0E40\u0E1B\u0E25\u0E35\u0E48\u0E22\u0E19\u0E41\u0E25\u0E49\u0E27 \u0E01\u0E23\u0E38\u0E13\u0E32\u0E40\u0E25\u0E37\u0E2D\u0E01\u0E43\u0E2B\u0E21\u0E48");
           return;
         }
         const changes = prepared.plan(input, align);
         if (!changes)
-          return new import_obsidian7.Notice("\u0E43\u0E0A\u0E49\u0E02\u0E49\u0E2D\u0E04\u0E27\u0E32\u0E21\u0E18\u0E23\u0E23\u0E21\u0E14\u0E32\u0E44\u0E21\u0E48\u0E40\u0E01\u0E34\u0E19 160 \u0E15\u0E31\u0E27\u0E2D\u0E31\u0E01\u0E29\u0E23");
+          return new import_obsidian8.Notice("\u0E43\u0E0A\u0E49\u0E02\u0E49\u0E2D\u0E04\u0E27\u0E32\u0E21\u0E18\u0E23\u0E23\u0E21\u0E14\u0E32\u0E44\u0E21\u0E48\u0E40\u0E01\u0E34\u0E19 160 \u0E15\u0E31\u0E27\u0E2D\u0E31\u0E01\u0E29\u0E23");
         if (!changes.length) {
           modal.close();
           return;
@@ -19183,17 +20006,17 @@ var ArrowsPlugin = class extends import_obsidian7.Plugin {
         });
         modal.close();
         if (outcome.status !== "COMMITTED")
-          new import_obsidian7.Notice("\u0E15\u0E23\u0E27\u0E08\u0E2A\u0E2D\u0E1A\u0E42\u0E19\u0E49\u0E15\u0E01\u0E48\u0E2D\u0E19\u0E25\u0E2D\u0E07\u0E2D\u0E35\u0E01\u0E04\u0E23\u0E31\u0E49\u0E07");
+          new import_obsidian8.Notice("\u0E15\u0E23\u0E27\u0E08\u0E2A\u0E2D\u0E1A\u0E42\u0E19\u0E49\u0E15\u0E01\u0E48\u0E2D\u0E19\u0E25\u0E2D\u0E07\u0E2D\u0E35\u0E01\u0E04\u0E23\u0E31\u0E49\u0E07");
       };
       if (!item.label) {
         if (from < to && !rangeWithinExcludedContext(from, to, view.state) && prepared.plan({ from, to })) {
-          new import_obsidian7.Setting(root).setName(rev.docText.slice(from, to)).setDesc("\u0E02\u0E49\u0E2D\u0E04\u0E27\u0E32\u0E21\u0E08\u0E30\u0E16\u0E39\u0E01\u0E22\u0E49\u0E32\u0E22\u0E2D\u0E2D\u0E01\u0E08\u0E32\u0E01\u0E15\u0E33\u0E41\u0E2B\u0E19\u0E48\u0E07\u0E40\u0E14\u0E34\u0E21").addButton((b) => b.setButtonText("\u0E22\u0E49\u0E32\u0E22\u0E21\u0E32\u0E40\u0E1B\u0E47\u0E19 Label").onClick(() => {
+          new import_obsidian8.Setting(root).setName(rev.docText.slice(from, to)).setDesc("\u0E02\u0E49\u0E2D\u0E04\u0E27\u0E32\u0E21\u0E08\u0E30\u0E16\u0E39\u0E01\u0E22\u0E49\u0E32\u0E22\u0E2D\u0E2D\u0E01\u0E08\u0E32\u0E01\u0E15\u0E33\u0E41\u0E2B\u0E19\u0E48\u0E07\u0E40\u0E14\u0E34\u0E21").addButton((b) => b.setButtonText("\u0E22\u0E49\u0E32\u0E22\u0E21\u0E32\u0E40\u0E1B\u0E47\u0E19 Label").onClick(() => {
             save({ from, to });
           }));
         } else
           root.createEl("p", { text: "\u0E2B\u0E32\u0E01\u0E15\u0E49\u0E2D\u0E07\u0E01\u0E32\u0E23\u0E22\u0E49\u0E32\u0E22\u0E02\u0E49\u0E2D\u0E04\u0E27\u0E32\u0E21 \u0E43\u0E2B\u0E49\u0E40\u0E25\u0E37\u0E2D\u0E01\u0E02\u0E49\u0E2D\u0E04\u0E27\u0E32\u0E21\u0E18\u0E23\u0E23\u0E21\u0E14\u0E32\u0E43\u0E19\u0E1A\u0E23\u0E23\u0E17\u0E31\u0E14\u0E2D\u0E37\u0E48\u0E19\u0E01\u0E48\u0E2D\u0E19 \u0E41\u0E25\u0E49\u0E27\u0E41\u0E15\u0E30 \u2295" });
       }
-      const actions = new import_obsidian7.Setting(root);
+      const actions = new import_obsidian8.Setting(root);
       if (item.label)
         actions.addButton((b) => b.setButtonText("\u0E25\u0E1A\u0E1B\u0E49\u0E32\u0E22").onClick(() => {
           save("");
@@ -19216,13 +20039,13 @@ var ArrowsPlugin = class extends import_obsidian7.Plugin {
         this.updatePassiveDiagnosticsIndicators();
       },
       onAnnotate: (editor, view, kind) => {
-        const rev = captureAuthoritativeEditorRevision(editor, this.app.workspace.getActiveViewOfType(import_obsidian7.MarkdownView));
+        const rev = captureAuthoritativeEditorRevision(editor, this.app.workspace.getActiveViewOfType(import_obsidian8.MarkdownView));
         const { from, to } = view.state.selection.main;
         if (rev.cm !== view || view.state.doc !== rev.docRef || view.composing || view.state.readOnly || view.state.selection.ranges.length !== 1)
           return;
         const change = rangeWithinExcludedContext(from, to, view.state) ? null : planAnnotation(rev.docText, from, to, kind);
         if (!change) {
-          new import_obsidian7.Notice("\u0E40\u0E25\u0E37\u0E2D\u0E01\u0E40\u0E09\u0E1E\u0E32\u0E30\u0E02\u0E49\u0E2D\u0E04\u0E27\u0E32\u0E21\u0E18\u0E23\u0E23\u0E21\u0E14\u0E32\u0E19\u0E2D\u0E01 Properties \u0E41\u0E25\u0E30\u0E40\u0E04\u0E23\u0E37\u0E48\u0E2D\u0E07\u0E2B\u0E21\u0E32\u0E22 Markdown \u0E42\u0E14\u0E22 Box \u0E43\u0E0A\u0E49\u0E44\u0E14\u0E49\u0E17\u0E35\u0E25\u0E30\u0E1A\u0E23\u0E23\u0E17\u0E31\u0E14");
+          new import_obsidian8.Notice("\u0E40\u0E25\u0E37\u0E2D\u0E01\u0E40\u0E09\u0E1E\u0E32\u0E30\u0E02\u0E49\u0E2D\u0E04\u0E27\u0E32\u0E21\u0E18\u0E23\u0E23\u0E21\u0E14\u0E32\u0E19\u0E2D\u0E01 Properties \u0E41\u0E25\u0E30\u0E40\u0E04\u0E23\u0E37\u0E48\u0E2D\u0E07\u0E2B\u0E21\u0E32\u0E22 Markdown \u0E42\u0E14\u0E22 Box \u0E43\u0E0A\u0E49\u0E44\u0E14\u0E49\u0E17\u0E35\u0E25\u0E30\u0E1A\u0E23\u0E23\u0E17\u0E31\u0E14");
           return;
         }
         const outcome = applyAtomicTextChangesWithOutcome(editor, [change], {
@@ -19234,7 +20057,7 @@ var ArrowsPlugin = class extends import_obsidian7.Plugin {
           requireNotComposing: true
         });
         if (outcome.status !== "COMMITTED")
-          new import_obsidian7.Notice(outcome.status === "INDETERMINATE" ? "Check the note before retrying." : "Annotation cancelled. Select the text again.");
+          new import_obsidian8.Notice(outcome.status === "INDETERMINATE" ? "Check the note before retrying." : "Annotation cancelled. Select the text again.");
       },
       onOpenManager: (tab) => {
         this.openConnectionManager(tab);
@@ -19247,9 +20070,10 @@ var ArrowsPlugin = class extends import_obsidian7.Plugin {
         if (getArrowEditInitialState(rev.docText, arrowId, snap)) {
           new QuickInsertArrowModal(this.app, editor, this, "edit", arrowId, rev).open();
         } else {
-          new import_obsidian7.Notice(`Cannot edit "${arrowId}": missing start tag.`);
+          new import_obsidian8.Notice(`Cannot edit "${arrowId}": missing start tag.`);
         }
       },
+      onInspectorPick: (view, id, ordinal) => this.branchInspector?.pick(view, id, ordinal),
       onSetExternalSelection: (arrowId) => {
         this.readingViewManager?.setExternalSelection(arrowId);
       },
@@ -19264,7 +20088,9 @@ var ArrowsPlugin = class extends import_obsidian7.Plugin {
     ];
     this.registerEditorExtension(this.extensions);
     this.readingViewManager = new ReadingViewArrowsManager(this.app.workspace, () => this.settings);
-    if (!import_obsidian7.Platform.isMobile && typeof this.addStatusBarItem === "function") {
+    this.branchInspector = new BranchInspector(this);
+    this.branchInspector.register();
+    if (!import_obsidian8.Platform.isMobile && typeof this.addStatusBarItem === "function") {
       this.statusBarEl = this.addStatusBarItem();
       this.statusBarEl.classList.add("more-arrows-status-bar", "is-hidden");
       this.statusBarEl.addEventListener("click", this.handleStatusBarClick);
@@ -19389,7 +20215,7 @@ var ArrowsPlugin = class extends import_obsidian7.Plugin {
       id: "manage-connections-diagnostics",
       name: "Manage connections & diagnostics",
       checkCallback: (checking) => {
-        const mdView = this.app.workspace.getActiveViewOfType(import_obsidian7.MarkdownView);
+        const mdView = this.app.workspace.getActiveViewOfType(import_obsidian8.MarkdownView);
         if (!mdView)
           return false;
         if (!checking) {
@@ -19424,7 +20250,7 @@ var ArrowsPlugin = class extends import_obsidian7.Plugin {
       id: "toggle-connection-mode",
       name: "Toggle Connection Mode",
       checkCallback: (checking) => {
-        const mdView = this.app.workspace.getActiveViewOfType(import_obsidian7.MarkdownView);
+        const mdView = this.app.workspace.getActiveViewOfType(import_obsidian8.MarkdownView);
         if (!mdView)
           return false;
         if (!checking) {
@@ -19458,6 +20284,7 @@ var ArrowsPlugin = class extends import_obsidian7.Plugin {
     };
   }
   onunload() {
+    this.branchInspector?.destroy();
     if (typeof window !== "undefined") {
       delete window.__moreArrowsDebug;
     }
@@ -19476,9 +20303,9 @@ var ArrowsPlugin = class extends import_obsidian7.Plugin {
     }
   }
   openConnectionManager(tab, viewOverride) {
-    const mdView = viewOverride ?? this.app.workspace.getActiveViewOfType(import_obsidian7.MarkdownView);
+    const mdView = viewOverride ?? this.app.workspace.getActiveViewOfType(import_obsidian8.MarkdownView);
     if (!mdView) {
-      new import_obsidian7.Notice("Open a Markdown note first.");
+      new import_obsidian8.Notice("Open a Markdown note first.");
       return;
     }
     const initialTab = tab ?? (this.latestVisibleDiagnostics.length > 0 ? "diagnostics" : "connections");
@@ -19493,10 +20320,11 @@ var ArrowsPlugin = class extends import_obsidian7.Plugin {
   refreshHeaderModeToggles() {
     const openMarkdownViews = /* @__PURE__ */ new Set();
     this.app.workspace.iterateAllLeaves((leaf) => {
-      if (leaf?.view instanceof import_obsidian7.MarkdownView) {
+      if (leaf?.view instanceof import_obsidian8.MarkdownView) {
         openMarkdownViews.add(leaf.view);
       }
     });
+    this.branchInspector?.syncHeaders(openMarkdownViews);
     for (const [view, btn] of Array.from(this.modeToggleButtons.entries())) {
       if (!openMarkdownViews.has(view) || !btn.isConnected) {
         btn.remove();
@@ -19544,7 +20372,7 @@ var ArrowsPlugin = class extends import_obsidian7.Plugin {
     }
     const openMarkdownViews = /* @__PURE__ */ new Set();
     this.app.workspace.iterateAllLeaves((leaf) => {
-      if (leaf?.view instanceof import_obsidian7.MarkdownView) {
+      if (leaf?.view instanceof import_obsidian8.MarkdownView) {
         openMarkdownViews.add(leaf.view);
       }
     });
@@ -19583,7 +20411,7 @@ var ArrowsPlugin = class extends import_obsidian7.Plugin {
     }
   }
   updatePassiveDiagnosticsIndicators() {
-    const mdView = this.app.workspace.getActiveViewOfType(import_obsidian7.MarkdownView);
+    const mdView = this.app.workspace.getActiveViewOfType(import_obsidian8.MarkdownView);
     const issueCount = this.latestVisibleDiagnostics.length;
     if (this.statusBarEl) {
       if (!mdView || issueCount === 0) {

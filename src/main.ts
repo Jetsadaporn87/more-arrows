@@ -29,6 +29,7 @@ import {
 	getArrowEditInitialState
 } from "./arrowDocumentOps";
 import { ConnectionController, formatConnectDiagnostics } from "./connectionController";
+import { BranchInspector } from "./branchInspector";
 
 class ConnectDiagnosticsModal extends Modal {
 	private reportText: string;
@@ -78,6 +79,7 @@ export default class ArrowsPlugin extends Plugin {
 	userDefinedColorsDict: {[colorName: string]: string};
 	readingViewManager: ReadingViewArrowsManager;
 	connectionController: ConnectionController;
+	private branchInspector: BranchInspector;
 	lastInsertedArrow: LastInsertedArrowInfo | null = null;
 	private statusBarEl: HTMLElement | null = null;
 	private modeToggleButtons: Map<MarkdownView, HTMLElement> = new Map();
@@ -209,6 +211,7 @@ export default class ArrowsPlugin extends Plugin {
 						new Notice(`Cannot edit "${arrowId}": missing start tag.`);
 					}
 				},
+				onInspectorPick: (view,id,ordinal) => this.branchInspector?.pick(view,id,ordinal),
 				onSetExternalSelection: (arrowId) => {
 					this.readingViewManager?.setExternalSelection(arrowId);
 				},
@@ -229,6 +232,9 @@ export default class ArrowsPlugin extends Plugin {
 			this.app.workspace,
 			() => this.settings
 		);
+
+		this.branchInspector = new BranchInspector(this);
+		this.branchInspector.register();
 
 		if (!Platform.isMobile && typeof this.addStatusBarItem === "function") {
 			this.statusBarEl = this.addStatusBarItem();
@@ -461,6 +467,7 @@ export default class ArrowsPlugin extends Plugin {
 	}
 
 	onunload() {
+		this.branchInspector?.destroy();
 		if (typeof window !== "undefined") {
 			delete (window as any).__moreArrowsDebug;
 		}
@@ -508,6 +515,7 @@ export default class ArrowsPlugin extends Plugin {
 			}
 		});
 
+		this.branchInspector?.syncHeaders(openMarkdownViews);
 		for (const [view, btn] of Array.from(this.modeToggleButtons.entries())) {
 			if (!openMarkdownViews.has(view) || !btn.isConnected) {
 				btn.remove();

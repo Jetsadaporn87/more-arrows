@@ -1,3 +1,4 @@
+import { inspectorDisplay } from "./branchDisplay";
 import { MarkdownPostProcessorContext, MarkdownRenderChild, MarkdownView, Workspace } from "obsidian";
 import * as constants from "./consts";
 import { ArrowsPluginSettings, LabelOrientation } from "./settings";
@@ -634,7 +635,8 @@ export class ReadingViewInstance {
 				return;
 			}
 
-			const settings = this.getSettings();
+			const display = inspectorDisplay(this.svgHost, this.getSettings());
+			const settings = display.config;
 			const collections = this.collectAnchors();
 			const origin = this.getHostOrigin();
 			const visibleTop = previewRect.top - origin.top;
@@ -941,7 +943,7 @@ export class ReadingViewInstance {
 					}
 				}
 
-				const arrowType = effectiveStartData.type || constants.MARGIN;
+				const originalType = effectiveStartData.type || constants.MARGIN;
 				const labelOrientation = getEffectiveLabelOrientation(effectiveStartData, settings);
 				const startIsLive = Boolean(domCol?.start && liveStartRect);
 
@@ -952,6 +954,7 @@ export class ReadingViewInstance {
 					const endArrowData =
 						liveEnd?.item.arrowData ?? cachedEnd?.arrowData ?? docMeta?.ends[endIndex];
 					if (!endArrowData) continue;
+					const arrowType = display.type(originalType, multiCount > 1, Boolean(effectiveStartData.isBox || endArrowData.isBox));
 
 					const endIsLive = Boolean(liveEnd);
 					let edgeStartRect: Rect | null = null;
@@ -1739,6 +1742,11 @@ export class ReadingViewArrowsManager {
 				}
 			})
 		);
+	}
+
+	redrawInspectorPreview(view: MarkdownView) {
+		const preview = view.containerEl.querySelector<HTMLElement>(".markdown-preview-view");
+		if (preview) this.instances.get(preview)?.scheduleRender();
 	}
 
 	refreshAll(allowCachedDomRelease = false) {

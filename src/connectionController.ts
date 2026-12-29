@@ -3823,6 +3823,7 @@ export interface ConnectionControllerCallbacks {
 	) => void;
 	onOpenManager?: (tab?: "connections" | "diagnostics") => void;
 	onEditArrow?: (arrowId: string, editor: Editor) => void;
+	onInspectorPick?: (view: MarkdownView, id: string, ordinal: number | null) => void;
 	onSetExternalSelection?: (arrowId: string | null) => void;
 	onSetReconnectOrigin?: (arrowId: string | null, branchIndex?: number | null) => void;
 	onInteractionModeChanged?: () => void;
@@ -7168,6 +7169,13 @@ export class ConnectionController {
 		);
 	}
 
+	getInspectorPick(view: MarkdownView) {
+		const selected = this.machine.getState();
+		if (this.activeSelectedMarkdownView !== view || selected.status !== "selected" ||
+			selected.documentId !== this.getMarkdownDocId(view)) return null;
+		return {id:selected.arrowId, ordinal:selected.branchOrdinal};
+	}
+
 	selectConnectionInView(
 		mdView: MarkdownView,
 		arrowId: string,
@@ -7192,6 +7200,7 @@ export class ConnectionController {
 		this.activeView =
 			((mdView.editor as unknown as { cm?: EditorView } | undefined)?.cm) ?? null;
 		this.syncExternalOverlaySelection(arrowId, null);
+		this.controllerCallbacks.onInspectorPick?.(mdView,arrowId,branchOrdinal);
 
 		const host = isReadingView
 			? (mdView.containerEl.querySelector(".markdown-reading-view") as HTMLElement | null) ??
